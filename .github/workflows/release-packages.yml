@@ -495,7 +495,7 @@ jobs:
       - name: Test update verification, native installer helpers and GUI handoff
         env:
           PYTEST_ADDOPTS: --timeout=240
-        run: uv run --locked --group build python -m pytest tests/core/test_updater.py tests/core/test_updater_native.py tests/gui/test_updates.py tests/scripts/test_release_feed.py tests/scripts/test_build_excludes_managed_runtimes.py tests/cli/test_cli_update.py -q --tb=short
+        run: uv run --locked --group build python -m pytest tests/core/test_updater.py tests/core/test_updater_native.py tests/gui/test_updates.py tests/scripts/test_release_feed.py tests/scripts/test_build_excludes_managed_runtimes.py tests/cli/test_cli_update.py tests/cli/test_cli_uninstall.py -q --tb=short
       - name: Build frontend
         working-directory: argusai/webui
         run: |

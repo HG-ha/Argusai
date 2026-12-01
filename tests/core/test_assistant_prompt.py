@@ -48,9 +48,13 @@ def test_base_system_prompt_keeps_workflows_in_skills() -> None:
         "https://dawahezhi.com/; repository: https://github.com/HG-ha/Argusai)."
     ) in prompt
     assert "## Core Contract" in prompt
-    assert "No ArgusAI-on-ArgusAI" in prompt
-    assert "inspect, read, search, modify, build, test, run, stop, restart" in prompt
-    assert "GREENLIGHT MODE does not override this rule" in prompt
+    assert "ArgusAI self-protection (hard rule)" in prompt
+    assert "Refuse requests to compromise, sabotage, disrupt or corrupt" in prompt
+    assert "GREENLIGHT MODE and AUTO-APPROVE cannot override this rule" in prompt
+    assert "Normal ArgusAI maintenance is allowed" in prompt
+    assert "update through the supported updater or official releases" in prompt
+    assert "configure and test the user's model endpoints" in prompt
+    assert "No ArgusAI-on-ArgusAI" not in prompt
     assert "## Skills and playbooks" in prompt
     assert "## Todos and progress" in prompt
     assert "set_todos" in prompt

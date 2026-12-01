@@ -64,6 +64,7 @@ _COMMAND_HELP: dict[tuple[str, ...], str] = {
     ("scan",): "help_scan",
     ("version",): "help_version",
     ("update",): "help_update",
+    ("uninstall",): "help_uninstall",
     ("kb",): "help_kb",
     ("kb", "list"): "help_kb_list",
     ("kb", "search"): "help_kb_search",

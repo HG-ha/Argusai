@@ -4,7 +4,7 @@
 
 先配置一个 AI 端点，再用 `argusai chat` 开始工作。CLI 也能管理模型端点、通信渠道、MCP、ACP、小队、定时任务、知识库和逆向任务，或直接运行扫描、代理与报告命令。
 
-本页按当前代码的 95 个叶子命令编写，每个命令都有实例；无子命令的 `argusai proxy` 前台入口另列。逐项选项、类型和默认值见[完整参数表](CLI-Options.md)。以下均使用安装后的 `argusai`；Windows 若未加入 PATH，在安装目录把命令开头换成 `.\ArgusAI.exe`，Linux 在解压目录使用 `./ArgusAI`。源码开发者可按[安装指南](Installation.md)进入自己的环境。
+逐项选项、类型和默认值见[完整参数表](CLI-Options.md)。以下均使用安装后的 `argusai`；Windows 若未加入 PATH，在安装目录把命令开头换成 `.\ArgusAI.exe`，Linux 在解压目录使用 `./ArgusAI`。源码开发者可按[安装指南](Installation.md)进入自己的环境。
 
 命令中的 `JOB_ID`、`ENTRY_ID`、`TODO_ID`、`IDENTITY_ID`、`PAUSE_ID` 都要替换成前一步实际返回的值；`demo-ai`、`review-team` 等名称由示例创建。操作同一份资料时，保持相同用户和应用数据目录。
 
@@ -25,6 +25,8 @@ argusai ai add --help
 需要命令行补全时，`argusai --show-completion` 显示补全脚本，供你核对后手动加入配置。`argusai --install-completion` 会写入当前用户的终端配置；当前 Typer 实现在 PowerShell 下还会尝试把当前用户（`CurrentUser`）的执行策略设为不受限（`Unrestricted`）。自行管理执行策略的用户应使用显示脚本的方式，按自己的策略安装补全。补全属于可选系统配置，不是软件使用前提。
 
 普通单行命令可在 PowerShell 与 bash 中使用；包含 JSON 的两处示例另附 Windows PowerShell 5.1 写法。引号中的路径含空格时保留引号；重复值应重复选项，例如 `--tag review --tag internal`。`--arg=--stdio` 的等号用于把以短横线开头的内容作为参数值。不要把本页每一组示例整段执行：创建、派发、授权和删除各有不同的前提。
+
+官网脚本安装的 CLI 可使用 `argusai uninstall --dry-run` 预览将移除的程序路径，或运行 `argusai uninstall` 并确认。卸载保留用户数据。Windows 会在 CLI 退出后执行，并在输出的结果文件中记录结果。见[卸载说明](Installation.md#卸载-cli)。
 
 ## 从零配置端点与模型
 

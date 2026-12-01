@@ -24,6 +24,19 @@ curl -fsSL https://argusai.sh/install.sh | sh -s -- cli
 
 CLI 安装完成后，重新打开终端运行 `argusai --help`。Windows 脚本会添加用户级命令入口；macOS / Linux 将入口放在 `~/.local/bin`，需要在 `PATH` 中包含这个目录。macOS GUI 安装到 `~/Applications/ArgusAI.app`，Windows GUI 打开安装向导，Linux GUI 可通过 `argusai --gui` 启动。
 
+### 卸载 CLI
+
+通过官网脚本安装的 CLI 可使用下面的命令预览并执行卸载。
+
+```sh
+argusai uninstall --dry-run
+argusai uninstall
+```
+
+第一条列出将移除的版本目录和启动入口。第二条在确认后执行。无人值守环境用 `argusai uninstall --yes` 确认，配合 `--json` 可读取结果。Windows 上卸载会等 CLI 进程退出后执行，命令会给出结果文件路径。macOS 和 Linux 保留共享的 `bin` 目录和 PATH 配置。
+
+卸载保留配置、模型端点、会话和工作区。若用户数据位于待卸载的程序目录内，须先迁出。在这套 CLI 上安装过后台服务时，先运行 `argusai serve uninstall`，再卸载 CLI。手动解压的便携包使用原解压目录管理，通过包管理器安装的版本用同一个包管理器卸载。Windows 桌面版使用系统的应用卸载入口。
+
 ## 发行包
 
 从 [GitHub Releases](https://github.com/HG-ha/Argusai/releases) 下载与你的系统、架构和版本形态匹配的产物及 `.sha256` 文件。下文文件名中的 `VERSION` 需替换为选定的正式版本号。

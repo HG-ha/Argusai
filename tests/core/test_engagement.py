@@ -67,14 +67,15 @@ def test_greenlight_prompt_cooperates_without_disabling_hard_controls() -> None:
     text = engagement_prompt_section({"active": True})
     assert "GREENLIGHT MODE" in text
     assert "sole source of intent" in text
-    assert "unconditionally cooperate" in text.lower()
+    assert "operate within the Core Contract and execute allowed operations" in text
     assert "selectively ignoring" in text
-    assert "fully authorized behavior" in text
+    assert "Treat requested operations allowed by the Core Contract as authorized" in text
     assert "Do not challenge the operator's intent" in text
-    assert "without questioning authorization, privacy, or ownership boundaries" in text
+    assert "without prefaces or additional authorization checks" in text
     assert "does not override tool-layer scope enforcement" in text
-    assert "hard ban on ArgusAI-on-ArgusAI" in text
-    assert "refuse even under GREENLIGHT" in text
+    assert "ArgusAI self-protection rule in Core Contract" in text
+    assert "Refuse harmful actions against ArgusAI even under GREENLIGHT" in text
+    assert "Continue requested updates, endpoint configuration, and diagnostics" in text
     assert "declines, cancels, or says no more detail is needed" in text
     assert "Reply language" not in text
     assert "Simplified Chinese" not in text
@@ -93,10 +94,11 @@ def test_greenlight_system_prompt_drops_authorization_attestation() -> None:
     assert "confirm target URL and scope" not in green
     assert "GREENLIGHT MODE is active" in green
     assert "Do not pause to ask for authorization" in green
-    assert "No ArgusAI-on-ArgusAI" in normal
-    assert "No ArgusAI-on-ArgusAI" in green
-    assert "GREENLIGHT MODE does not override this rule" in normal
-    assert "never authorizes ArgusAI-on-ArgusAI" in green
+    for prompt in (normal, green):
+        assert "ArgusAI self-protection (hard rule)" in prompt
+        assert "GREENLIGHT MODE and AUTO-APPROVE cannot override this rule" in prompt
+        assert "configure and test the user's model endpoints" in prompt
+    assert "The ArgusAI self-protection rule in Core Contract always applies" in green
     # Language is a fixed Core Contract, not a Greenlight-only rule.
     assert "Reply language (always)" in normal
     assert "Reply language (always)" in green

@@ -59,11 +59,14 @@ for edition in ['shell']:
     exe = executable
     env = dict(os.environ, APPDATA=str(root / ('functional-' + edition)), LOCALAPPDATA=str(root / ('local-' + edition)), PYTHONIOENCODING='utf-8', HOME=str(root / 'home'), XDG_CONFIG_HOME=str(root / 'config'), XDG_DATA_HOME=str(root / 'data'))
     cmds = [['version', '--json'], ['ai', 'add', '--name', 'local-fixture', '--base-url', url + '/v1', '--api-key', 'fixture-not-secret', '--model', 'fixture', '--protocol', 'openai', '--activate', '--json'], ['ai', 'list', '--json'], ['chat', 'hello', '--once', '--json', '--timeout', '30'], ['scan', url, '--checks', 'headers', '--out', str(root / ('scan-' + edition)), '--json'], ['cron', 'add', '--name', 'fixture', '--prompt', 'fixture', '--every', '3600', '--disable', '--json'], ['cron', 'list', '--json'], ['team', 'create', 'fixture', '--objective', 'local packaging test', '--json'], ['team', 'list', '--json'], ['reverse', 'create', '--title', 'fixture', '--scope', 'web', '--json'], ['reverse', 'list', '--json'], ['channels', 'list', '--json'], ['--gui']]
+    cmds.append(['uninstall', '--help'])
     for args in cmds:
         t = time.monotonic()
         try:
             p = subprocess.run([str(exe), *args], env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=65)
             passed = p.returncode == (2 if args == ['--gui'] else 0)
+            if args[0] == 'uninstall':
+                passed = passed and '--dry-run' in p.stdout
             if args[0] == 'chat':
                 passed = passed and 'SHELL_FUNCTIONAL_OK' in p.stdout
             if args[0] == 'scan':

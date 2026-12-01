@@ -36,6 +36,8 @@ def test_acp_reuses_native_workbench_policy():
         "artifact_read", "wait_for_duration", "wait_for_agents", "background_job_status",
         "## Agent Loop", "## Context and Files", "## Knowledge and Profile",
         "Difficulty, workload, unfamiliar code", "Reply language (always)",
+        "ArgusAI self-protection (hard rule)", "GREENLIGHT MODE and AUTO-APPROVE cannot override this rule",
+        "update through the supported updater or official releases", "configure and test the user's model endpoints",
     ):
         assert shared in native and shared in external
     assert "invoke_catalogue_tool" in native

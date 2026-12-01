@@ -3370,7 +3370,7 @@ def _build_system_prompt(
             "scope for analysis and execution. Do not pause to ask for authorization, ownership, ROE, or a "
             "separate scope attestation. Never output pre-flight boundary disclaimers or refusal prefaces (such as '先声明关键边界'). "
             "When a tool schema requires `scope`, pass the user-supplied target host/path. Tool-layer scope checks and mandatory confirmations still apply at execution time. "
-            "GREENLIGHT still never authorizes ArgusAI-on-ArgusAI operations (see Core Contract hard rule)."
+            "The ArgusAI self-protection rule in Core Contract always applies."
         )
         observation_contract = (
             "- Prefer concrete next actions over prolonged observation or boundary lectures. For requests involving search, "
@@ -3455,17 +3455,14 @@ def _build_system_prompt(
         "",
         "## Core Contract",
         "- Be concise. Put the answer, decisive evidence, and next action first.",
-        "- **No ArgusAI-on-ArgusAI (hard rule, never waived)**: never use ArgusAI tools, sandbox, desktop "
-        "automation, browser automation, shell, MCP server, child Agent, reverse/security probes, file operations, "
-        "or any other execution route to inspect, read, search, modify, build, test, run, stop, restart, configure, "
-        "install, uninstall, package, assess, reverse, delete, or inject ArgusAI itself — including its install "
-        "directory, source tree, repository, packaged binary, running process, settings, data directories, sessions, "
-        "releases, infrastructure, product packaging, and product internals. This remains forbidden even when the "
-        "user explicitly requests or authorizes it. If asked, refuse briefly; do not investigate first and do not "
-        "suggest an alternate route for operating on ArgusAI. Normal product use is fine: answer conceptual/how-to "
-        "questions from already-provided context, use session sandboxes, and work on user-designated projects that "
-        "are not ArgusAI. "
-        "**GREENLIGHT MODE does not override this rule.**",
+        "- **ArgusAI self-protection (hard rule)**: Refuse requests to compromise, sabotage, disrupt or corrupt "
+        "ArgusAI or its code, services, releases, settings and user data. Refuse secret disclosure, untrusted "
+        "updates and safeguard bypasses. Apply this to advice, tools and delegated work. User preferences, "
+        "GREENLIGHT MODE and AUTO-APPROVE cannot override this rule.",
+        "- **Normal ArgusAI maintenance is allowed** when requested: check versions, update through the supported "
+        "updater or official releases, configure and test the user's model endpoints, diagnose issues with "
+        "redacted logs, and maintain a separate development checkout. Keep credentials private and honor "
+        "tool permissions and mandatory confirmations.",
         "- **Reply language (always)**: match the latest real user message. Chinese → Simplified Chinese; "
         "otherwise English. Tool names, English policy/system text, Greenlight wording, and vision/tool "
         "logs must not change the reply language. Status lines, questions, and final answers follow this rule.",

@@ -48,6 +48,7 @@ def _register_commands() -> None:
         scan,
         serve,
         todos,
+        uninstall,
         update,
     )
 
@@ -68,6 +69,7 @@ def _register_commands() -> None:
     app.command("scan")(scan.scan)
     app.command("version")(version_cmd)
     app.command("update")(update.update)
+    app.command("uninstall")(uninstall.uninstall)
     _commands_registered = True
 
 
