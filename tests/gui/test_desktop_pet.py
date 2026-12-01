@@ -96,6 +96,85 @@ def test_programmatic_pet_destroy_does_not_veto_delayed_native_close():
     assert pet._on_closing() is True
 
 
+def test_disabling_companion_clears_chat_visibility(monkeypatch):
+    from argusai.gui import desktop_pet
+
+    hidden = []
+    monkeypatch.setattr(desktop_pet, '_notify_companion_visibility', lambda *_: None)
+    pet = DesktopPet(SimpleNamespace())
+    pet.chat_window = SimpleNamespace(hide=lambda: hidden.append(True))
+    pet.chat_visible = True
+
+    pet.set_enabled(False)
+
+    assert not pet.chat_visible
+    assert hidden == [True]
+
+
+def test_macos_companion_shows_passively_until_chat_is_requested(monkeypatch):
+    import sys
+
+    from argusai.gui.desktop_pet import _show_companion_window
+
+    scheduled = []
+    actions = []
+    app = SimpleNamespace(activateIgnoringOtherApps_=lambda _: actions.append('activate app'))
+    native = SimpleNamespace(
+        isKeyWindow=lambda: False,
+        orderFrontRegardless=lambda: actions.append('show overlay'),
+        makeKeyAndOrderFront_=lambda _: actions.append('focus chat'),
+    )
+    window = SimpleNamespace(native=native)
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    monkeypatch.setitem(sys.modules, 'PyObjCTools', SimpleNamespace(AppHelper=SimpleNamespace(callAfter=scheduled.append)))
+    monkeypatch.setitem(sys.modules, 'AppKit', SimpleNamespace(NSApplication=SimpleNamespace(sharedApplication=lambda: app)))
+
+    _show_companion_window(window, visible=lambda: True)
+    scheduled.pop()()
+    assert actions == ['show overlay']
+    assert native.focus is False
+
+    _show_companion_window(window, visible=lambda: False, focus=True)
+    scheduled.pop()()
+    assert actions == ['show overlay']
+
+    _show_companion_window(window, visible=lambda: True, focus=True)
+    scheduled.pop()()
+    assert actions == ['show overlay', 'focus chat', 'activate app']
+    assert native.focus is True
+
+
+def test_macos_companion_preserves_coordinates_on_secondary_screen(monkeypatch):
+    import sys
+
+    from argusai.gui.desktop_pet import configure_pet_window
+    from webview.event import Event
+
+    positions = []
+    native = SimpleNamespace(
+        setLevel_=lambda _: None,
+        setExcludedFromWindowsMenu_=lambda _: None,
+        collectionBehavior=lambda: 0,
+        setCollectionBehavior_=lambda _: None,
+        setFrameTopLeftPoint_=positions.append,
+    )
+    window = SimpleNamespace(native=native, run_js=lambda _: None, events=SimpleNamespace())
+    window.events.before_show = Event(window, True)
+    primary = SimpleNamespace(frame=lambda: SimpleNamespace(origin=SimpleNamespace(y=0), size=SimpleNamespace(height=900)))
+    monkeypatch.setattr(sys, 'platform', 'darwin')
+    monkeypatch.setitem(sys.modules, 'AppKit', SimpleNamespace(
+        NSFloatingWindowLevel=3,
+        NSWindowCollectionBehaviorIgnoresCycle=64,
+        NSScreen=SimpleNamespace(screens=lambda: [primary]),
+        NSPoint=lambda x, y: (x, y),
+    ))
+
+    configure_pet_window(window, position=(-1250, 340))
+    window.events.before_show.set()
+
+    assert positions == [(-1250, 560)]
+
+
 def test_programmatic_chat_destroy_does_not_veto_application_quit():
     api = SimpleNamespace(_quit_requested=False)
     pet = DesktopPet(api)
@@ -135,6 +214,26 @@ def test_windows_pet_disables_backdrop_again_after_theme_change(monkeypatch):
     form.update_title_bar_theme()
     assert calls == ['backend-mica', ('none', form)]
     assert other_form.update_title_bar_theme is original
+
+
+def test_windows_pet_capture_loss_clears_pointer_without_opening_toolbar(monkeypatch):
+    from argusai.gui.desktop_pet import _PetBridge
+    from argusai.gui.desktop_pet_windows import WindowsPetAnimation
+
+    calls = []
+    monkeypatch.setattr(_PetBridge, 'save_position', lambda _: calls.append('save'))
+    animation = WindowsPetAnimation.__new__(WindowsPetAnimation)
+    animation.form = SimpleNamespace(Capture=False)
+    animation.drag = (100, 100, 30, 30, True)
+    animation.drag_pointer = (120, 130)
+    animation.controller = SimpleNamespace(dragging=True, snap_to_edge=lambda: calls.append('snap'))
+    animation._open = lambda: calls.append('open')
+
+    animation._on_capture_changed()
+
+    assert animation.drag is None and animation.drag_pointer is None
+    assert not animation.controller.dragging
+    assert calls == ['save']
 
 
 def test_windows_pet_repairs_layered_surface_and_hides_webview(monkeypatch):

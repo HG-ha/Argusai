@@ -43,6 +43,7 @@ export const SELECTION_REFERENCE_KINDS = Object.freeze([
   'image_attachment',
   'message',
   'file_selection',
+  'workbench_reference',
 ])
 
 const SELECTION_REFERENCE_KINDS_SET = new Set(SELECTION_REFERENCE_KINDS)
@@ -386,6 +387,11 @@ export function normalizeSelectionReference(ref) {
     else if (out.file_path || out.file_name || out.start_line) kind = 'file_selection'
     else return null
     out.kind = kind
+  }
+  if (out.kind === 'workbench_reference') {
+    const label = typeof out.label === 'string' ? out.label.trim().slice(0, 240) : ''
+    const text = typeof out.text === 'string' ? out.text.trim().slice(0, 2000) : ''
+    return label && text ? { kind: out.kind, label, text } : null
   }
   return out
 }

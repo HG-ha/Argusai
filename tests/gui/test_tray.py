@@ -43,6 +43,7 @@ class _Api(WindowMixin):
         self._window = SimpleNamespace(
             hidden=False,
             hide=lambda: setattr(self._window, "hidden", True),
+            minimize=lambda: setattr(self._window, "minimized", True),
             show=lambda: setattr(self._window, "hidden", False),
             restore=lambda: None,
             maximize=lambda: None,
@@ -140,6 +141,7 @@ def test_windows_reveal_restores_click_activation_after_hidden_start(monkeypatch
 
 
 def test_close_window_hides_when_tray_enabled(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr("argusai.gui.tray.close_to_tray_supported", lambda: True)
     api = _Api(close_to_tray=True)
     result = api.close_window()
@@ -152,6 +154,7 @@ def test_close_window_hides_when_tray_enabled(monkeypatch) -> None:
 
 
 def test_close_window_quits_when_tray_icon_missing(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr("argusai.gui.tray.close_to_tray_supported", lambda: True)
     api = _Api(close_to_tray=True)
     api._tray = SimpleNamespace(icon_visible=lambda: False)
@@ -162,6 +165,7 @@ def test_close_window_quits_when_tray_icon_missing(monkeypatch) -> None:
 
 
 def test_close_window_hides_when_tray_icon_visible(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr("argusai.gui.tray.close_to_tray_supported", lambda: True)
     api = _Api(close_to_tray=True)
     api._tray = SimpleNamespace(icon_visible=lambda: True)
@@ -178,6 +182,43 @@ def test_close_window_quits_when_tray_disabled(monkeypatch) -> None:
     assert result.get("quit") is True
     assert api._quit_requested is True
     assert api._window.destroyed is True
+
+
+def test_macos_close_uses_dock_without_tray_icon(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "platform", "darwin")
+    api = _Api()
+    api._tray = SimpleNamespace(icon_visible=lambda: False)
+
+    assert api.close_window() == {"ok": True, "hidden": True}
+    assert api._window.minimized is True
+    assert api._window.hidden is False
+    assert api._window.destroyed is False
+
+
+def test_macos_native_close_delegate_only_intercepts_minimize(monkeypatch) -> None:
+    from argusai.gui.macos_titlebar import _close_delegate_class
+
+    class BrowserView:
+        class WindowDelegate:
+            pass
+
+        @staticmethod
+        def should_close(window):
+            closed.append(window)
+            return True
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    closed = []
+    api = _Api()
+    delegate = _close_delegate_class(BrowserView)()
+    delegate.argus_api = api
+    assert delegate.windowShouldClose_(None) is False
+    assert api._window.minimized is True
+    assert closed == []
+
+    api.settings_mgr.get().gui_close_to_tray = False
+    assert delegate.windowShouldClose_(None) is True
+    assert closed == [api._window]
 
 
 def test_quit_application_destroys_even_when_tray_enabled(monkeypatch) -> None:

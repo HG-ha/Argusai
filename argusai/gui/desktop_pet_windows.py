@@ -141,7 +141,7 @@ class WindowsPetAnimation:
                 self.drag = (point.X, point.Y, self.form.Left, self.form.Top, False)
                 self.drag_pointer = (point.X, point.Y)
                 self.form.Capture = True
-            elif event.Button == MouseButtons.Right:
+            elif event.Button == MouseButtons.Right and self.drag is None:
                 import threading
                 from .desktop_pet import _PetBridge
                 threading.Thread(target=_PetBridge(controller).menu, daemon=True).start()
@@ -176,26 +176,15 @@ class WindowsPetAnimation:
                 self.form.Left, self.form.Top = contain_body(left+dx, top+dy,
                     body_bounds('drag-'+direction, self.width), self.work_area)
         def up(sender, event):
-            if self.drag is None:
+            if self.drag is None or event.Button != MouseButtons.Left:
                 return
             point = self.form.PointToScreen(event.Location)
             moved = self.drag[-1] or abs(point.X-self.drag[0]) + abs(point.Y-self.drag[1]) > 3
-            self.drag = None
-            self.drag_pointer = None
-            self.form.Capture = False
-            controller.dragging = False
-            if moved:
-                controller.release_until = time.monotonic() + .45
-            self.next_status = 0
-            if moved:
-                from .desktop_pet import _PetBridge
-                _PetBridge(controller).save_position()
-                controller.snap_to_edge()
-            else:
-                self._open()
+            self._finish_pointer(moved=moved, clicked=True)
         self.form.MouseDown += down
         self.form.MouseMove += move
         self.form.MouseUp += up
+        self.form.MouseCaptureChanged += self._on_capture_changed
         self.form.VisibleChanged += self._on_visibility_changed
         self.timer = Timer()
         self.timer.Interval = 16
@@ -203,6 +192,27 @@ class WindowsPetAnimation:
         self.timer.Start()
         self._tick(None, None)
         self._contain()
+
+    def _on_capture_changed(self, *_):
+        if self.drag is not None and not self.form.Capture:
+            self._finish_pointer(moved=self.drag[-1], clicked=False)
+
+    def _finish_pointer(self, *, moved, clicked):
+        self.drag = None
+        self.drag_pointer = None
+        if self.form.Capture:
+            self.form.Capture = False
+        self.controller.dragging = False
+        self.next_status = 0
+        if moved:
+            from .desktop_pet import _PetBridge
+
+            self.controller.release_until = time.monotonic() + .45
+            _PetBridge(self.controller).save_position()
+            if clicked:
+                self.controller.snap_to_edge()
+        elif clicked:
+            self._open()
 
     def _repair_surface(self):
         self.hwnd = _ensure_transparent_surface(self.form, self.user)
@@ -404,6 +414,7 @@ class WindowsPetAnimation:
         if self.closed:
             return
         self.closed = True
+        self.form.MouseCaptureChanged -= self._on_capture_changed
         self.form.update_title_bar_theme = self._original_theme
         self.timer.Stop()
         self.timer.Dispose()

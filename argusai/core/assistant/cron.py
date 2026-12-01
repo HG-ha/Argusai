@@ -247,6 +247,10 @@ def normalize_job(raw: Any, *, data_root: str | Path | None = None) -> dict[str,
         session_id = validate_session_id(session_id or "default")
     elif session_id:
         session_id = validate_session_id(session_id)
+        if destination == "dedicated_session" and not session_id.startswith("cron-"):
+            # A destination change may carry over the ID of a regular chat.
+            # Dedicated jobs create their own thread on the first run.
+            session_id = ""
     origin_raw = str(raw.get("origin_session_id") or "").strip()
     origin_session_id = ""
     if origin_raw:

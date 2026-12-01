@@ -31,7 +31,6 @@ import SandboxPanel from './SandboxPanel.vue'
 import WorkbenchTooltipHost from './workbench/WorkbenchTooltipHost.vue'
 import { useAssistantTabs } from '../composables/useAssistantTabs.js'
 import { useSandboxBrowser } from '../composables/useSandboxBrowser.js'
-import { useMediaPreview } from '../composables/useMediaPreview.js'
 import { useUiContextPublisher } from '../composables/useUiContextPublisher.js'
 import { useSidebarCollapse } from '../composables/useSidebarCollapse.js'
 import { useUpdates, startUpdateMonitor, stopUpdateMonitor } from '../composables/useUpdates.js'
@@ -86,7 +85,7 @@ const {
   MAX_TABS,
 } = useAssistantTabs()
 const sandboxBrowser = useSandboxBrowser()
-const mediaPreview = useMediaPreview()
+const pairedWorkspace = computed(() => showAssistant.value && sandboxBrowser.state.open)
 const sandboxSessionId = computed(() =>
   sandboxBrowser.state.sessionId || activeTab.value?.sessionId || '',
 )
@@ -98,19 +97,7 @@ function onExplainSendToAssistant() {
   const pending = explainState.pending
   const ref = pending?.selectionReference
   if (!ref?.file_path) return
-  try {
-    window.dispatchEvent(new CustomEvent('argusai:reference-file', {
-      detail: {
-        file_path: ref.file_path,
-        file_name: ref.file_name || '',
-        start_line: ref.start_line,
-        start_column: ref.start_column,
-        end_line: ref.end_line,
-        end_column: ref.end_column,
-        text: ref.text,
-      },
-    }))
-  } catch (_) {}
+  onSandboxReferenceFile({ ...ref, session_id: pending.sessionId || sandboxSessionId.value })
   closeExplain()
 }
 const assistantContext = computed(() => ({
@@ -285,18 +272,6 @@ onErrorCaptured((err, instance, info) => {
   return false
 })
 
-// Opening the sandbox workspace takes over the main content area; collapse
-// the assistant into the FAB so the user gets maximum space for files.
-watch(() => sandboxBrowser.state.open, (open) => {
-  if (open) showAssistant.value = false
-})
-
-// Same affordance for conversation file preview: collapse the assistant panel
-// so MediaPreview gets the main area while the FAB stays reachable (z-index stack).
-watch(() => mediaPreview.state.open, (open) => {
-  if (open) showAssistant.value = false
-})
-
 // If the sandbox workspace is open but empty for the old session, switch it to
 // match the conversation the user just focused (tab switch / history session).
 watch(
@@ -308,10 +283,13 @@ watch(
 )
 
 function onSandboxReferenceFile(payload) {
+  const sessionId = payload.session_id || sandboxSessionId.value
+  if (sessionId && activeTab.value?.sessionId !== sessionId && !openTab({ sessionId })) {
+    showToast(t('assistant.tabMaxReached', { n: MAX_TABS }), 'info')
+    return
+  }
   showAssistant.value = true
-  try {
-    window.dispatchEvent(new CustomEvent('argusai:reference-file', { detail: payload }))
-  } catch (_) {}
+  window.dispatchEvent(new CustomEvent('argusai:reference-file', { detail: payload }))
 }
 
 function onAssistantFabDragOver(e) {
@@ -885,6 +863,7 @@ const naiveTheme = computed(() => theme.effective === 'dark' ? darkTheme : light
     <SandboxPanel
       v-if="sandboxBrowser.state.open"
       :session-id="sandboxSessionId"
+      :paired="pairedWorkspace"
       :page="assistantContext.route"
       :context="assistantContext"
       :avoid-titlebar="showCustomTitlebar"
@@ -920,10 +899,12 @@ const naiveTheme = computed(() => theme.effective === 'dark' ? darkTheme : light
   </button>
   <AssistantPanel
     :visible="showAssistant"
+    :paired="pairedWorkspace"
     :page="route.name"
     :context="assistantContext"
     :avoid-titlebar="showCustomTitlebar"
     @close="closeAssistant"
+    @open="handleOpenAssistantEvent"
     @toggle="toggleAssistant"
   />
   <MediaPreview />

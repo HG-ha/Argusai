@@ -30,6 +30,9 @@ const sessionsLoading = ref(false)
 const webhookSecret = ref('')
 const webhookUrlValue = ref('')
 const form = reactive(emptyForm())
+const dedicatedSessionId = computed(() => jobs.value.find(job =>
+  job.id === form.id && job.destination === 'dedicated_session',
+)?.session_id || '')
 let refreshTimer = null
 
 const tagOptions = computed(() => {
@@ -277,7 +280,9 @@ function jobPayload() {
     destination: form.destination,
     // For new-session jobs the backend stores the latest run's session id here;
     // preserving it on edit keeps the existing "open session" recovery path.
-    session_id: String(form.sessionId || '').trim(),
+    session_id: form.destination === 'dedicated_session'
+      ? dedicatedSessionId.value
+      : String(form.sessionId || '').trim(),
     origin_session_id: form.originSessionId,
     schedule,
     tags: tagsFromText(form.tagsText),
@@ -897,7 +902,7 @@ onUnmounted(() => {
               />
               <input
                 v-else
-                :value="form.sessionId || t('cron.dedicatedSessionPending')"
+                :value="dedicatedSessionId || t('cron.dedicatedSessionPending')"
                 type="text"
                 disabled
               />

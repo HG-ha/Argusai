@@ -920,16 +920,7 @@ class AssistantCronMixin:
         from argusai.core.assistant.messages import ChatMessage
 
         session = self._ensure_session(origin)
-        name = f"Cron · {str(job.get('name') or job.get('id') or 'job')[:40]}"
         path = self._session_path(origin)
-        if path.exists():
-            try:
-                import json
-
-                data = json.loads(path.read_text(encoding="utf-8"))
-                name = str(data.get("name") or name)
-            except Exception:
-                pass
         job_id = str(job.get("id") or "")
         job_name = str(job.get("name") or job_id or "job")[:60]
         timestamp = time.time()
@@ -959,7 +950,7 @@ class AssistantCronMixin:
         session.events.append(event)
         if len(session.events) > 2000:
             del session.events[:-2000]
-        self._save_session(path, session, name)
+        self._save_session(path, session, "")
 
         runtime_payload = json.dumps({
             "event_type": "cron_result",
@@ -1034,7 +1025,7 @@ class AssistantCronMixin:
             if processed
             else ("deferred_busy" if busy_reason else "projected_fallback")
         )
-        self._save_session(path, session, name)
+        self._save_session(path, session, "")
         self._notify_assistant_session_updated(
             origin,
             reason="cron_result",

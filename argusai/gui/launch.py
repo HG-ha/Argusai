@@ -280,7 +280,7 @@ def main() -> None:
         easy_drag=False,
         maximized=geom.maximized,
         hidden=start_hidden,
-        focus=not start_hidden,
+        focus=sys.platform == "darwin" or not start_hidden,
         # Match the dark theme's ``--bg`` (#1e1e1e) so that the brief window
         # areas the WebView hasn't painted yet — visible during drag, resize,
         # or before the first frame — don't flash the platform's default
@@ -293,6 +293,10 @@ def main() -> None:
     api._desktop_pet = DesktopPet(api)
     api._window = window
     api._window_maximized = geom.maximized
+    if sys.platform == "darwin":
+        from .macos_titlebar import bind_close_to_dock
+
+        bind_close_to_dock(window, api)
 
     # Keep the bridge toggle in sync when Windows changes state outside the
     # Vue button path (Snap Layouts, taskbar restore, Win+Arrow, etc.).  Without
@@ -390,12 +394,11 @@ def main() -> None:
 
     def _on_window_closing() -> bool:
         nonlocal shutdown_worker
-        if not getattr(api, "_quit_requested", False) and api.close_to_tray_enabled():
-            try:
-                api.hide_window_to_tray()
-            except Exception:
-                log.debug("gui.close-to-tray hide failed", exc_info=True)
-            return False
+        # Cocoa distinguishes native window close in its NSWindow delegate.
+        # Its app delegate calls this same pywebview event when handling ⌘Q.
+        if sys.platform != "darwin" and api.close_to_tray_enabled():
+            if api.hide_window_to_tray().get("ok"):
+                return False
         # From here the master window is taking the process down, whether the
         # request came from Dock/Menu Quit or from an ordinary close on a
         # platform without close-to-tray. Auxiliary windows must not interpret

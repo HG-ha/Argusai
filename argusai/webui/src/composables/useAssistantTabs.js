@@ -130,6 +130,8 @@ function makeTab(sessionId, opts = {}) {
     activeRunId: '',
     streamOffset: 0,
     liveJob: null,
+    resumeJobId: '',
+    recoveryPrompt: '',
     agentThreads: [],
     autoFollowScroll: true,
     // Tool confirmation state
@@ -308,6 +310,8 @@ function replaceActiveTabSession(sessionId) {
   target.activeRunId = ''
   target.streamOffset = 0
   target.liveJob = null
+  target.resumeJobId = ''
+  target.recoveryPrompt = ''
   target.agentThreads = []
   target.autoFollowScroll = true
   target.pendingTool = null

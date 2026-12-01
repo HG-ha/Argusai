@@ -2137,3 +2137,47 @@ body.panel-dragging *::after {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
+
+/* Keep both work surfaces reachable without altering either floating position. */
+.assistant-panel.workspace-paired,
+.sandbox-workspace.workspace-paired {
+  --paired-chat-width: clamp(360px, 38vw, 580px);
+  top: calc(var(--titlebar-h, 0px) + 12px);
+  bottom: 12px;
+  height: auto;
+  min-width: 0;
+  min-height: 0;
+  max-height: none;
+}
+.assistant-panel.workspace-paired {
+  right: 12px;
+  left: auto;
+  width: var(--paired-chat-width);
+}
+.sandbox-workspace.workspace-paired {
+  left: 12px;
+  right: calc(var(--paired-chat-width) + 24px);
+  width: auto;
+}
+@media (max-width: 920px) {
+  .assistant-panel.workspace-paired,
+  .sandbox-workspace.workspace-paired {
+    left: 12px;
+    right: 12px;
+    width: auto;
+  }
+  .sandbox-workspace.workspace-paired {
+    bottom: 56vh;
+  }
+  .assistant-panel.workspace-paired {
+    top: calc(44vh + 12px);
+  }
+}
+
+.workbench-reference-details {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.workbench-reference-details summary { cursor: pointer; }
+.assistant-job-recovery { flex-wrap: wrap; }
+.assistant-job-actions { display: flex; flex-wrap: wrap; gap: 6px; }

@@ -349,7 +349,25 @@ def test_block_payload_view_handles_non_dict() -> None:
 # ---------------------------------------------------------------------------
 
 def test_selection_reference_kinds_constant() -> None:
-    assert set(SELECTION_REFERENCE_KINDS) == {"image_attachment", "message", "file_selection"}
+    assert set(SELECTION_REFERENCE_KINDS) == {"image_attachment", "message", "file_selection", "workbench_reference"}
+
+
+def test_workbench_reference_carries_only_bounded_text_and_label() -> None:
+    reference = {
+        "kind": "workbench_reference",
+        "label": " Flow #42 ",
+        "text": " HTTP 200 ",
+        "file_path": "credentials.json",
+    }
+
+    normalized = normalize_selection_reference(reference)
+
+    assert normalized == {"kind": "workbench_reference", "label": "Flow #42", "text": "HTTP 200"}
+    prompt = selection_reference_to_prompt_text(normalized)
+    assert '"reference": "HTTP 200"' in prompt
+    assert "credentials.json" not in prompt
+    assert normalize_selection_reference({**reference, "text": None}) is None
+    assert len(normalize_selection_reference({**reference, "text": "x" * 2500})["text"]) == 2000
 
 
 def test_normalize_selection_reference_passthrough() -> None:

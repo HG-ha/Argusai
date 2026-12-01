@@ -22,6 +22,9 @@ const selectedFindingKey = ref('')
 const findingListEl = ref(null)
 const loadError = ref('')
 let pollTimer = null
+let pollingTaskId = ''
+const cancelRequested = ref(false)
+const polledAt = ref(Date.now())
 
 const taskId = computed(() => route.params.id)
 
@@ -38,6 +41,7 @@ async function loadOnce() {
   const id = taskId.value; if (!id) return
   try {
     const result = await api.getTask(id)
+    if (id !== taskId.value) return
     if (!result) {
       loadError.value = t('detail.notFound', { id })
       return
@@ -45,6 +49,7 @@ async function loadOnce() {
     task.value = result
     loadError.value = ''
   } catch (e) {
+    if (id !== taskId.value) return
     const msg = e.message || String(e)
     loadError.value = msg
     showToast(t('toast.error', { msg }), 'error')
@@ -73,18 +78,38 @@ function ensurePollingIfActive() {
 
 async function pollEvents() {
   const id = taskId.value; if (!id) return
-  if (document.visibilityState === 'hidden') return
+  if (document.visibilityState === 'hidden' || pollingTaskId === id) return
+  pollingTaskId = id
+  polledAt.value = Date.now()
   try {
     const resp = await api.getTaskEvents(id, sinceIdx.value)
+    if (id !== taskId.value) return
     if (resp.events?.length) { events.value = events.value.concat(resp.events); sinceIdx.value = resp.total }
     if (resp.status === 'running' || resp.status !== task.value?.meta?.status) await loadOnce()
+    if (id !== taskId.value) return
     if (TERMINAL_TASK_STATUSES.has(String(resp.status || '').toLowerCase()) && !task.value?.is_running) {
       stopPolling()
     }
-  } catch (e) { console.warn(e) }
+  } catch (e) {
+    console.warn(e)
+  } finally {
+    if (pollingTaskId === id) pollingTaskId = ''
+  }
 }
 
-async function cancelTask() { await api.cancelTask(taskId.value); showToast(t('toast.taskCancelled')) }
+async function cancelTask() {
+  if (cancelRequested.value) return
+  const id = taskId.value
+  cancelRequested.value = true
+  try {
+    const result = await api.cancelTask(id)
+    if (!result?.ok) throw new Error(result?.error || t('detail.cancelRequestFailed'))
+  } catch (error) {
+    if (taskId.value !== id) return
+    cancelRequested.value = false
+    showToast(error.message || String(error), 'error')
+  }
+}
 async function deleteTask() {
   const ok = await confirmDialog({
     title: t('tasks.confirmDeleteTitle'),
@@ -148,6 +173,13 @@ const checksDone = computed(() => task.value?.meta?.checks_done || 0)
 const checksTotal = computed(() => task.value?.meta?.checks_total || 0)
 const currentCheck = computed(() => task.value?.meta?.current_check || '')
 const progressLabel = computed(() => {
+  if (status.value === 'running' && cancelRequested.value) return t('detail.cancelRequested')
+  const lastUpdate = events.value.at(-1)?.ts || task.value?.meta?.started_at
+  if (status.value === 'running' && lastUpdate && polledAt.value - lastUpdate * 1000 >= 30_000) {
+    return currentCheck.value
+      ? t('detail.checkNoProgress', { current: currentCheck.value })
+      : t('detail.taskNoProgress')
+  }
   if (status.value === 'done') return t('detail.progressDone')
   if (status.value === 'cancelled') return t('detail.progressCancelled')
   if (status.value === 'error') return t('detail.progressError')
@@ -305,6 +337,18 @@ function onFindingKeydown(event) {
   }
 }
 
+function referenceFinding() {
+  const finding = selectedFinding.value
+  if (!finding || !taskId.value) return
+  const label = t('assistant.findingReference', { title: finding.title || finding.id })
+  const text = t('assistant.findingReferenceDetails', {
+    task: taskId.value,
+    finding: finding.uid || finding.id || '—',
+    title: finding.title || '',
+  })
+  window.dispatchEvent(new CustomEvent('argusai:reference-workbench', { detail: { label, text } }))
+}
+
 async function copyEvidence() {
   if (!evidenceText.value) return
   try {
@@ -381,6 +425,7 @@ watch(findingPage, () => {
 })
 watch(taskId, async () => {
   stopPolling()
+  cancelRequested.value = false
   task.value = null
   events.value = []
   sinceIdx.value = 0
@@ -404,7 +449,7 @@ watch(taskId, async () => {
       </div>
       <div class="row-actions">
         <button class="ghost" type="button" @click="loadOnce">{{ t('common.refresh') }}</button>
-        <button v-if="isRunning" class="ghost danger" type="button" @click="cancelTask">{{ t('detail.cancelBtn') }}</button>
+        <button v-if="isRunning" class="ghost danger" type="button" :disabled="cancelRequested" @click="cancelTask">{{ t('detail.cancelBtn') }}</button>
         <button class="btn primary" type="button" :disabled="isRunning" @click="rescanTask">{{ t('detail.rescanBtn') }}</button>
         <button class="ghost danger" type="button" @click="deleteTask">{{ t('detail.deleteBtn') }}</button>
       </div>
@@ -543,6 +588,7 @@ watch(taskId, async () => {
                   <h4>{{ selectedFinding.title || selectedFinding.id }}</h4>
                   <p>{{ selectedFinding.category || selectedFinding.check || selectedFinding.id }}</p>
                 </div>
+                <button type="button" class="ghost sm" @click="referenceFinding">{{ t('assistant.referenceInChat') }}</button>
                 <span class="severity-badge" :class="selectedFinding.severity">
                   {{ t(`severity.${selectedFinding.severity}`) }}
                 </span>

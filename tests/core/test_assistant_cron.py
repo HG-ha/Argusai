@@ -89,6 +89,26 @@ def test_job_accepts_job_owned_dedicated_session(tmp_path: Path) -> None:
     assert job["session_id"] == ""
 
 
+def test_converting_a_fixed_session_job_does_not_adopt_the_regular_chat(tmp_path: Path) -> None:
+    store = CronStore(tmp_path)
+    fixed = store.upsert_job({
+        "name": "follow-up",
+        "prompt": "continue",
+        "destination": "session",
+        "session_id": "original-chat",
+    })
+    assert fixed["session_id"] == "original-chat"
+
+    stale = {**fixed, "destination": "dedicated_session"}
+    assert store.upsert_job(stale)["session_id"] == ""
+    # The same incorrect binding can already exist in a saved job.
+    store._save_jobs([stale])
+    assert store.get_job(fixed["id"])["session_id"] == ""
+
+    dedicated = store.update_job_fields(fixed["id"], session_id="cron-saved-thread")
+    assert store.upsert_job(dedicated)["session_id"] == "cron-saved-thread"
+
+
 def test_scheduler_defers_when_busy(tmp_path: Path) -> None:
     store = CronStore(tmp_path)
     job = store.upsert_job({

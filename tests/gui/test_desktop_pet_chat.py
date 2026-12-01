@@ -71,8 +71,38 @@ def test_pending_approval_is_reported_without_resolution():
     pending = {'id': 'approval'}
     pet.api._assistant_sessions['gui'] = SimpleNamespace(_pending=pending)
     assert events(pet, 'gui', 'run')['pending']
+    hub.finish('run')
+    assert snapshot(pet, 'gui')['pending']
     assert pet.api._assistant_sessions['gui']._pending == pending
     assert calls == []
+
+
+def test_snapshot_recovers_from_deleted_selection_and_status_refresh_skips_history():
+    pet, _, _ = controller()
+    pet.chat_session_id = 'deleted'
+    assert snapshot(pet)['session_id'] == 'gui'
+    pet.chat_session_id = 'different'
+
+    def unexpected_history(_sid):
+        raise AssertionError('status refresh must not read message history')
+
+    pet.api.get_assistant_history = unexpected_history
+    assert snapshot(pet, 'gui', include_history=False)['messages'] == []
+    assert pet.chat_session_id == 'different'
+
+
+def test_terminal_results_preserve_failures_and_authoritative_replies():
+    pet, _, hub = controller()
+    snapshot(pet)
+    hub.create('failed', 'gui')
+    hub.publish('failed', {'kind': 'run_done', 'result': {'ok': False, 'error': 'Model unavailable'}})
+    hub.finish('failed')
+    assert events(pet, 'gui', 'failed')['events'] == [{'kind': 'error', 'text': 'Model unavailable'}]
+
+    hub.create('done', 'gui')
+    hub.publish('done', {'kind': 'run_done', 'result': {'ok': True, 'text': 'Complete reply'}})
+    hub.finish('done')
+    assert events(pet, 'gui', 'done')['events'] == [{'kind': 'reply', 'text': 'Complete reply'}]
 
 
 def test_click_toggles_actions_and_chat_requires_explicit_selection():
@@ -94,6 +124,12 @@ def test_click_toggles_actions_and_chat_requires_explicit_selection():
     pet.chat_mode = 'chat'
     bridge.dismiss_actions()
     assert pet.chat_visible  # Stale toolbar blur must not close the chat.
+    pet.chat_mode = 'menu'
+    bridge.dismiss_actions('toolbar')
+    assert pet.chat_visible
+    size = (pet.chat_width, pet.chat_height)
+    bridge.chat_layout(420, 420, 'chat')
+    assert (pet.chat_width, pet.chat_height) == size
     pet.chat_mode = 'toolbar'
     bridge.dismiss_actions()
     assert not pet.chat_visible

@@ -9,6 +9,7 @@ the window is missing or pywebview raised an error.
 from __future__ import annotations
 
 import logging
+import sys
 from typing import Any
 
 from argusai.gui.window_geometry import clamp_size, clamp_to_work_area
@@ -153,11 +154,12 @@ class WindowMixin:
             if not close_to_tray_supported():
                 return False
             tray = getattr(self, "_tray", None)
-            if tray is not None and not tray.icon_visible():
+            if sys.platform == "win32" and tray is not None and not tray.icon_visible():
                 return False
             return bool(getattr(self.settings_mgr.get(), "gui_close_to_tray", True))
         except Exception:
-            return True
+            log.debug("could not read close-to-tray state", exc_info=True)
+            return False
 
     def hide_window_to_tray(self) -> dict[str, Any]:
         if not self._window:
@@ -170,7 +172,7 @@ class WindowMixin:
                 previous.update({"focused": False, "visible": False})
                 publish_attention(previous)
             hide = getattr(self._window, "hide", None)
-            if callable(hide):
+            if sys.platform != "darwin" and callable(hide):
                 hide()
             else:
                 self._window.minimize()
@@ -183,17 +185,22 @@ class WindowMixin:
             return {"ok": False, "error": "no window"}
         try:
             show = getattr(self._window, "show", None)
-            if callable(show):
-                show()
-            if getattr(self, "_window_maximized", False):
-                maximize = getattr(self._window, "maximize", None)
-                if callable(maximize):
-                    maximize()
-            else:
-                restore = getattr(self._window, "restore", None)
+            restore = getattr(self._window, "restore", None)
+            if sys.platform == "darwin":
                 if callable(restore):
                     restore()
-            self._win32_reveal_form()
+                if callable(show):
+                    show()
+            else:
+                if callable(show):
+                    show()
+                if getattr(self, "_window_maximized", False):
+                    maximize = getattr(self._window, "maximize", None)
+                    if callable(maximize):
+                        maximize()
+                elif callable(restore):
+                    restore()
+                self._win32_reveal_form()
             publish_attention = getattr(self, "set_app_attention_state", None)
             if callable(publish_attention):
                 previous = dict(getattr(self, "_app_attention_state", {}) or {})

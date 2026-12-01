@@ -142,6 +142,8 @@ const settings = reactive({
 // during hydration may schedule an autosave, even if load() grows more awaits.
 const settingsHydrating = ref(true)
 const closeToTray = ref(true)
+const closeToDock = computed(() => state.platform === 'darwin')
+const hasCloseDestination = computed(() => closeToDock.value || state.platform === 'win32')
 const desktopPet = ref(false)
 const desktopPetSaving = ref(false)
 const desktopPetSnap = ref(false)
@@ -3000,14 +3002,14 @@ watch(() => route.params.section, (section) => {
             @update:value="setPreferred"
           />
         </div>
-        <div class="appearance-row">
+        <div v-if="hasCloseDestination" class="appearance-row">
           <div class="appearance-copy">
-            <label>{{ t('settings.closeToTray') }}</label>
-            <div class="hint">{{ t('settings.closeToTrayHint') }}</div>
+            <label>{{ t(closeToDock ? 'settings.closeToDock' : 'settings.closeToTray') }}</label>
+            <div class="hint">{{ t(closeToDock ? 'settings.closeToDockHint' : 'settings.closeToTrayHint') }}</div>
           </div>
           <NSwitch
             :value="closeToTray"
-            :aria-label="t('settings.closeToTray')"
+            :aria-label="t(closeToDock ? 'settings.closeToDock' : 'settings.closeToTray')"
             @update:value="onCloseToTrayChange"
           />
         </div>

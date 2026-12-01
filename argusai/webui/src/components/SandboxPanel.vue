@@ -4,25 +4,26 @@
     <aside
       v-if="state.open"
       class="sandbox-workspace"
-      :class="{ maximized: isMaximized }"
-      :style="panelStyle"
+      :class="{ maximized: isMaximized && !paired, 'workspace-paired': paired }"
+      :style="paired ? null : panelStyle"
       role="dialog"
       aria-modal="false"
       aria-labelledby="sandbox-workspace-title"
     >
-      <div class="sb-resize-handle north" @pointerdown="startPanelResize('n', $event)"></div>
-      <div class="sb-resize-handle south" @pointerdown="startPanelResize('s', $event)"></div>
-      <div class="sb-resize-handle east" @pointerdown="startPanelResize('e', $event)"></div>
-      <div class="sb-resize-handle west" @pointerdown="startPanelResize('w', $event)"></div>
-      <div class="sb-resize-handle northwest" @pointerdown="startPanelResize('nw', $event)"></div>
-      <div class="sb-resize-handle northeast" @pointerdown="startPanelResize('ne', $event)"></div>
-      <div class="sb-resize-handle southwest" @pointerdown="startPanelResize('sw', $event)"></div>
-      <div class="sb-resize-handle southeast" @pointerdown="startPanelResize('se', $event)"></div>
+      <div v-if="!paired" class="sb-resize-handle north" @pointerdown="startPanelResize('n', $event)"></div>
+      <div v-if="!paired" class="sb-resize-handle south" @pointerdown="startPanelResize('s', $event)"></div>
+      <div v-if="!paired" class="sb-resize-handle east" @pointerdown="startPanelResize('e', $event)"></div>
+      <div v-if="!paired" class="sb-resize-handle west" @pointerdown="startPanelResize('w', $event)"></div>
+      <div v-if="!paired" class="sb-resize-handle northwest" @pointerdown="startPanelResize('nw', $event)"></div>
+      <div v-if="!paired" class="sb-resize-handle northeast" @pointerdown="startPanelResize('ne', $event)"></div>
+      <div v-if="!paired" class="sb-resize-handle southwest" @pointerdown="startPanelResize('sw', $event)"></div>
+      <div v-if="!paired" class="sb-resize-handle southeast" @pointerdown="startPanelResize('se', $event)"></div>
 
       <header
-        class="sb-head sb-head-draggable"
-        :title="t('explorer.dragTitle')"
-        @pointerdown="startPanelDrag"
+        class="sb-head"
+        :class="{ 'sb-head-draggable': !paired }"
+        :title="paired ? undefined : t('explorer.dragTitle')"
+        @pointerdown="!paired && startPanelDrag($event)"
       >
         <div class="sb-head-title">
           <span class="sb-head-icon" aria-hidden="true">
@@ -39,6 +40,7 @@
         </div>
         <div class="sb-head-actions" data-no-drag>
           <button
+            v-if="!paired"
             type="button"
             class="ghost icon sb-head-iconbtn"
             :title="isMaximized ? t('explorer.restoreWindow') : t('explorer.maximizeWindow')"
@@ -272,6 +274,7 @@ const props = defineProps({
   page: { type: String, default: '' },
   context: { type: Object, default: null },
   avoidTitlebar: { type: Boolean, default: false },
+  paired: Boolean,
 })
 
 const emit = defineEmits(['reference-file'])
@@ -492,6 +495,7 @@ function onReferenceFile(payload) {
   if (!rel) return
   state.selectedPath = rel
   emit('reference-file', {
+    session_id: activeSessionId.value,
     file_path: rel,
     file_name: payload?.file_name || rel.split('/').pop() || rel,
     start_line: payload?.start_line,
@@ -621,6 +625,7 @@ function referenceSelected() {
   const paths = selectedPaths.value
   if (!paths.length) return
   emit('reference-file', {
+    session_id: activeSessionId.value,
     files: paths.map(p => ({ file_path: p, file_name: p.split('/').pop() || p })),
   })
 }

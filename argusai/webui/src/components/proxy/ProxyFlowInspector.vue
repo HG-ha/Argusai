@@ -278,15 +278,11 @@ async function copyCurl() {
 }
 
 function askAssistant() {
-  const f = props.flow
-  let text = t('proxy.aiPrompt', { id: f.id, method: f.method, url: f.url, status: f.status || f.error || '—' })
-  if (props.findings.length) {
-    const rules = [...new Set(props.findings.map(ruleLabel))].join(t('proxy.listSeparator'))
-    text += ` ${t('proxy.aiPromptFindings', { rules })}`
-  }
-  if (props.decrypted) text += ` ${t('proxy.aiPromptDecrypted')}`
-  else if (hasDecoded.value) text += ` ${t('proxy.aiPromptEncrypted')}`
-  window.dispatchEvent(new CustomEvent('argusai:assistant-insert-text', { detail: { text, open: true } }))
+  const { id, method, status } = props.flow
+  if (id == null) return
+  const label = t('assistant.proxyReference', { id, method })
+  const text = label + ' · HTTP ' + (status || '—')
+  window.dispatchEvent(new CustomEvent('argusai:reference-workbench', { detail: { label, text } }))
 }
 
 function saveBody() {
@@ -322,7 +318,7 @@ function saveBodyAs() {
         <button type="button" class="tiny" @click="wb.copy(flow.url, 'proxy.urlCopied')">{{ t('proxy.copyUrl') }}</button>
         <button type="button" class="tiny" :disabled="!detail" @click="copyCurl">{{ t('proxy.copyCurl') }}</button>
         <button v-if="!isWebsocket" type="button" class="tiny" @click="createRewrite">{{ t('proxy.rewrite.fromFlow') }}</button>
-        <button type="button" class="tiny proxy-ask-ai" @click="askAssistant">{{ t('proxy.askAi') }}</button>
+        <button type="button" class="tiny proxy-ask-ai" @click="askAssistant">{{ t('assistant.referenceInChat') }}</button>
       </div>
     </header>
 

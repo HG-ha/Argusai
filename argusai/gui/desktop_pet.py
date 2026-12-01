@@ -35,8 +35,24 @@ def prepare_pet_display_backend():
         os.environ.setdefault('QT_QPA_PLATFORM', 'xcb')
 
 
-def configure_pet_window(window):
+def configure_pet_window(window, position=None):
     window.evaluate_js = window.run_js
+    if sys.platform == 'darwin':
+        def prepare_floating_window():
+            import AppKit
+
+            native = window.native
+            native.setLevel_(AppKit.NSFloatingWindowLevel)
+            native.setExcludedFromWindowsMenu_(True)
+            native.setCollectionBehavior_(native.collectionBehavior() | AppKit.NSWindowCollectionBehaviorIgnoresCycle)
+            screens = AppKit.NSScreen.screens() if position is not None else ()
+            if len(screens):
+                # Cocoa interprets create_window(x, y) relative to its active screen.
+                # Persisted pet coordinates are relative to the primary screen's top edge.
+                frame = screens[0].frame()
+                x, y = position
+                native.setFrameTopLeftPoint_(AppKit.NSPoint(x, frame.origin.y + frame.size.height - y))
+        window.events.before_show += prepare_floating_window
     if sys.platform == 'win32':
         # Apply before first Show(), so auxiliary windows never get a taskbar tab.
         def prepare_tool_window():
@@ -60,6 +76,55 @@ def configure_pet_window(window):
                 GLib.idle_add(lambda: window.native.set_size_request(width, height))
                 original_resize(width, height, *args, **kwargs)
             window.resize = resize_fixed
+
+
+def _show_companion_window(window, *, visible, focus=False):
+    if sys.platform != 'darwin':
+        if visible():
+            window.show()
+        return
+
+    from PyObjCTools import AppHelper
+
+    def show():
+        if not visible():
+            return
+        native = window.native
+        native.focus = focus
+        if focus:
+            from AppKit import NSApplication
+
+            native.makeKeyAndOrderFront_(None)
+            NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+        else:
+            if native.isKeyWindow():
+                native.orderOut_(None)
+            native.orderFrontRegardless()
+
+    AppHelper.callAfter(show)
+
+
+def _notify_companion_visibility(window, script):
+    if sys.platform == 'win32':
+        browser = getattr(getattr(window, 'native', None), 'browser', None)
+        execute = getattr(getattr(browser, 'webview', None), 'ExecuteScriptAsync', None)
+        if callable(execute):
+            from .tray import run_on_winforms_ui
+
+            run_on_winforms_ui(lambda: execute(script))
+            return
+    if sys.platform != 'darwin':
+        window.run_js(script)
+        return
+
+    from PyObjCTools import AppHelper
+
+    def notify():
+        host = window.gui.BrowserView.instances.get(window.uid)
+        if host is not None and host.webview is not None:
+            host.webview.evaluateJavaScript_completionHandler_(script, None)
+
+    AppHelper.callAfter(notify)
 
 
 @lru_cache(maxsize=1)
@@ -290,47 +355,55 @@ class _PetBridge:
 
     def interact(self) -> dict:
         c = self._controller
-        c.interaction_until = time.monotonic() + 4
-        if c.chat_visible:
-            self.chat_hide()
-        else:
-            c.show_chat(toolbar=True)
+        with c.lock:
+            c.interaction_until = time.monotonic() + 4
+            if c.chat_visible:
+                c.hide_chat()
+            else:
+                c.show_chat(toolbar=True)
         return {'ok': True}
 
     def chat_open(self) -> dict:
         self._controller.show_chat()
         return {'ok': True}
 
-    def chat_snapshot(self, session_id: str = '') -> dict:
+    def chat_snapshot(self, session_id: str = '', include_history: bool = True) -> dict:
+        c = self._controller
+        mode = c.chat_mode
+        locale = getattr(c.api, '_locale', 'zh')
+        if mode != 'chat':
+            return {'ok': True, 'mode': mode, 'locale': locale,
+                    'snap': bool(c.api.settings_mgr.get().gui_pet_snap)}
         from .desktop_pet_chat import snapshot
-        return {**snapshot(self._controller, session_id), 'mode': self._controller.chat_mode,
-                'locale': getattr(self._controller.api, '_locale', 'zh')}
+        return {**snapshot(c, session_id, include_history=include_history), 'mode': mode, 'locale': locale}
 
     def menu(self) -> dict:
         self._controller.show_chat(menu=True)
         return {'ok': True}
 
-    def dismiss_actions(self) -> dict:
+    def dismiss_actions(self, mode: str = '') -> dict:
         # A delayed blur from the icon strip must not close a newly opened chat.
-        if self._controller.chat_mode != 'chat':
-            return self.chat_hide()
+        c = self._controller
+        with c.lock:
+            if c.chat_mode != 'chat' and (not mode or c.chat_mode == mode):
+                c.hide_chat()
         return {'ok': True}
 
     def chat_hide(self) -> dict:
-        c = self._controller
-        c.chat_visible = False
-        if c.chat_window is not None:
-            c.chat_window.run_js('window.petChatVisibility && window.petChatVisibility(false)')
-            c.chat_window.hide()
+        self._controller.hide_chat()
         return {'ok': True}
 
-    def chat_layout(self, height: int = 52, width: int = 280) -> dict:
+    def chat_layout(self, height: int = 52, width: int = 280, mode: str = '') -> dict:
         c = self._controller
-        c.chat_height = min(420, max(44, int(height)))
-        c.chat_width = min(420, max(132, int(width)))
-        if c.chat_window is not None:
-            c.chat_window.resize(c.chat_width, c.chat_height)
-            c.position_chat()
+        with c.lock:
+            if not c.chat_visible or (mode and mode != c.chat_mode):
+                return {'ok': True}
+            size = (min(420, max(132, int(width))), min(420, max(44, int(height))))
+            if size != (c.chat_width, c.chat_height):
+                c.chat_width, c.chat_height = size
+                if c.chat_window is not None:
+                    c.chat_window.resize(*size)
+                    c.position_chat()
         return {'ok': True}
 
     def chat_new(self) -> dict:
@@ -351,6 +424,7 @@ class _PetBridge:
 
     def open_assistant(self) -> dict:
         c = self._controller
+        c.hide_chat()
         result = c.api.show_window_from_tray()
         sid = c.chat_session_id or c.activity.session_id
         if sid not in c.chat_session_ids and sid not in (getattr(c.api, "_app_attention_state", {}).get("open_session_ids") or []):
@@ -363,6 +437,8 @@ class _PetBridge:
 
     def move(self, dx: int, dy: int) -> None:
         c = self._controller
+        if not c._enabled or c._closing:
+            return
         c.drag_direction = drag_direction(dx, dy, getattr(c, 'drag_direction', 'up'))
         if not c.dragging and c.chat_visible:
             self.chat_hide()
@@ -390,6 +466,8 @@ class _PetBridge:
         return self._controller.api.set_desktop_pet_enabled(False)
 
     def finish_drag(self) -> None:
+        if not self._controller.dragging:
+            return
         self._controller.dragging = False
         self._controller.release_until = time.monotonic() + .45
         self.save_position()
@@ -411,6 +489,7 @@ class DesktopPet:
         self.activity_lock = threading.RLock()
         self.activity = PetActivity()
         self._closing = False
+        self._enabled = False
         self._native_animation = None
         self.interaction_until = 0.0
         self.chat_window = None
@@ -433,13 +512,16 @@ class DesktopPet:
 
     def set_enabled(self, enabled: bool) -> None:
         with self.lock:
+            if self._closing:
+                return
+            self._enabled = enabled
             if not enabled:
+                self.hide_chat()
+                self.dragging = False
+                self.snap_generation += 1
                 if self.window is not None:
-                    self.window.run_js("window.petVisibility && window.petVisibility(false)")
+                    _notify_companion_visibility(self.window, "window.petVisibility && window.petVisibility(false)")
                     self.window.hide()
-                if self.chat_window is not None:
-                    self.chat_window.run_js('window.petChatVisibility && window.petChatVisibility(false)')
-                    self.chat_window.hide()
                 return
             if sys.platform.startswith('linux'):
                 import webview
@@ -448,14 +530,15 @@ class DesktopPet:
                     if 'Wayland' in type(Gdk.Display.get_default()).__name__:
                         raise RuntimeError('Wayland 不支持桌宠绝对定位；请使用 GDK_BACKEND=x11 argusai --gui 启动后启用桌宠。')
             if self.window is not None:
-                self.window.show()
-                self.window.run_js("window.petVisibility && window.petVisibility(true)")
+                self._reveal_pet()
                 return
             import webview
-            from .window_geometry import get_work_area
             settings = self.api.settings_mgr.get()
-            ax, ay, aw, ah = pet_work_area()
-            width, height = pet_dimensions((ax, ay, aw, ah), getattr(settings, 'gui_pet_scale', 1))
+            area = pet_work_area()
+            if sys.platform != 'win32' and settings.gui_pet_x is not None and settings.gui_pet_y is not None:
+                area = nearest_area(settings.gui_pet_x, settings.gui_pet_y, pet_work_areas())
+            ax, ay, aw, ah = area
+            width, height = pet_dimensions(area, getattr(settings, 'gui_pet_scale', 1))
             self.pet_width, self.pet_height = width, height
             x = settings.gui_pet_x if settings.gui_pet_x is not None else ax + aw - width
             y = settings.gui_pet_y if settings.gui_pet_y is not None else ay + ah - height
@@ -468,15 +551,26 @@ class DesktopPet:
                 js_api=_PetBridge(self), width=width, height=height, x=x, y=y,
                 min_size=(64, 64), frameless=True, transparent=True, on_top=True,
                 resizable=False, easy_drag=False, shadow=False, focus=False,
-                background_color='#000000',
+                background_color='#000000', hidden=sys.platform == 'darwin',
             )
             # The companion needs only fire-and-forget bridge callbacks.
             # pywebview's default evaluate_js wraps callbacks in eval, which
             # WebKit correctly rejects under these pages' strict CSP.
-            configure_pet_window(self.window)
+            configure_pet_window(self.window, position=(x, y))
 
             self.window.events.closing += self._on_closing
             self.window.events.loaded += self._prepare_native_window
+            if sys.platform == 'darwin':
+                self.window.events.loaded += self._reveal_pet
+                if self.window.events.loaded.is_set():
+                    self._reveal_pet()
+
+    def _reveal_pet(self) -> None:
+        window = self.window
+        if window is None or not self._enabled or self._closing:
+            return
+        _show_companion_window(window, visible=lambda: self._enabled and self.window is window)
+        _notify_companion_visibility(window, "window.petVisibility && window.petVisibility(true)")
 
     def _prepare_native_window(self) -> None:
         if sys.platform != 'win32' or self.window is None:
@@ -484,22 +578,21 @@ class DesktopPet:
         from .tray import run_on_winforms_ui
         from .desktop_pet_windows import WindowsPetAnimation
         def prepare():
-            if self.window is not None:
+            if not self._closing and self.window is not None and self._native_animation is None:
                 self._native_animation = WindowsPetAnimation(self)
         run_on_winforms_ui(prepare)
 
     def show_chat(self, menu=False, toolbar=False) -> None:
-        from .window_geometry import get_work_area
         import webview
         with self.lock:
+            if self._closing or not self._enabled:
+                return
             self.chat_mode = 'toolbar' if toolbar else 'menu' if menu else 'chat'
             self.chat_width, self.chat_height = (132, 44) if toolbar else (196, 210) if menu else (280, 52)
             if self.chat_window is not None:
-                self.chat_window.resize(self.chat_width, self.chat_height)
                 self.chat_visible = True
-                self.position_chat()
-                self.chat_window.show()
-                self.chat_window.run_js('window.petChatVisibility && window.petChatVisibility(true)')
+                if self.chat_window.events.loaded.is_set():
+                    self._reveal_chat()
                 return
             ax, ay, aw, ah = pet_work_area(self.window)
             width, height = self.chat_width, self.chat_height
@@ -512,28 +605,46 @@ class DesktopPet:
                 'ArgusAI · 桌宠气泡', url=(ASSET_DIR / 'chat.html').resolve().as_uri(),
                 js_api=_PetBridge(self), width=width, height=height, x=x, y=y,
                 min_size=(132, 44), on_top=True, frameless=True, resizable=False,
-                easy_drag=False, background_color='#191b20', hidden=True,
+                easy_drag=False, background_color='#191b20', hidden=True, focus=sys.platform != 'darwin',
             )
-            configure_pet_window(self.chat_window)
             self.chat_visible = True
+            configure_pet_window(self.chat_window)
             def reveal_chat():
-                def reveal():
-                    if self.chat_window is None or self._closing:
-                        return
-                    if sys.platform == 'win32':
-                        self.chat_window.native.ShowInTaskbar = False
-                    self.position_chat()
-                    if self.chat_visible:
-                        self.chat_window.show()
                 if sys.platform == 'win32':
                     from .tray import run_on_winforms_ui
-                    run_on_winforms_ui(reveal)
+                    run_on_winforms_ui(self._reveal_chat)
                 else:
-                    reveal()
+                    self._reveal_chat()
             self.chat_window.events.loaded += reveal_chat
+            self.chat_window.events.closing += self._on_chat_closing
             if self.chat_window.events.loaded.is_set():
                 reveal_chat()
-            self.chat_window.events.closing += self._on_chat_closing
+
+    def _reveal_chat(self) -> None:
+        window = self.chat_window
+        if window is None or not self.chat_visible or self._closing:
+            return
+        mode = self.chat_mode
+        window.resize(self.chat_width, self.chat_height)
+        self.position_chat()
+        _show_companion_window(
+            window,
+            visible=lambda: self.chat_visible and self.chat_window is window and self.chat_mode == mode,
+            focus=mode == 'chat',
+        )
+        _notify_companion_visibility(
+            window, f'window.petChatVisibility && window.petChatVisibility(true, {json.dumps(mode)})',
+        )
+
+    def hide_chat(self) -> None:
+        with self.lock:
+            if not self.chat_visible:
+                return
+            self.chat_visible = False
+            window = self.chat_window
+            if window is not None:
+                _notify_companion_visibility(window, 'window.petChatVisibility && window.petChatVisibility(false)')
+                window.hide()
 
     def _on_chat_closing(self) -> bool:
         # ``destroy`` is dispatched asynchronously by Cocoa. The controller
@@ -547,13 +658,7 @@ class DesktopPet:
         ):
             return True
 
-        def hide_chat():
-            self.chat_visible = False
-            if self.chat_window is not None:
-                self.chat_window.run_js('window.petChatVisibility && window.petChatVisibility(false)')
-                self.chat_window.hide()
-
-        threading.Thread(target=hide_chat, daemon=True).start()
+        threading.Thread(target=self.hide_chat, daemon=True).start()
         return False
 
     def position_chat(self) -> None:
@@ -562,8 +667,7 @@ class DesktopPet:
         if self._native_animation is not None:
             self._native_animation.position_chat()
             return
-        from .window_geometry import get_work_area
-        bounds = body_bounds(self.animation_state, self.pet_width, self.dock_side == 'right' and not self.dragging)
+        bounds = body_bounds('idle', self.pet_width, self.dock_side == 'right' and not self.dragging)
         ax, ay, aw, ah = nearest_area(int(self.window.x)+(bounds[0]+bounds[2])/2,
                                      int(self.window.y)+(bounds[1]+bounds[3])/2, pet_work_areas())
         px, py = int(self.window.x), int(self.window.y)
@@ -626,15 +730,20 @@ class DesktopPet:
         if self._native_animation is not None:
             self._native_animation.reset_position()
         elif self.window is not None:
-            ax, ay, aw, ah = pet_work_area(self.window)
-            self.window.move(*contain_position(ax + aw - WINDOW_SIZE[0] - 24,
-                                               ay + ah - WINDOW_SIZE[1] - 24,
-                                               *WINDOW_SIZE, (ax, ay, aw, ah)))
+            area = nearest_area(self.window.x + self.pet_width / 2,
+                                self.window.y + self.pet_height / 2, pet_work_areas())
+            ax, ay, aw, ah = area
+            self.dock_side = None
+            self.window.move(*contain_position(ax + aw - self.pet_width - 24,
+                                               ay + ah - self.pet_height - 24,
+                                               self.pet_width, self.pet_height, area))
             _PetBridge(self).save_position()
 
     def close(self) -> None:
         with self.lock:
             self.snap_generation += 1
+            self._enabled = False
+            self.chat_visible = False
             # Terminal lifecycle latch. Cocoa dispatches ``destroy`` to the
             # main loop and may ask every auxiliary window for permission
             # only after this method returns. Resetting the flag here lets a

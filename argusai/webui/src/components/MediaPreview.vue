@@ -350,6 +350,7 @@ function referenceCurrentTextSelection() {
   try {
     window.dispatchEvent(new CustomEvent('argusai:reference-file', {
       detail: {
+        session_id: sessionId.value,
         file_path: sel.file_path,
         file_name: sel.file_name,
         start_line: sel.start_line,
@@ -360,6 +361,7 @@ function referenceCurrentTextSelection() {
       },
     }))
   } catch (_) {}
+  closePreview()
   clearTextSelection()
   try { window.getSelection?.()?.removeAllRanges() } catch (_) {}
 }
@@ -674,9 +676,10 @@ function referenceWholeFile() {
   const name = item.value.name || path.split(/[/\\]/).pop() || path
   try {
     window.dispatchEvent(new CustomEvent('argusai:reference-file', {
-      detail: { file_path: path, file_name: name },
+      detail: { session_id: sessionId.value, file_path: path, file_name: name },
     }))
   } catch (_) {}
+  closePreview()
   clearTextSelection()
 }
 
@@ -1093,7 +1096,7 @@ onUnmounted(() => {
   bottom: 0;
   left: 0;
   /* Layer stack: sandbox 40 < preview 44 < assistant FAB 45 < assistant panel 50 */
-  z-index: 44;
+  z-index: 55;
   display: flex;
   align-items: stretch;
   justify-content: stretch;

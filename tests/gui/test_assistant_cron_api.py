@@ -331,6 +331,34 @@ def test_cron_report_runs_as_system_input_and_refreshes_live_ui(tmp_path: Path) 
     assert "argusai:assistant-session-updated" in api._window.script
 
 
+@pytest.mark.parametrize("rename_during_report", [False, True])
+def test_cron_result_keeps_origin_title(tmp_path: Path, rename_during_report: bool) -> None:
+    class _RealSaveApi(_Api):
+        _save_session = AssistantSessionsMixin._save_session
+
+    api = _RealSaveApi(tmp_path)
+    path = api._session_path("origin")
+    session = api._ensure_session("origin")
+    api._save_session(path, session, "")
+
+    def _run(_params: dict) -> dict:
+        assert json.loads(path.read_text(encoding="utf-8"))["name"] == ""
+        if rename_during_report:
+            api._save_session(path, session, "Renamed during the report")
+        return {"ok": True, "status": "completed"}
+
+    api._run_assistant_chat = _run
+    assert api._report_cron_result_to_origin(
+        {"id": "report-title", "name": "Scheduled report", "origin_session_id": "origin"},
+        status="completed",
+        summary="Summary for the original conversation",
+        fire_session_id="cron-report-title",
+    )
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["events"][-1]["payload"]["delivery"] == "agent_processed"
+    assert stored["name"] == ("Renamed during the report" if rename_during_report else "")
+
+
 def test_cron_report_marks_truncated_summary_and_links_exact_run(tmp_path: Path) -> None:
     api = _Api(tmp_path)
     captured: dict = {}
@@ -699,8 +727,10 @@ def test_accepted_cron_wakeup_persists_typed_timeline_metadata(
 
 
 def test_cron_wakeup_survives_reload_and_projects_before_fast_reply(tmp_path: Path) -> None:
+    from argusai.core.assistant.cron import CronScheduler, CronStore
+
     class _ReadApi(_Api, AssistantSessionsMixin):
-        pass
+        _save_session = AssistantSessionsMixin._save_session
 
     api = _ReadApi(tmp_path)
     session = api._ensure_session("fixed-chat")
@@ -711,6 +741,7 @@ def test_cron_wakeup_survives_reload_and_projects_before_fast_reply(tmp_path: Pa
         ChatMessage(role="user", content="old scheduled input", source="cron", ui_hidden=True, timestamp=4),
     ]
     session._prompt_system_catalog = "stable cached system catalogue"
+    api._save_session(api._session_path("fixed-chat"), session, "Original conversation")
     original_start = api._start_assistant_stream
 
     def _fast_start(params: dict) -> dict:
@@ -718,6 +749,9 @@ def test_cron_wakeup_survives_reload_and_projects_before_fast_reply(tmp_path: Pa
         # a reply before the stream-start call returns to the scheduler.
         import time
 
+        assert params["session_id"] == "fixed-chat"
+        assert api._ensure_session(params["session_id"]) is session
+        assert session.history[0].content == "Review this target"
         session.history.extend([
             ChatMessage(
                 role="user", content=params["message"], ui_hidden=True,
@@ -728,15 +762,22 @@ def test_cron_wakeup_survives_reload_and_projects_before_fast_reply(tmp_path: Pa
         return original_start(params)
 
     api._start_assistant_stream = _fast_start
-    result = api._fire_assistant_cron_job({
+    saved = api.save_assistant_cron_job({
         "id": "cron-fast", "name": "Fast review", "prompt": "Check now",
         "destination": "session", "session_id": "fixed-chat",
         "schedule": {"kind": "interval"},
+        "next_run_at": 1,
         "notify": {"report_to_origin": False},
     })
+    assert saved["job"]["session_id"] == "fixed-chat"
+    scheduler = CronScheduler(CronStore(tmp_path), fire=api._fire_assistant_cron_job)
+    result, = scheduler.tick_once()
 
     assert result["status"] == "completed"
+    assert result["run"]["session_id"] == "fixed-chat"
+    assert set(api._assistant_sessions) == {"fixed-chat"}
     stored = json.loads(api._session_path("fixed-chat").read_text(encoding="utf-8"))
+    assert stored["name"] == "Original conversation"
     restored = AssistantSession.from_dict(stored, registry=session.registry)
     api._assistant_sessions["fixed-chat"] = restored
     projection = api.get_assistant_session("fixed-chat")

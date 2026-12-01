@@ -706,13 +706,8 @@ class AssistantRunMixin:
             )[:30]
         if not session_name and stored_voice:
             session_name = "语音消息"
-        has_saved_name, saved_name = _persisted_session_name(session_path)
-        if preserve_session_name:
-            # Scheduled wakes of an existing conversation do not own its
-            # title. Preserve even default/empty titles so the hidden cron
-            # prompt cannot rename the tab in either storage or the live UI.
-            session_name = saved_name if has_saved_name else "新会话"
-        elif has_saved_name:
+        if not preserve_session_name:
+            _, saved_name = _persisted_session_name(session_path)
             normalized_saved_name = saved_name.strip()
             if normalized_saved_name and normalized_saved_name not in _DEFAULT_ASSISTANT_SESSION_NAMES:
                 session_name = normalized_saved_name
@@ -821,7 +816,7 @@ class AssistantRunMixin:
             if not branch_committed:
                 return
             try:
-                self._save_session(session_path, session, session_name)
+                self._save_session(session_path, session, "" if preserve_session_name else session_name)
             except Exception as exc:
                 debug_log(f"acp_session_checkpoint_failed session_id={session_id} error={exc}")
 
@@ -1031,6 +1026,9 @@ class AssistantRunMixin:
                 timestamp=time.time(),
             ))
         _checkpoint()
+        if preserve_session_name:
+            has_saved_name, saved_name = _persisted_session_name(session_path)
+            session_name = saved_name if has_saved_name else "新会话"
         if not result.get("ok"):
             return {
                 **result,
@@ -1038,6 +1036,7 @@ class AssistantRunMixin:
                 "tool_trace": argusai_tool_traces,
                 "status": "cancelled" if result.get("error_code") == "acp_turn_cancelled" else "ai_error",
                 "session_name": session_name,
+                "session_name_preserved": preserve_session_name,
                 "user_timestamp": now,
                 "runtime": session.runtime_binding.to_dict(),
             }
@@ -1053,6 +1052,7 @@ class AssistantRunMixin:
             "plan": None,
             "status": "done",
             "session_name": session_name,
+            "session_name_preserved": preserve_session_name,
             "user_timestamp": now,
             "acp_session_id": result.get("acp_session_id"),
             "runtime": session.runtime_binding.to_dict(),
@@ -1296,6 +1296,8 @@ class AssistantRunMixin:
         except Exception:
             sandbox_root_for_chat = None
 
+        preserve_session_name = bool(params.get("preserve_session_name"))
+
         def _resolve_session_name() -> str:
             """Pick the session name we'll record on disk.
 
@@ -1305,7 +1307,7 @@ class AssistantRunMixin:
             current user message for brand-new sessions.
             """
             has_saved_name, saved_name = _persisted_session_name(session_path)
-            if params.get("preserve_session_name"):
+            if preserve_session_name:
                 return saved_name if has_saved_name else "新会话"
             if has_saved_name:
                 normalized_saved_name = saved_name.strip()
@@ -1336,7 +1338,8 @@ class AssistantRunMixin:
             checkpoint must not kill the whole assistant turn.
             """
             try:
-                name = _resolve_session_name()
+                # Keep the title read and write inside _save_session's lock.
+                name = "" if preserve_session_name else _resolve_session_name()
                 self._save_session(session_path, session, name)
             except Exception as save_err:
                 debug_log(f"assistant_checkpoint_failed session_id={session_id} error={save_err}")
@@ -1427,6 +1430,7 @@ class AssistantRunMixin:
                     "status": resp.status,
                     "session_id": session_id,
                     "session_name": _resolve_session_name(),
+                    "session_name_preserved": preserve_session_name,
                     "user_timestamp": latest_user_timestamp,
                     "token_usage": dict(session.token_usage_total),
                     "last_token_usage": session.last_token_usage,

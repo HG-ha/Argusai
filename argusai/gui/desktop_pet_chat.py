@@ -10,18 +10,26 @@ def _rows(controller):
     return rows
 
 
-def snapshot(controller, session_id=''):
+def _pending(controller, session_id):
+    live = getattr(controller.api, '_assistant_sessions', {}).get(session_id)
+    return bool(getattr(live, '_pending', None) or getattr(live, '_user_decision_requested', False))
+
+
+def snapshot(controller, session_id='', include_history=True):
     rows = _rows(controller)
-    sid = str(session_id or controller.chat_session_id or '')
+    sid = str(session_id or '')
+    if sid and sid not in controller.chat_session_ids:
+        return {'ok': False, 'error': '请选择桌面对话'}
+    if not sid and controller.chat_session_id in controller.chat_session_ids:
+        sid = controller.chat_session_id
     if not sid:
         opened = getattr(controller.api, '_app_attention_state', {}).get('open_session_ids') or []
         sid = next((str(row['id']) for row in rows if row['id'] in opened), '')
     if not sid and rows:
         sid = str(rows[0]['id'])
-    if sid and sid not in controller.chat_session_ids:
-        return {'ok': False, 'error': '请选择桌面对话'}
-    controller.chat_session_id = sid
-    history = controller.api.get_assistant_history(sid).get('history', []) if sid else []
+    if include_history:
+        controller.chat_session_id = sid
+    history = controller.api.get_assistant_history(sid).get('history', []) if sid and include_history else []
     messages = []
     for item in history[-30:]:
         content = item.get('content', '')
@@ -40,6 +48,7 @@ def snapshot(controller, session_id=''):
     return {'ok': True, 'session_id': sid, 'messages': messages,
             'snap': bool(getattr(controller.api.settings_mgr.get(), 'gui_pet_snap', False)),
             'active_run': active[-1] if active else '',
+            'pending': _pending(controller, sid) or any(str(row['id']) == sid and row.get('pending_count') for row in rows),
             'sessions': [{'id': row['id'], 'name': row.get('name') or 'Agent 对话',
                           'running': bool(row.get('is_running')), 'pending': bool(row.get('pending_count'))}
                          for row in rows[:50]]}
@@ -74,8 +83,13 @@ def events(controller, session_id, run_id, offset=0):
                 selected.append({'kind': 'status', 'text': str(data.get('tool') or data.get('label') or '')[:200]})
             elif kind == 'run_error':
                 selected.append({'kind': 'error', 'text': str(event.get('error') or data.get('message') or '运行失败，请在主界面查看')[:500]})
+            elif kind == 'run_done':
+                result = event.get('result') or data.get('result') or {}
+                if result.get('ok') is False or result.get('status') == 'ai_error':
+                    message = result.get('error') or '运行失败，请在主界面查看'
+                    selected.append({'kind': 'error', 'text': str(message)[:500]})
+                elif result.get('text'):
+                    selected.append({'kind': 'reply', 'text': str(result['text'])[-16000:]})
         done = bool(record.get('done')) and offset + len(raw) >= len(record['events'])
-    live = getattr(controller.api, '_assistant_sessions', {}).get(session_id)
-    pending = bool(getattr(live, '_pending', None) or getattr(live, '_user_decision_requested', False))
     # Read only: do not consume events or schedule the shared stream's GC.
-    return {'ok': True, 'events': selected, 'next': offset + len(raw), 'done': done, 'pending': pending}
+    return {'ok': True, 'events': selected, 'next': offset + len(raw), 'done': done, 'pending': _pending(controller, session_id)}

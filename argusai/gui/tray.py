@@ -172,7 +172,7 @@ def tray_supported() -> bool:
 def close_to_tray_supported() -> bool:
     """Hide-on-close is useful wherever a restore surface exists.
 
-    Windows restores from the tray icon. macOS keeps the Dock icon. Linux
+    Windows restores from the tray icon. macOS minimizes the window to the Dock. Linux
     has neither unless a desktop file is registered, so close still quits.
     """
     return sys.platform in {"win32", "darwin"}

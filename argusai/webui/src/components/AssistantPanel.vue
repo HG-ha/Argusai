@@ -113,8 +113,8 @@ const voiceRecordingMaxLabel = computed(() => voiceInput.formatVoiceDuration(voi
 const sandboxBrowser = useSandboxBrowser()
 const { openAsk: openSelectionAsk } = useSandboxExplain()
 
-const props = defineProps({ visible: Boolean, page: String, context: Object, avoidTitlebar: Boolean })
-const emit = defineEmits(['close', 'toggle'])
+const props = defineProps({ visible: Boolean, page: String, context: Object, avoidTitlebar: Boolean, paired: Boolean })
+const emit = defineEmits(['close', 'open', 'toggle'])
 
 const reverseJobId = computed(() => {
   const fromRoute = props.page === 'reverse_job'
@@ -577,6 +577,29 @@ const assistantRunStatus = computed(() => {
   return null
 })
 
+const recoveryJob = computed(() => {
+  if (assistantRunActive.value || hasAwaitingUserDecision.value || pendingTool.value || pendingBatchSize.value) return null
+  return ['paused', 'failed', 'cancelled'].includes(liveJob.value?.state) ? liveJob.value : null
+})
+
+function prepareRecovery(promptKey = 'assistant.recoveryPrompt') {
+  const job = recoveryJob.value
+  const tab = activeTab.value
+  if (!job || !tab) return
+  tab.resumeJobId = job.state === 'paused' ? job.job_id : ''
+  const text = t(promptKey)
+  let existing = String(tab.inputDraft || '').trim()
+  if (tab.recoveryPrompt && existing.endsWith(tab.recoveryPrompt)) {
+    existing = existing.slice(0, -tab.recoveryPrompt.length).trimEnd()
+  }
+  tab.inputDraft = existing ? existing + '\n\n' + text : text
+  tab.recoveryPrompt = text
+  nextTick(() => {
+    resizeAssistantInput()
+    inputEl.value?.focus()
+  })
+}
+
 function formatJobProgress(job) {
   const progress = job?.progress || {}
   const current = Number(progress.current || 0)
@@ -586,15 +609,16 @@ function formatJobProgress(job) {
 
 async function refreshRunJobs(tab = activeTab.value) {
   if (!tab?.sessionId) return []
+  const sessionId = tab.sessionId
+  const sequence = tab.runSeq
   try {
-    const result = await api.listAssistantRunJobs(tab.sessionId)
-    if (!result?.ok) return []
+    const result = await api.listAssistantRunJobs(sessionId)
+    if (!result?.ok || tab.sessionId !== sessionId || tab.runSeq !== sequence) return []
     const jobs = Array.isArray(result.jobs) ? result.jobs : []
     // While a stream is still polling, trust stream snapshots over disk list
     // results so a refresh cannot demote a live running job to paused.
-    if (tab.liveJob?.job_id && !tab.activeRunId) {
-      const latest = jobs.find(job => job.job_id === tab.liveJob.job_id)
-      if (latest) tab.liveJob = latest
+    if (!tab.activeRunId && !tab.sending && !result.running) {
+      tab.liveJob = jobs[0] || null
     }
     return jobs
   } catch (_) {
@@ -1531,6 +1555,7 @@ function visibleMessageText(message) {
 
 function selectionReferenceLabel(selection) {
   if (!selection) return ''
+  if (selection.kind === 'workbench_reference') return selection.label
   if (selection.kind === 'message') {
     const role = selection.role === 'assistant'
       ? t('assistant.assistantReply')
@@ -2851,6 +2876,11 @@ function onCEInput(e) {
   if (isInputVisuallyEmpty(el)) {
     if (el.innerHTML) el.innerHTML = ''
     input.value = ''
+    const tab = activeTab.value
+    if (tab) {
+      tab.resumeJobId = ''
+      tab.recoveryPrompt = ''
+    }
   } else {
     input.value = el.innerHTML
   }
@@ -3805,12 +3835,27 @@ async function runAssistantStream(
   let offset = Math.max(0, Number(initialOffset || 0))
   let finished = false
   let lastEventAt = Date.now()
+  let staleHintAt = lastEventAt
   let streamedBlocks = false
   let regenerateRolledBack = false
+  function showStreamError(errorText) {
+    const partialText = tab.messages[assistantIndex]?.text
+    updateMsg(assistantIndex, {
+      text: partialText ? `${partialText}\n\n${errorText}` : errorText,
+      status: '',
+    }, tab)
+  }
   try {
     while (!finished) {
       if (tab.runSeq !== ownSeq) return assistantIndex
-      const chunk = await api.getAssistantStreamEvents(startedRunId, offset)
+      const chunk = await withTimeout(api.getAssistantStreamEvents(startedRunId, offset), 10_000)
+        .catch(() => null)
+      if (tab.runSeq !== ownSeq) return assistantIndex
+      if (!chunk) {
+        updateMsg(assistantIndex, { status: t('assistant.streamReconnecting') }, tab)
+        await sleep(1500)
+        continue
+      }
       if (!chunk.ok) throw new Error(chunk.error || 'Assistant stream failed')
       offset = chunk.next || offset
       if (chunk.job) tab.liveJob = chunk.job
@@ -3830,12 +3875,20 @@ async function runAssistantStream(
           const status = data && data.status
           if (status === 'start' && tool) {
             tab.activeToolName = tool
-            tab.activeToolTimeoutSeconds = Number((data && data.timeout_seconds) || 0)
+            tab.activeToolTimeoutSeconds = Number(data.timeout_seconds || 0)
+            updateMsg(assistantIndex, {
+              status: t('assistant.executingTool', { name: tool }),
+              startedAt: Date.now(),
+              statusTimeoutSeconds: tab.activeToolTimeoutSeconds,
+            }, tab)
+            startElapsedTicker()
           } else if (status === 'end') {
             if (tool && SANDBOX_MUTATING_TOOLS.has(tool)) {
               notifySandboxTreeMaybeChanged(tab, tool)
             }
             clearActiveTool(tab)
+            updateMsg(assistantIndex, { status: t('assistant.waitingForModel'), startedAt: Date.now(),
+              statusTimeoutSeconds: 0 }, tab)
           }
         } else if (kind === 'stage' || kind === 'status') {
           const label = (data && data.label) || ev.text || ''
@@ -3889,7 +3942,7 @@ async function runAssistantStream(
             setPendingFromResponse(r, tab)
             // The backend owns the persisted session title. Keep the tab in
             // sync even if we showed a temporary first-message title earlier.
-            if (r.session_name && tab.name !== r.session_name) {
+            if (!r.session_name_preserved && r.session_name && tab.name !== r.session_name) {
               tab.name = r.session_name
               persistTabs()
             }
@@ -3905,39 +3958,42 @@ async function runAssistantStream(
               onRegenerateRollback()
               showToast(errorText, 'error')
             } else {
-              updateMsg(assistantIndex, { text: errorText, status: '' }, tab)
+              showStreamError(errorText)
             }
             tab.lastError = errorText
           }
         } else if (kind === 'run_error' || kind === 'error') {
           const message = (data && data.message) || ev.error || 'Assistant stream failed'
-          updateMsg(assistantIndex, { text: 'Error: ' + message, status: '' }, tab)
+          showStreamError('Error: ' + message)
           tab.lastError = message
         }
       }
       finished = !!chunk.done
-      if (!finished && Date.now() - lastEventAt > POLL_STALL_HINT_MS) {
+      const quietMs = Date.now() - lastEventAt
+      if (!finished && quietMs > POLL_STALL_HINT_MS && Date.now() - staleHintAt >= POLL_STALL_HINT_MS) {
+        const message = tab.messages[assistantIndex]
         const limit = Number(tab.activeToolTimeoutSeconds || 0)
-        const startedAt = tab.messages[assistantIndex]?.startedAt
-        let stallLabel = t('assistant.waitingForModel')
+        const toolElapsed = Date.now() - Number(message?.startedAt || Date.now())
         if (tab.activeToolName) {
-          if (startedAt && limit >= 30) {
-            stallLabel = t('assistant.executingToolElapsed', {
-              name: tab.activeToolName,
-              elapsed: formatToolElapsed(startedAt, nowMs.value, limit),
-            })
-          } else {
-            stallLabel = t('assistant.executingTool', { name: tab.activeToolName })
-          }
+          const overLimit = limit > 0 && toolElapsed >= limit * 1000
+          const key = overLimit ? 'assistant.toolOverdue'
+            : quietMs >= 30_000 ? 'assistant.toolNoProgress' : 'assistant.executingTool'
+          updateMsg(assistantIndex, {
+            status: t(key, { name: tab.activeToolName }),
+            statusTimeoutSeconds: limit,
+          }, tab)
+        } else {
+          updateMsg(assistantIndex, {
+            status: t(quietMs >= 30_000 ? 'assistant.modelNoProgress' : 'assistant.waitingForModel'),
+          }, tab)
         }
-        updateMsg(assistantIndex, { status: stallLabel }, tab)
-        lastEventAt = Date.now()
+        staleHintAt = Date.now()
       }
       if (!finished) await sleep(POLL_INTERVAL_MS)
     }
   } catch (e) {
     if (tab.runSeq !== ownSeq) return assistantIndex
-    updateMsg(assistantIndex, { text: 'Error: ' + (e.message || e), status: '' }, tab)
+    showStreamError('Error: ' + (e.message || e))
     tab.lastError = String(e.message || e)
     recomputeBadge(tab)
   } finally {
@@ -4058,7 +4114,7 @@ function startPanelResize(edge, e) {
 }
 
 function startPanelDrag(e) {
-  if (isMaximized.value) return
+  if (isMaximized.value || props.paired) return
   if (e.button !== undefined && e.button !== 0) return
   if (e.target?.closest?.('button, input, textarea, select, a, [data-no-drag]')) return
   e.preventDefault()
@@ -4800,18 +4856,19 @@ function resizeAssistantInput() {
 }
 
 function withTimeout(promise, ms, fallback = null) {
-  return Promise.race([
-    promise,
-    new Promise(resolve => setTimeout(() => resolve(fallback), ms)),
-  ])
+  let timer
+  const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(fallback), ms) })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
-async function startTrackedAssistantTurn(tab, params, action = false) {
+async function startTrackedAssistantTurn(tab, params, action = false, resumeJobId = '') {
   // A cancellation must wait for an in-flight bridge call to claim (or reject)
   // its backend slot; an idle query before that receipt cannot prove it stopped.
-  const pending = Promise.resolve().then(() => action
-    ? api.startAssistantActionStream(params)
-    : api.startAssistantStream(params))
+  const pending = Promise.resolve().then(() => {
+    if (action) return api.startAssistantActionStream(params)
+    if (resumeJobId) return api.resumeAssistantRunJob({ ...params, job_id: resumeJobId })
+    return api.startAssistantStream(params)
+  })
   tab._startPromise = pending
   tab._startSessionId = params.session_id
   try { return await pending } finally {
@@ -4827,6 +4884,8 @@ async function send(msg, options = {}) {
   if (!tab || tab.runtimePending) return false
   const sid = tab.sessionId
   const queued = options.queuedInput || null
+  const resumeJobId = !queued && !options.hideUserBubble && tab.liveJob?.state === 'paused'
+    && tab.resumeJobId === tab.liveJob.job_id ? tab.resumeJobId : ''
   const displayText = String(queued?.displayText ?? msg ?? tab.inputDraft ?? '').trim()
   const pathRefsSnapshot = { ...(queued?.pathRefs || tab.inputPathRefs || {}) }
   const text = queued ? String(queued.text || '') : composeInputForSend(displayText, pathRefsSnapshot)
@@ -4939,7 +4998,7 @@ async function send(msg, options = {}) {
       hide_user_message: Boolean(options.hideUserBubble),
       allow_web_search: Boolean(tab.webSearchAllowed),
       runtime: plainJson(tab.runtime),
-    })
+    }, false, resumeJobId)
     if (tab.sessionId !== sid || tab.runSeq !== ownSeq) {
       if (!started.ok) rollbackSubmission()
       return Boolean(started.ok)
@@ -4961,6 +5020,8 @@ async function send(msg, options = {}) {
     }
     if (!started.ok) throw new Error(started.error || 'Failed to start assistant stream')
     accepted = true
+    tab.resumeJobId = ''
+    tab.recoveryPrompt = ''
     if (started.resolved_external) {
       tab.messages.splice(assistantIndex, 1)
       tab.confirmingAction = false
@@ -5852,7 +5913,11 @@ async function openSandboxFolder() {
 function toggleSandboxBrowser() {
   const tab = activeTab.value
   if (!tab?.sessionId) return
-  sandboxBrowser.togglePanel(tab.sessionId)
+  if (sandboxBrowser.state.open && sandboxBrowser.state.sessionId === tab.sessionId) {
+    sandboxBrowser.closePanel()
+  } else {
+    sandboxBrowser.openPanel(tab.sessionId)
+  }
 }
 
 // Cards (notably ``file_resource_view``) dispatch this when the user clicks
@@ -5883,25 +5948,25 @@ function onAssistantInsertTextEvent(e) {
   nextTick(() => appendTextToInput(text))
 }
 
+function onReferenceWorkbenchEvent(e) {
+  const reference = normalizeSelectionReference({ ...e.detail, kind: 'workbench_reference' })
+  const tab = activeTab.value || openTab()
+  if (!tab || !reference) return
+  tab.previewSelectionContext = reference
+  emit('open')
+  nextTick(() => inputEl.value?.focus())
+}
+
 function onReferenceFileEvent(e) {
   const detail = e?.detail || {}
-  if (Array.isArray(detail.files) && detail.files.length) {
-    onSandboxReferenceFile({ files: detail.files })
+  if (!detail.file_path && !detail.files?.length) return
+  if (detail.session_id && activeTab.value?.sessionId !== detail.session_id && !openTab({ sessionId: detail.session_id })) {
+    showToast(t('assistant.tabMaxReached', { n: MAX_TABS }), 'info')
     return
   }
-  if (!detail.file_path) return
-  onSandboxReferenceFile({
-    file_path: detail.file_path,
-    file_name: detail.file_name || '',
-    // The text-snippet path also forwards line / column range and the
-    // selected text so the LLM sees the actual excerpt — not just the
-    // file name — and the chip can label it as "file · L5:C1 - L8:C20".
-    start_line: detail.start_line,
-    start_column: detail.start_column,
-    end_line: detail.end_line,
-    end_column: detail.end_column,
-    text: detail.text,
-  })
+  emit('open')
+  onSandboxReferenceFile(detail)
+  nextTick(() => inputEl.value?.focus())
 }
 
 // Sandbox panel emits "reference-file" — wire it into the existing selection
@@ -6398,6 +6463,8 @@ async function newSession() {
   tab.activeStreamMessage = false
   tab.activeRunId = ''
   tab.liveJob = null
+  tab.resumeJobId = ''
+  tab.recoveryPrompt = ''
   tab.agentThreads = []
   tab.sessionId = crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36)
   tab.name = '新会话'
@@ -6563,7 +6630,6 @@ async function cancelRun(tabOverride = null) {
       tab.sending = false
       tab.confirmingAction = false
       tab.activeRunId = ''
-      tab.liveJob = null
       clearPendingTools(tab)
       const tail = tab.messages[tab.messages.length - 1]
       if (tail?.cancelled) { tail.status = ''; tail.startedAt = null }
@@ -6970,6 +7036,7 @@ onMounted(() => {
   window.addEventListener('argusai:native-file-drop', onNativeFileDrop)
   window.addEventListener('argusai:add-assistant-attachment', onAddAssistantAttachment)
   window.addEventListener('argusai:reference-image', onReferenceImage)
+  window.addEventListener('argusai:reference-workbench', onReferenceWorkbenchEvent)
   window.addEventListener('argusai:reference-file', onReferenceFileEvent)
   window.addEventListener('argusai:assistant-insert-text', onAssistantInsertTextEvent)
   window.addEventListener('argusai:open-sandbox-panel', onOpenSandboxPanelEvent)
@@ -7029,6 +7096,7 @@ onUnmounted(() => {
   window.removeEventListener('argusai:native-file-drop', onNativeFileDrop)
   window.removeEventListener('argusai:add-assistant-attachment', onAddAssistantAttachment)
   window.removeEventListener('argusai:reference-image', onReferenceImage)
+  window.removeEventListener('argusai:reference-workbench', onReferenceWorkbenchEvent)
   window.removeEventListener('argusai:reference-file', onReferenceFileEvent)
   window.removeEventListener('argusai:assistant-insert-text', onAssistantInsertTextEvent)
   window.removeEventListener('argusai:open-sandbox-panel', onOpenSandboxPanelEvent)
@@ -7137,23 +7205,23 @@ watch(input, (newVal) => {
     <div
       v-if="visible"
       class="assistant-panel"
-      :class="{ maximized: isMaximized }"
-      :style="panelStyle"
+      :class="{ maximized: isMaximized && !paired, 'workspace-paired': paired }"
+      :style="paired ? null : panelStyle"
       @dragover="onPanelDragOver"
       @dragleave="onPanelDragLeave"
       @drop="onPanelDrop"
     >
-      <div v-if="!isMaximized" class="assistant-resize-handle north" @pointerdown="startPanelResize('n', $event)"></div>
-      <div v-if="!isMaximized" class="assistant-resize-handle northwest" @pointerdown="startPanelResize('nw', $event)"></div>
-      <div v-if="!isMaximized" class="assistant-resize-handle northeast" @pointerdown="startPanelResize('ne', $event)"></div>
-      <div v-if="!isMaximized" class="assistant-resize-handle west" @pointerdown="startPanelResize('w', $event)"></div>
-      <div v-if="!isMaximized" class="assistant-resize-handle east" @pointerdown="startPanelResize('e', $event)"></div>
-      <div v-if="!isMaximized" class="assistant-resize-handle south" @pointerdown="startPanelResize('s', $event)"></div>
-      <div v-if="!isMaximized" class="assistant-resize-handle southwest" @pointerdown="startPanelResize('ws', $event)"></div>
-      <div v-if="!isMaximized" class="assistant-resize-handle southeast" @pointerdown="startPanelResize('se', $event)"></div>
+      <div v-if="!isMaximized && !paired" class="assistant-resize-handle north" @pointerdown="startPanelResize('n', $event)"></div>
+      <div v-if="!isMaximized && !paired" class="assistant-resize-handle northwest" @pointerdown="startPanelResize('nw', $event)"></div>
+      <div v-if="!isMaximized && !paired" class="assistant-resize-handle northeast" @pointerdown="startPanelResize('ne', $event)"></div>
+      <div v-if="!isMaximized && !paired" class="assistant-resize-handle west" @pointerdown="startPanelResize('w', $event)"></div>
+      <div v-if="!isMaximized && !paired" class="assistant-resize-handle east" @pointerdown="startPanelResize('e', $event)"></div>
+      <div v-if="!isMaximized && !paired" class="assistant-resize-handle south" @pointerdown="startPanelResize('s', $event)"></div>
+      <div v-if="!isMaximized && !paired" class="assistant-resize-handle southwest" @pointerdown="startPanelResize('ws', $event)"></div>
+      <div v-if="!isMaximized && !paired" class="assistant-resize-handle southeast" @pointerdown="startPanelResize('se', $event)"></div>
       <div
         class="assistant-head"
-        :class="{ draggable: !isMaximized }"
+        :class="{ draggable: !isMaximized && !paired }"
         @pointerdown="startPanelDrag"
         @dblclick="toggleMaximizePanel"
       >
@@ -7177,8 +7245,10 @@ watch(input, (newVal) => {
           </div>
           <button
             class="icon-btn"
-            :class="{ active: sandboxBrowser.state.open }"
+            :class="{ active: sandboxBrowser.state.open && sandboxBrowser.state.sessionId === activeTab?.sessionId }"
             :title="t('assistant.sandboxWorkbench')"
+            :aria-label="t('assistant.sandboxWorkbench')"
+            :aria-pressed="sandboxBrowser.state.open && sandboxBrowser.state.sessionId === activeTab?.sessionId"
             @click="toggleSandboxBrowser"
           >
             <span class="assistant-icon icon-files" aria-hidden="true"></span>
@@ -7220,6 +7290,7 @@ watch(input, (newVal) => {
           <div class="assistant-window-actions">
             <button
               class="icon-btn"
+              v-if="!paired"
               :title="isMaximized ? t('assistant.restoreAssistant') : t('assistant.maximizeAssistant')"
               @click="toggleMaximizePanel"
             >
@@ -8095,6 +8166,20 @@ watch(input, (newVal) => {
           {{ formatJobProgress(liveJob) }}
         </span>
       </div>
+      <div v-if="recoveryJob" class="assistant-job-banner assistant-job-recovery" role="status">
+        <div class="assistant-job-copy">
+          <strong>{{ t('assistant.recoveryTitle') }}</strong>
+          <span v-if="recoveryJob.status">{{ recoveryJob.status }}</span>
+          <span v-if="recoveryJob.checkpoint_at">
+            {{ t('assistant.recoveryCheckpoint', { value: new Date(recoveryJob.checkpoint_at * 1000).toLocaleString() }) }}
+          </span>
+        </div>
+        <div class="assistant-job-actions">
+          <button class="ghost tiny" type="button" @click="prepareRecovery('assistant.recoverySkipPrompt')">{{ t('assistant.recoverySkip') }}</button>
+          <button class="ghost tiny" type="button" @click="prepareRecovery('assistant.recoveryRetryPrompt')">{{ t('assistant.recoveryRetry') }}</button>
+          <button class="ghost tiny" type="button" @click="prepareRecovery()">{{ t('assistant.recoveryContinue') }}</button>
+        </div>
+      </div>
       <div v-if="pendingBatchSize > 1" class="pending-batch-bar">
         <div class="pending-batch-bar-text">
           {{ t('assistant.pendingBatchInstructions', { count: pendingBatchSize }) }}
@@ -8170,6 +8255,12 @@ watch(input, (newVal) => {
           <span class="preview-selection-label">
             {{ t('assistant.selectedReference', { label: previewSelectionLabel }) }}
           </span>
+          <details v-if="['workbench_reference', 'file_selection'].includes(previewSelectionContext.kind)" class="workbench-reference-details">
+            <summary>{{ t('assistant.referenceDetails') }}</summary>
+            <span>{{ previewSelectionContext.kind === 'file_selection' && !previewSelectionContext.start_line && !previewSelectionContext.files?.length
+              ? previewSelectionContext.file_path
+              : previewSelectionContext.text }}</span>
+          </details>
           <button
             type="button"
             class="ghost tiny preview-selection-close"

@@ -19,6 +19,7 @@ import logging
 import sys
 import threading
 import time
+from functools import lru_cache
 from typing import Any
 
 log = logging.getLogger("argusai.gui.titlebar")
@@ -29,6 +30,32 @@ _NS_FULL_SIZE_CONTENT_VIEW = 1 << 15  # NSWindowStyleMaskFullSizeContentView
 _NS_TITLE_HIDDEN = 1                   # NSWindowTitleHidden
 # Width reserved on the left of our header for the three traffic lights.
 TRAFFIC_LIGHT_INSET = 78
+
+
+@lru_cache(maxsize=1)
+def _close_delegate_class(browser_view: Any) -> Any:
+    class ArgusAIMainWindowDelegate(browser_view.WindowDelegate):
+        def windowShouldClose_(self, _window):
+            api = self.argus_api
+            if api.close_to_tray_enabled() and api.hide_window_to_tray().get("ok"):
+                return False
+            return browser_view.should_close(api._window)
+
+    return ArgusAIMainWindowDelegate
+
+
+def bind_close_to_dock(window: Any, api: Any) -> None:
+    """Handle the native window close separately from the application's Quit."""
+    def install() -> None:
+        from webview.platforms.cocoa import BrowserView
+
+        delegate = _close_delegate_class(BrowserView).alloc().init()
+        delegate.argus_api = api
+        window.native.setDelegate_(delegate)
+        # NSWindow's delegate reference is weak.
+        window._argus_close_delegate = delegate
+
+    window.events.before_show += install
 
 
 def _native_window_from(value: Any) -> Any:

@@ -97,8 +97,9 @@ def test_native_cron_wake_preserves_exact_session_title(tmp_path, title) -> None
 
     assert result["ok"] is True
     assert result["session_name"] == title
+    assert result["session_name_preserved"] is True
     assert saved_names
-    assert set(saved_names) == {title}
+    assert set(saved_names) == {""}
 
 
 def test_list_and_get_recover_interrupted_jobs(tmp_path) -> None:
@@ -478,6 +479,32 @@ def test_acp_normal_continue_reuses_the_current_remote_session(tmp_path, monkeyp
     assert sessions == ["remote-old"]
     assert api._assistant_sessions["sess-a"] is original
     assert original.history[-2].content == "Continue"
+
+
+def test_acp_cron_does_not_restore_a_title_renamed_during_the_turn(tmp_path, monkeypatch) -> None:
+    from argusai.gui.assistant_sessions import AssistantSessionsMixin
+
+    api, session = _acp_edit_api(tmp_path)
+    api._save_session = AssistantSessionsMixin._save_session.__get__(api)
+    path = api._session_path("sess-a")
+    api._save_session(path, session, "Before the scheduled run")
+
+    async def _run(_runtime, _binding, **_kwargs):
+        api._save_session(path, session, "Manually renamed")
+        return _acp_result()
+
+    monkeypatch.setattr("argusai.core.agent_runtimes.run_acp_turn", _run)
+    result = api._run_acp_assistant_turn({
+        "session_id": "sess-a",
+        "message": "Scheduled continuation",
+        "message_source": "cron",
+        "preserve_session_name": True,
+    })
+
+    assert result["ok"] is True
+    assert result["session_name_preserved"] is True
+    assert result["session_name"] == "Manually renamed"
+    assert json.loads(path.read_text(encoding="utf-8"))["name"] == "Manually renamed"
 
 
 def test_acp_workbench_context_inherits_preferences_without_rewriting_user_history(tmp_path, monkeypatch) -> None:
