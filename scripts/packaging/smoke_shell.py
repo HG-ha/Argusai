@@ -8,6 +8,7 @@ from pathlib import Path
 import os
 import subprocess
 import json
+import re
 import time
 import threading
 import socket
@@ -66,7 +67,10 @@ for edition in ['shell']:
             p = subprocess.run([str(exe), *args], env=env, capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=65)
             passed = p.returncode == (2 if args == ['--gui'] else 0)
             if args[0] == 'uninstall':
-                passed = passed and '--dry-run' in p.stdout
+                # Typer forces Rich styles in GitHub Actions. On ANSI terminals
+                # a style change can appear within a single option name.
+                help_text = re.sub(r'\x1b\[[0-9;]*m', '', p.stdout)
+                passed = passed and '--dry-run' in help_text
             if args[0] == 'chat':
                 passed = passed and 'SHELL_FUNCTIONAL_OK' in p.stdout
             if args[0] == 'scan':
@@ -76,6 +80,9 @@ for edition in ['shell']:
             row = dict(edition=edition, args=args, passed=False, error=str(e))
         rows.append(row)
         print(edition, args[:2], row['passed'], row.get('seconds'), flush=True)
+        if not row['passed']:
+            print(f"exit={row.get('code')} stdout={row.get('stdout', '')[-1000:]!r} "
+                  f"stderr={row.get('stderr', '')[-1000:]!r} error={row.get('error', '')!r}", flush=True)
         (root / 'functional-results.json').write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding='utf-8')
 # Exercise the compiled proxy without changing system proxy settings or trust stores.
 with socket.socket() as listener:
