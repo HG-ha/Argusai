@@ -1,61 +1,61 @@
 {
   "schema_version": 1,
-  "version": "0.1.16",
-  "published_at": "2026-11-25T05:49:59Z",
-  "release_url": "https://github.com/HG-ha/Argusai/releases/tag/v0.1.16",
-  "notes": "# ArgusAI v0.1.16\n\n- 修复 macOS 等打包环境中，QQ 扫码授权成功后仍离线的问题：长连接显式加载应用内的 CA 证书，同时保留系统与自定义信任，继续校验证书和主机名。\n- 修复 QQ 连接线程失败后一直显示连接中、无法自动恢复的问题；连接错误会返回渠道状态，并允许后台自动重试。\n- 将 QQ 证书加载、重新连接与线程退出的回归测试加入全部平台的发布检查。\n- 优化 macOS 同名应用与旧授权的处理：权限页和原生拖拽卡片显示当前应用的真实路径，提供移除旧项、重新添加和检查生效状态的引导，支持全部界面语言。",
+  "version": "0.1.17",
+  "published_at": "2026-12-02T05:46:46Z",
+  "release_url": "https://github.com/HG-ha/Argusai/releases/tag/v0.1.17",
+  "notes": "# ArgusAI v0.1.17\n\n- 官网脚本安装的 CLI 新增 `argusai uninstall`。先用 `--dry-run` 核对程序目录和启动入口。卸载保留模型端点、会话与工作区。Windows 会在 CLI 退出后执行并写入结果文件。\n- Agent 可以帮你通过官方渠道更新 ArgusAI、配置模型端点和排查故障。系统指令会拒绝破坏程序、泄露密钥和绕过保护的操作，绿灯模式也遵守这条规则。\n- 打开 Agent 沙盒时可以继续看对话。支持把选中的文件、流量摘要和扫描发现加入草稿。Agent 连接中断会尝试续读，已输出的内容会保留。\n- macOS 可选择点关闭键后收进程序坞。桌宠的快捷条与聊天气泡独立显示，重开气泡会恢复最近消息和草稿。\n- 定时任务绑定已有会话后会继续使用该会话的上下文。任务运行和回报结果时保留原来的会话标题。",
   "assets": {
     "win-x64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.16/ArgusAI-0.1.16-win-x64-setup.exe",
-      "sha256": "d4dd1babb737190d58dbd0b2943f97a81dbafd52e9bdfbf844057d5697cf7457",
-      "size": 89914793
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.17/ArgusAI-0.1.17-win-x64-setup.exe",
+      "sha256": "1ebc766f7977673696124bb36a5c3c74872486ccab2e8f3a783da68906fc06d9",
+      "size": 89978592
     },
     "win-arm64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.16/ArgusAI-0.1.16-win-arm64-setup.exe",
-      "sha256": "4ba26d7c7f837b4df2894eb3c70e7ad8300f8ebbc3636dfbb847c3e8ce0c9cce",
-      "size": 78575609
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.17/ArgusAI-0.1.17-win-arm64-setup.exe",
+      "sha256": "5601eb40238abbf8efbd7a33a624093125fb1d57e4e31819d1cae6baef39cce7",
+      "size": 78603344
     },
     "linux-x64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.16/ArgusAI-0.1.16-linux-x64.tar.gz",
-      "sha256": "d6b0349e9a6c0521e9f4b26995819a1836f7b9369ae7c40898cb7c6cf50f50c1",
-      "size": 133261073
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.17/ArgusAI-0.1.17-linux-x64.tar.gz",
+      "sha256": "4d4fd7dab890c2e2d58052ce0fdf867fef512f104e59c8a90131ad1b52310cb2",
+      "size": 133319754
     },
     "linux-arm64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.16/ArgusAI-0.1.16-linux-arm64.tar.gz",
-      "sha256": "d10cf7d11658607ba3d76ddc67c8a0521315960f56a8ca1f4062d82d5a0abdf5",
-      "size": 124625853
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.17/ArgusAI-0.1.17-linux-arm64.tar.gz",
+      "sha256": "87a640648982548d412aa7120d06de80f2b49bb7447d8437324b7f463929fa63",
+      "size": 124664933
     },
     "macos-arm64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.16/ArgusAI-0.1.16-macos-arm64.dmg",
-      "sha256": "b0573f03c0cfc14f803b0a1ac639859ad393186e2d996c57b335ef321fb6c977",
-      "size": 121981623
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.17/ArgusAI-0.1.17-macos-arm64.dmg",
+      "sha256": "d539386418fe0b4b14a358c825dbcb45bba67534231f75a918762b9cc47bedd9",
+      "size": 122042980
     }
   },
   "shell_assets": {
     "win-x64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.16/ArgusAI-0.1.16-shell-win-x64.zip",
-      "sha256": "b8c834930c806bea64a81ade20ba8d438e46b426848f5340f35224503924b506",
-      "size": 98578411
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.17/ArgusAI-0.1.17-shell-win-x64.zip",
+      "sha256": "ebd448acf812fe26c990de922e430725dd7ee03be44fafba1d55c98e4efa4fc6",
+      "size": 98616448
     },
     "win-arm64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.16/ArgusAI-0.1.16-shell-win-arm64.zip",
-      "sha256": "9dc35934204f87290dd4c0cec64828391fdbcc825d55683bbcc8d9be94a8b864",
-      "size": 86460821
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.17/ArgusAI-0.1.17-shell-win-arm64.zip",
+      "sha256": "1d485a789ff182cfd764ee8f38a205312fbed72678de40b30b8a39843a8e2596",
+      "size": 86491703
     },
     "linux-x64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.16/ArgusAI-0.1.16-shell-linux-x64.tar.gz",
-      "sha256": "8659fde62ada0b07826f60810104469adec16f84b3574475a4b74b3a9f1d7b74",
-      "size": 149690510
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.17/ArgusAI-0.1.17-shell-linux-x64.tar.gz",
+      "sha256": "f01b7147c4b306073219d3a3c26b1a23fd8cc563a225dfc60f39a1df0d200562",
+      "size": 149750001
     },
     "linux-arm64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.16/ArgusAI-0.1.16-shell-linux-arm64.tar.gz",
-      "sha256": "84bb9490d3e6c8800efe3bfd97e5bdc035942fcb52a221fd2c91a0e5beb73c43",
-      "size": 138098169
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.17/ArgusAI-0.1.17-shell-linux-arm64.tar.gz",
+      "sha256": "ad2f3d1647fd4cbdc606aafb6e9e6163a4157f5bce01c137e9f1cb5e31ce6f56",
+      "size": 138152560
     },
     "macos-arm64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.16/ArgusAI-0.1.16-shell-macos-arm64.tar.gz",
-      "sha256": "368e76dd26acf3a6e51bf37bd1a24461c2541664b6528f5b38679f9b684f0954",
-      "size": 95915793
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.17/ArgusAI-0.1.17-shell-macos-arm64.tar.gz",
+      "sha256": "e977356015131c0bb3581c559901fbad414fd6fe197c5d4340617e7a446289dd",
+      "size": 95955621
     }
   }
 }
