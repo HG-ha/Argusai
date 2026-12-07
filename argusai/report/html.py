@@ -9,7 +9,7 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from argusai.core.runner import ScanResult
-from argusai.report.markdown import LABELS
+from argusai.report.markdown import _labels
 
 
 _TEMPLATE_DIR = Path(__file__).parent / "templates"
@@ -18,7 +18,7 @@ _TEMPLATE_DIR = Path(__file__).parent / "templates"
 def _env() -> Environment:
     return Environment(
         loader=FileSystemLoader(str(_TEMPLATE_DIR)),
-        autoescape=select_autoescape(["html"]),
+        autoescape=select_autoescape(["html", "j2"]),
     )
 
 
@@ -28,9 +28,16 @@ def render_html(result: ScanResult, out: Path, locale: str = "en") -> Path:
     sorted_findings = sorted(
         result.findings, key=lambda f: (-f.severity.rank, f.category, f.id)
     )
-    labels = LABELS.get(locale, LABELS["en"])
+    norm_loc = str(locale or "").strip().lower()
+    html_lang = (
+        "zh-Hant"
+        if ("hant" in norm_loc or "tw" in norm_loc or "hk" in norm_loc)
+        else ("zh-CN" if norm_loc.startswith("zh") else "en")
+    )
+    labels = _labels(locale)
     html = tpl.render(
         locale=locale,
+        html_lang=html_lang,
         labels=labels,
         target=result.target,
         findings=sorted_findings,

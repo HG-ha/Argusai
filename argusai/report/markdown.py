@@ -20,6 +20,9 @@ LABELS = {
         "in": "in",
         "seconds": "s",
         "severity_mix": "Severity mix",
+        "severity_label": "severity",
+        "all": "All",
+        "no_findings": "No findings recorded.",
         "check": "Check",
         "evidence": "Evidence",
         "remediation": "Remediation",
@@ -41,6 +44,9 @@ LABELS = {
         "in": "耗时",
         "seconds": "秒",
         "severity_mix": "严重性分布",
+        "severity_label": "严重性",
+        "all": "全部",
+        "no_findings": "未记录到安全发现。",
         "check": "检测项",
         "evidence": "证据",
         "remediation": "修复建议",
@@ -65,7 +71,10 @@ SEV_EMOJI = {
 
 
 def _labels(locale: str) -> dict:
-    return LABELS.get(locale, LABELS["en"])
+    norm = str(locale or "").strip().lower()
+    if norm.startswith("zh"):
+        return LABELS["zh"]
+    return LABELS.get(norm, LABELS["en"])
 
 
 def render_markdown(result: ScanResult, out: Path, locale: str = "en") -> Path:

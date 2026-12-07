@@ -1,10 +1,12 @@
 <!doctype html>
-<html lang="{{ 'zh-CN' if locale == 'zh' else 'en' }}">
+<html lang="{{ html_lang or 'en' }}">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ labels.title }} — {{ target.name }}</title>
 <style>
   :root {
+    color-scheme: dark;
     --bg: #0e1116; --panel: #161b22; --border: #30363d; --fg: #e6edf3;
     --muted: #7d8590; --accent: #58a6ff;
     --crit: #ff4d4f; --high: #ff7a45; --med: #faad14; --low: #52c4ff; --info: #8c8c8c;
@@ -26,15 +28,19 @@
   main { padding: 24px 32px; max-width: 1100px; }
   .finding { background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
              margin-bottom: 14px; overflow: hidden; }
-  .finding-head { display: flex; justify-content: space-between; align-items: baseline;
-                  padding: 14px 18px; cursor: pointer; user-select: none; }
+  .finding-head { width: 100%; display: flex; justify-content: space-between; align-items: baseline;
+                  gap: 12px; padding: 14px 18px; cursor: pointer; user-select: none;
+                  background: none; border: 0; font: inherit; color: inherit; text-align: left; }
+  .finding-head:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   .finding-title { font-weight: 600; }
+  .finding-id { color: var(--muted); flex-shrink: 0; }
   .finding-body { padding: 0 18px 16px; border-top: 1px solid var(--border); display: none; }
   .finding.open .finding-body { display: block; }
   .meta-line { color: var(--muted); font-size: 12px; margin: 8px 0; }
   code, pre { font: 12px/1.45 Consolas, Menlo, monospace; }
   pre { background: #0a0d12; padding: 12px; border-radius: 6px; overflow: auto;
         border: 1px solid var(--border); }
+  summary { cursor: pointer; }
   .sev-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 8px; }
   .sev-dot.critical { background: var(--crit); }
   .sev-dot.high { background: var(--high); }
@@ -47,15 +53,18 @@
                  border-left: 3px solid var(--accent); border-radius: 4px; }
   .filter-bar { margin-bottom: 18px; display: flex; gap: 8px; flex-wrap: wrap; }
   .filter-btn { padding: 4px 12px; background: var(--panel); border: 1px solid var(--border);
-                border-radius: 999px; cursor: pointer; color: var(--fg); }
+                border-radius: 999px; cursor: pointer; color: var(--fg); font: inherit; }
   .filter-btn.active { border-color: var(--accent); color: var(--accent); }
+  @media (max-width: 640px) {
+    header, main { padding: 16px; }
+  }
 </style>
 </head>
 <body>
 <header>
   <h1>{{ labels.title }} — {{ target.name }}</h1>
   <div class="meta">
-    <a href="{{ target.url }}">{{ target.url }}</a> · {{ labels.scope }}:
+    {% if target.url.startswith(('http://', 'https://')) %}<a href="{{ target.url }}" target="_blank" rel="noopener noreferrer">{{ target.url }}</a>{% else %}{{ target.url }}{% endif %} · {{ labels.scope }}:
     {{ target.scope | join(', ') or labels['default'] }} ·
     {{ labels.finished }} {{ finished }} · {{ labels.in }} {{ elapsed }}{{ labels.seconds }}
   </div>
@@ -67,28 +76,28 @@
 </header>
 <main>
   <div class="filter-bar">
-    <button class="filter-btn active" data-filter="all">{{ '全部' if locale == 'zh' else 'All' }} ({{ total }})</button>
+    <button type="button" class="filter-btn active" data-filter="all">{{ labels.all }} ({{ total }})</button>
     {% for sev in ['critical','high','medium','low','info'] %}
-      {% if severity[sev] %}<button class="filter-btn" data-filter="{{ sev }}">{{ labels.severity[sev] }} ({{ severity[sev] }})</button>{% endif %}
+      {% if severity[sev] %}<button type="button" class="filter-btn" data-filter="{{ sev }}">{{ labels.severity[sev] }} ({{ severity[sev] }})</button>{% endif %}
     {% endfor %}
   </div>
 
   {% for f in findings %}
     <section class="finding" data-severity="{{ f.severity.value }}">
-      <div class="finding-head" onclick="this.parentElement.classList.toggle('open')">
-        <div>
+      <button type="button" class="finding-head" aria-expanded="false">
+        <span>
           <span class="sev-dot {{ f.severity.value }}"></span>
           <span class="finding-title">{{ f.title }}</span>
-        </div>
-        <code style="color: var(--muted);">{{ f.id }}</code>
-      </div>
+        </span>
+        <code class="finding-id">{{ f.id }}</code>
+      </button>
       <div class="finding-body">
         <div class="meta-line">
           {{ labels.check }}: <code>{{ f.check }}</code> ·
-          {{ '严重性' if locale == 'zh' else 'severity' }}: <strong>{{ labels.severity[f.severity.value] }}</strong>
+          {{ labels.severity_label }}: <strong>{{ labels.severity[f.severity.value] }}</strong>
           {% if f.cwe %} · CWE: {{ f.cwe }}{% endif %}
         </div>
-        {% if f.url %}<div class="url">URL: <a href="{{ f.url }}">{{ f.url }}</a></div>{% endif %}
+        {% if f.url %}<div class="url">URL: {% if f.url.startswith(('http://', 'https://')) %}<a href="{{ f.url }}" target="_blank" rel="noopener noreferrer">{{ f.url }}</a>{% else %}{{ f.url }}{% endif %}</div>{% endif %}
         {% if f.description %}<p>{{ f.description }}</p>{% endif %}
         {% if f.evidence %}
           <details>
@@ -104,7 +113,7 @@
   {% endfor %}
 
   {% if not findings %}
-    <p style="color: var(--muted);">{{ '未记录到安全发现。' if locale == 'zh' else 'No findings recorded.' }}</p>
+    <p style="color: var(--muted);">{{ labels.no_findings }}</p>
   {% endif %}
 
   {% if errors %}
@@ -115,6 +124,12 @@
   {% endif %}
 </main>
 <script>
+  document.querySelectorAll('.finding-head').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const open = btn.parentElement.classList.toggle('open');
+      btn.setAttribute('aria-expanded', String(open));
+    });
+  });
   document.querySelectorAll('.filter-btn').forEach(btn => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
