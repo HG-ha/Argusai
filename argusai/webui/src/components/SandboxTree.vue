@@ -145,6 +145,6 @@ function onTreeDragLeave(event) {
   padding: 20px 12px;
   text-align: center;
   font-size: 11px;
-  color: var(--text-2, rgba(255,255,255,0.5));
+  color: var(--muted);
 }
 </style>

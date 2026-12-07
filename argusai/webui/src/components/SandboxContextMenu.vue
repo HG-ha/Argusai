@@ -55,16 +55,20 @@ const props = defineProps({
 
 const emit = defineEmits(['close', 'action'])
 const menuRef = ref(null)
+const measured = ref({ w: 0, h: 0 })
 let previousFocus = null
 
 const menuStyle = computed(() => {
   const pad = 8
-  const estW = 168
-  const estH = Math.max(120, (props.actions?.length || 0) * 32 + 12)
+  const minTop = (typeof document !== 'undefined' && document.body?.classList?.contains('app-has-titlebar') ? 36 : 0) + pad
+  const estW = measured.value.w || 210
+  const estH = measured.value.h || Math.max(120, (props.actions?.length || 0) * 32 + 16)
   let left = props.x
   let top = props.y
   if (left + estW > window.innerWidth - pad) left = Math.max(pad, window.innerWidth - estW - pad)
-  if (top + estH > window.innerHeight - pad) top = Math.max(pad, window.innerHeight - estH - pad)
+  if (top + estH > window.innerHeight - pad) top = Math.max(minTop, window.innerHeight - estH - pad)
+  top = Math.max(minTop, top)
+  left = Math.max(pad, left)
   return { left: `${left}px`, top: `${top}px` }
 })
 
@@ -102,8 +106,15 @@ function onMenuKeydown(event) {
 
 watch(() => props.open, async (open) => {
   if (open) {
+    measured.value = { w: 0, h: 0 }
     previousFocus = document.activeElement
     await nextTick()
+    if (menuRef.value) {
+      measured.value = {
+        w: menuRef.value.offsetWidth || 210,
+        h: menuRef.value.offsetHeight || 140,
+      }
+    }
     enabledItems()[0]?.focus()
     return
   }
@@ -115,21 +126,25 @@ watch(() => props.open, async (open) => {
 <style scoped>
 .sb-ctx-backdrop {
   position: fixed;
-  inset: 0;
+  top: var(--titlebar-h, 0px);
+  right: 0;
+  bottom: 0;
+  left: 0;
   /* Above .assistant-panel (50) / drop-overlay (60); below toasts (~10500). */
   z-index: 80;
 }
 .sb-ctx-menu {
   position: fixed;
   min-width: 168px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - var(--titlebar-h, 0px) - 16px);
+  overflow-y: auto;
   padding: 6px;
   border-radius: 10px;
-  border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.2));
-  /* Opaque solid — Teleport + glass panel used to paint this under a frosted
-     layer so the menu looked like a transparent bubble. */
-  background: var(--bg-sunken, #181818);
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--card-bg, var(--panel));
   color: var(--fg);
-  box-shadow: var(--shadow-md), 0 0 0 1px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-md);
   display: flex;
   flex-direction: column;
   gap: 2px;

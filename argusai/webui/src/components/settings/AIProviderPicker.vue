@@ -223,8 +223,8 @@ function regionLabel(region) {
 }
 
 .provider-picker-results {
-  min-height: 260px;
-  max-height: min(590px, calc(100dvh - var(--titlebar-h, 0px) - 245px));
+  min-height: 0;
+  max-height: min(590px, calc(100dvh - var(--titlebar-h, 0px) - 285px));
   overflow: auto;
   padding-right: 3px;
 }

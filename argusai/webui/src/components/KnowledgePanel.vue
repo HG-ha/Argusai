@@ -4,6 +4,7 @@ import { NButton, NEmpty, NInput, NSelect, NTag, useDialog, useMessage } from 'n
 import { api } from '../api.js'
 import { route } from '../router.js'
 import { t } from '../i18n.js'
+import { isImeKeydown } from '../ime.js'
 import { showToast } from '../state.js'
 import { useConfirm } from '../composables/useConfirm.js'
 import { useClientList } from '../composables/useClientList.js'
@@ -134,7 +135,7 @@ async function load() {
       }
     } else {
       entries.value = []
-      error.value = (res && res.error) || 'failed'
+      error.value = (res && res.error) || t('common.failed', null, 'Failed')
     }
   } catch (e) {
     entries.value = []
@@ -145,6 +146,7 @@ async function load() {
   // Refresh trash stats whenever the trash view is on so the "Empty trash"
   // button can show an accurate count + size next to it.
   if (includeTrashed.value) {
+    trashBanner.value = { visible: false, count: 0, total_bytes: 0 }
     try {
       const r = await api.kbListTrash()
       if (r && r.ok) {
@@ -155,6 +157,7 @@ async function load() {
     }
   } else {
     trashStats.value = { count: 0, total_bytes: 0 }
+    checkTrashBanner()
   }
   if (selectedId.value && !entries.value.some((entry) => entry.id === selectedId.value) && route.name !== 'knowledge_entry') {
     selectedId.value = ''
@@ -503,6 +506,35 @@ function openTrashView() {
   load()
 }
 
+async function onEditKeydown(event) {
+  if (isImeKeydown(event)) return
+  if (document.querySelector('.n-base-select-menu, .n-dialog, .n-popconfirm')) return
+  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+    event.preventDefault()
+    event.stopPropagation()
+    saveDraft()
+    return
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    const origTitle = String(fullEntry.value?.title || '')
+    const origBody = String(fullEntry.value?.body || '')
+    const isDirty = String(draft.value?.title || '') !== origTitle || String(draft.value?.body || '') !== origBody
+    if (isDirty) {
+      const ok = await confirmDialog({
+        title: t('kb.edit.cancel'),
+        content: t('common.discardChanges', null, `${t('kb.edit.cancel')}?`),
+        positiveText: t('kb.edit.cancel'),
+        negativeText: t('common.back'),
+        type: 'warning',
+      })
+      if (!ok) return
+    }
+    cancelEdit()
+  }
+}
+
 onMounted(() => {
   load()
   checkTrashBanner()
@@ -536,7 +568,7 @@ watch(() => route.params && route.params.id, (newId) => {
         {{ t('kb.purge.bannerText', { count: trashBanner.count, size: formatBytes(trashBanner.total_bytes) }) }}
       </span>
       <NButton size="tiny" type="warning" ghost @click="openTrashView">{{ t('kb.purge.bannerCta') }}</NButton>
-      <button class="kb-trash-banner-dismiss" :title="t('kb.purge.bannerDismiss')" @click="trashBanner.visible = false">×</button>
+      <button type="button" class="kb-trash-banner-dismiss" :title="t('kb.purge.bannerDismiss')" :aria-label="t('kb.purge.bannerDismiss')" @click="trashBanner.visible = false">×</button>
     </div>
 
     <ListToolbar v-model="queryText" :placeholder="t('kb.searchPlaceholder')">
@@ -560,7 +592,7 @@ watch(() => route.params && route.params.id, (newId) => {
           class="ghost sm danger"
           :disabled="purging"
           @click="purgeTrash"
-        >{{ t('kb.purge.button') }}</button>
+        >{{ t('kb.purge.button') }} ({{ trashStats.count }})</button>
       </template>
     </ListToolbar>
 
@@ -575,9 +607,9 @@ watch(() => route.params && route.params.id, (newId) => {
           @select-all="kbSelectAllFiltered(true)"
           @clear="kbClearSelection()"
         >
-          <button v-if="selectedActiveCount" type="button" class="ghost tiny danger" @click="batchDeleteEntries">{{ t('kb.deleteButton') }}</button>
-          <button v-if="selectedTrashedCount" type="button" class="ghost tiny" @click="batchRestoreEntries">{{ t('kb.restore.selected') }}</button>
-          <button v-if="selectedTrashedCount" type="button" class="danger tiny" @click="hardDeleteEntries(selectedEntries.filter((entry) => entry.trashed).map((entry) => entry.id))">{{ t('kb.hardDelete.selected') }}</button>
+          <button v-if="selectedActiveCount" type="button" class="ghost tiny danger list-batch-btn" @click="batchDeleteEntries">{{ t('kb.deleteButton') }}</button>
+          <button v-if="selectedTrashedCount" type="button" class="ghost tiny list-batch-btn" @click="batchRestoreEntries">{{ t('kb.restore.selected') }}</button>
+          <button v-if="selectedTrashedCount" type="button" class="danger tiny list-batch-btn" @click="hardDeleteEntries(selectedEntries.filter((entry) => entry.trashed).map((entry) => entry.id))">{{ t('kb.hardDelete.selected') }}</button>
         </ListBatchBar>
         <div v-if="loading" class="hint">{{ t('kb.loading') }}</div>
         <PageEmpty
@@ -588,7 +620,7 @@ watch(() => route.params && route.params.id, (newId) => {
           @action="handleKnowledgeEmptyAction"
         />
         <template v-else>
-          <div class="kb-list-items list-body">
+          <div class="kb-list-items list-body" role="listbox">
             <div
               v-for="(e, index) in kbPageItems"
               :key="e.id"
@@ -610,7 +642,7 @@ watch(() => route.params && route.params.id, (newId) => {
                 <span>{{ e.title }}</span>
                 <NTag v-if="e.trashed" size="tiny" type="error">{{ t('kb.list.trashed') }}</NTag>
                 <NTag v-else-if="e.superseded_by" size="tiny" type="warning">{{ t('kb.list.superseded') }}</NTag>
-                <NTag v-else size="tiny" :type="e.confidence === 'confirmed' ? 'success' : e.confidence === 'experimental' ? 'warning' : 'default'">{{ e.confidence }}</NTag>
+                <NTag v-else size="tiny" :type="e.confidence === 'confirmed' ? 'success' : e.confidence === 'experimental' ? 'warning' : 'default'">{{ t('kb.confidence.' + e.confidence, null, e.confidence) }}</NTag>
               </div>
               <div class="kb-list-meta">
                 <code class="kb-id">{{ e.id }}</code>
@@ -647,7 +679,7 @@ watch(() => route.params && route.params.id, (newId) => {
             <code class="kb-id">{{ fullEntry.id }}</code>
             <span class="hint" v-if="fullEntry.version != null && fullEntry.version !== ''">· v{{ fullEntry.version }}</span>
             <span class="hint" v-if="fullEntry.updated_at">· {{ t('kb.meta.updatedAt') }} {{ fullEntry.updated_at }}</span>
-            <NTag size="tiny" :type="fullEntry.confidence === 'confirmed' ? 'success' : fullEntry.confidence === 'experimental' ? 'warning' : 'default'">{{ fullEntry.confidence }}</NTag>
+            <NTag size="tiny" :type="fullEntry.confidence === 'confirmed' ? 'success' : fullEntry.confidence === 'experimental' ? 'warning' : 'default'">{{ t('kb.confidence.' + fullEntry.confidence, null, fullEntry.confidence) }}</NTag>
             <NTag v-for="tg in (fullEntry.tags || [])" :key="tg" size="tiny" :bordered="false">{{ tg }}</NTag>
           </div>
           <div v-if="fullEntry.applies_to && fullEntry.applies_to.length" class="kb-applies">
@@ -674,9 +706,7 @@ watch(() => route.params && route.params.id, (newId) => {
         <div
           v-else-if="editing"
           class="kb-edit"
-          @keydown.esc.stop.prevent="cancelEdit"
-          @keydown.ctrl.enter.stop.prevent="saveDraft"
-          @keydown.meta.enter.stop.prevent="saveDraft"
+          @keydown="onEditKeydown"
         >
           <div class="kb-view-head">
             <h3>{{ fullEntry && fullEntry.id ? t('kb.edit.titleExisting') : t('kb.edit.titleNew') }}</h3>
@@ -691,7 +721,7 @@ watch(() => route.params && route.params.id, (newId) => {
               <NInput v-model:value="draft.title" :placeholder="t('kb.edit.titlePlaceholder')" />
             </div>
             <div class="kb-field kb-field-row">
-              <div style="flex:1">
+              <div style="flex:1;min-width:0">
                 <label>{{ t('kb.edit.fieldTags') }}</label>
                 <NInput v-model:value="draft.tagsText" :placeholder="t('kb.edit.tagsPlaceholder')" />
               </div>
@@ -865,6 +895,7 @@ watch(() => route.params && route.params.id, (newId) => {
 }
 .kb-list-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   font-size: 11px;
@@ -882,6 +913,14 @@ watch(() => route.params && route.params.id, (newId) => {
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 6px;
+}
+.kb-edit > .kb-view-head {
+  position: sticky;
+  top: -18px;
+  z-index: 3;
+  padding: 6px 0 8px;
+  background: var(--card-bg, var(--panel));
+  border-bottom: 1px solid var(--border);
 }
 .kb-view-head h3 {
   margin: 0;
@@ -950,6 +989,7 @@ watch(() => route.params && route.params.id, (newId) => {
 .kb-changelog ul {
   margin: 6px 0;
   padding-left: 18px;
+  overflow-wrap: anywhere;
 }
 .kb-form {
   display: flex;
@@ -1008,7 +1048,7 @@ watch(() => route.params && route.params.id, (newId) => {
   justify-content: center;
   border-radius: 50%;
   background: var(--warn, #f0a020);
-  color: #000;
+  color: var(--bg, #fff);
   font-weight: 700;
   font-size: 12px;
   flex-shrink: 0;
@@ -1029,7 +1069,7 @@ watch(() => route.params && route.params.id, (newId) => {
 .kb-trash-banner-dismiss:hover {
   color: var(--fg, #fff);
 }
-@media (max-width: 980px) {
+@container (max-width: 980px) {
   .kb-page {
     padding: 18px;
   }
@@ -1038,7 +1078,7 @@ watch(() => route.params && route.params.id, (newId) => {
     gap: 10px;
   }
 }
-@media (max-width: 760px) {
+@container (max-width: 760px) {
   .kb-page {
     padding: 12px;
     gap: 10px;
@@ -1050,7 +1090,7 @@ watch(() => route.params && route.params.id, (newId) => {
   .kb-actions { width: 100%; }
   .kb-actions :deep(.n-button) { flex: 1; }
   .kb-trash-banner { align-items: flex-start; flex-wrap: wrap; }
-  .kb-trash-banner-text { flex-basis: calc(100% - 32px); }
+  .kb-trash-banner-text { flex-basis: calc(100% - 64px); }
   .kb-body {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: minmax(230px, 42%) minmax(260px, 1fr);

@@ -385,7 +385,7 @@ function formatSize(bytes) {
 }
 .sb-meta {
   font-size: 10px;
-  color: var(--text-2, rgba(255,255,255,0.45));
+  color: var(--muted-2);
   flex-shrink: 0;
   margin-left: auto;
 }
@@ -408,14 +408,14 @@ function formatSize(bytes) {
   border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
 }
 .sb-badge.tone-muted {
-  background: color-mix(in srgb, var(--muted, #888) 18%, transparent);
-  color: var(--text-2, rgba(255,255,255,0.55));
-  border: 1px solid color-mix(in srgb, var(--muted, #888) 25%, transparent);
+  background: color-mix(in srgb, var(--muted) 14%, transparent);
+  color: var(--muted);
+  border: 1px solid color-mix(in srgb, var(--muted) 25%, transparent);
 }
 .sb-badge.tone-dim {
   background: transparent;
-  color: var(--text-2, rgba(255,255,255,0.42));
-  border: 1px dashed color-mix(in srgb, var(--muted, #888) 30%, transparent);
+  color: var(--muted-2);
+  border: 1px dashed color-mix(in srgb, var(--muted) 30%, transparent);
 }
 .sb-row:hover .sb-badge,
 .sb-row:focus-within .sb-badge { display: none; }
@@ -446,11 +446,11 @@ function formatSize(bytes) {
 .sb-loading {
   padding: 4px 8px;
   font-size: 11px;
-  color: var(--text-2, rgba(255,255,255,0.5));
+  color: var(--muted);
   font-style: italic;
 }
 .sb-loading.error {
-  color: #f48771;
+  color: var(--err);
   font-style: normal;
 }
 @media (prefers-reduced-motion: reduce) {

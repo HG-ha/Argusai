@@ -11,7 +11,7 @@
     aria-labelledby="sb-explain-title"
     tabindex="-1"
     @mousedown.stop
-    @keydown.esc.stop="closeExplain"
+    @keydown="onDialogKeydown"
   >
     <header
       class="sb-explain-head"
@@ -118,6 +118,8 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue'
 import { t } from '../i18n.js'
+import { showToast } from '../state.js'
+import { isImeKeydown } from '../ime.js'
 import MarkdownText from './assistant/MarkdownText.vue'
 import { getAskPresets, useSandboxExplain } from '../composables/useSandboxExplain.js'
 
@@ -165,9 +167,19 @@ function submitQuestion() {
 }
 
 function onQuestionKeydown(event) {
+  if (isImeKeydown(event)) return
   if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
     event.preventDefault()
     submitQuestion()
+  }
+}
+
+function onDialogKeydown(event) {
+  if (isImeKeydown(event)) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeExplain()
   }
 }
 
@@ -178,11 +190,12 @@ function clampAnchor(left, top) {
     return
   }
   const pad = 8
+  const minTop = (document.body.classList.contains('app-has-titlebar') ? 36 : 0) + pad
   const maxLeft = Math.max(pad, window.innerWidth - pop.offsetWidth - pad)
-  const maxTop = Math.max(pad, window.innerHeight - pop.offsetHeight - pad)
+  const maxTop = Math.max(minTop, window.innerHeight - pop.offsetHeight - pad)
   state.anchor = {
     left: Math.max(pad, Math.min(left, maxLeft)),
-    top: Math.max(pad, Math.min(top, maxTop)),
+    top: Math.max(minTop, Math.min(top, maxTop)),
   }
 }
 
@@ -214,6 +227,7 @@ async function copyText() {
   if (!text) return
   try {
     await navigator.clipboard.writeText(text)
+    showToast(t('toast.copied'), 'ok')
   } catch (_) {
     try {
       const ta = document.createElement('textarea')
@@ -225,6 +239,7 @@ async function copyText() {
       ta.select()
       document.execCommand('copy')
       document.body.removeChild(ta)
+      showToast(t('toast.copied'), 'ok')
     } catch (err) {
       console.warn('copy ask answer failed', err)
     }
@@ -234,6 +249,7 @@ async function copyText() {
 watch(() => state.open, async (open) => {
   if (!open) return
   await nextTick()
+  clampAnchor(state.anchor.left, state.anchor.top)
   questionInputRef.value?.focus()
   questionInputRef.value?.select()
 })
@@ -380,10 +396,11 @@ watch(() => state.open, async (open) => {
 }
 @media (max-width: 620px) {
   .sb-explain-popover {
+    top: calc(var(--titlebar-h, 0px) + 8px) !important;
     left: 8px !important;
     right: 8px;
     width: auto;
-    max-height: min(560px, calc(100vh - 16px));
+    max-height: min(560px, calc(100vh - var(--titlebar-h, 0px) - 16px));
   }
   .sb-explain-head {
     align-items: flex-start;

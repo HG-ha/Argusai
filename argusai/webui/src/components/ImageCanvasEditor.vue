@@ -1,6 +1,8 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { t } from '../i18n.js'
+import { isImeKeydown } from '../ime.js'
+import { formatShortcut } from '../state.js'
 
 const props = defineProps({
   source: { type: String, default: '' },
@@ -467,12 +469,15 @@ function commitText() {
 }
 
 function onTextKeydown(e) {
+  if (isImeKeydown(e)) return
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
     e.preventDefault()
+    e.stopPropagation()
     commitText()
   }
   if (e.key === 'Escape') {
     e.preventDefault()
+    e.stopPropagation()
     clearPendingText()
   }
 }
@@ -787,7 +792,7 @@ onUnmounted(() => {
           <button class="primary tiny" type="button" :disabled="!cropRect" @click="applyCrop">{{ t('imageEditor.applyCrop') }}</button>
         </template>
         <template v-else>
-          <button class="ghost tiny" type="button" :disabled="!canUndo" title="Ctrl+Z" @click="undo">{{ t('imageEditor.undo') }}</button>
+          <button class="ghost tiny" type="button" :disabled="!canUndo" :title="formatShortcut('Mod+Z')" @click="undo">{{ t('imageEditor.undo') }}</button>
           <button class="ghost tiny" type="button" @click="resetToOriginal">{{ t('imageEditor.reset') }}</button>
           <span class="ice-sep" aria-hidden="true"></span>
           <button class="ghost tiny" type="button" @click="emit('cancel')">{{ cancelText }}</button>
@@ -880,11 +885,11 @@ onUnmounted(() => {
   border-radius: 8px;
   outline: none;
   color: currentColor;
-  background: rgba(255, 255, 255, 0.92);
+  background: rgba(15, 23, 42, 0.82);
   font: inherit;
   font-weight: 700;
   line-height: 1.28;
-  text-shadow: 0 1px 2px rgba(255,255,255,0.95);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.72), 0 0 1px rgba(255, 255, 255, 0.35);
 }
 .ice-textbox-actions {
   display: flex;

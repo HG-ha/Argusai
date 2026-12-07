@@ -800,9 +800,16 @@ function onRootKeydown(e) {
 
 watch(blocks, () => { nextTick(scanCandidates) })
 
+watch(expand, (val) => {
+  if (val) {
+    window.addEventListener('keydown', onExpandKeydown, true)
+  } else {
+    window.removeEventListener('keydown', onExpandKeydown, true)
+  }
+})
+
 onMounted(() => {
   scanCandidates()
-  window.addEventListener('keydown', onExpandKeydown, true)
 })
 
 onUnmounted(() => {
@@ -880,7 +887,7 @@ onUnmounted(() => {
             variant="overlay"
             :tree="expand.tree"
           />
-          <div v-else ref="expandTableRef" class="md-lightbox-table markdown-text" v-html="expand.html"></div>
+          <div v-else ref="expandTableRef" class="md-lightbox-table markdown-text" v-html="expand.html" @click="onRootClick" @keydown="onRootKeydown"></div>
         </div>
       </section>
     </div>
@@ -1059,7 +1066,7 @@ onUnmounted(() => {
   right: 0;
   bottom: 0;
   left: 0;
-  z-index: 80;
+  z-index: 9500;
   display: flex;
   align-items: stretch;
   justify-content: stretch;

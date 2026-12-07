@@ -177,7 +177,7 @@ function requestTypeLabel(row) {
   return {
     tool: t('subAgentGroup.toolCall'),
     command: t('subAgentGroup.commandPlan'),
-    user_decision: 'user_decision',
+    user_decision: t('subAgentGroup.userDecision'),
   }[row.kind] || t('subAgentGroup.unknownType')
 }
 
@@ -296,6 +296,7 @@ const groupTitle = computed(() => {
   }
   return t('subAgentGroup.groupTitle', { count: props.agents.length })
 })
+const titleId = `subagent-group-title-${Math.random().toString(36).slice(2, 8)}`
 const groupEyebrow = computed(() => (hasTeams.value ? t('subAgentGroup.teamEyebrow') : t('subAgentGroup.liveGroup')))
 </script>
 
@@ -303,12 +304,13 @@ const groupEyebrow = computed(() => (hasTeams.value ? t('subAgentGroup.teamEyebr
   <section
     class="subagent-group"
     :class="{ compact }"
-    aria-labelledby="subagent-group-title"
+    :aria-labelledby="!hideHeader ? titleId : undefined"
+    :aria-label="hideHeader ? groupTitle : undefined"
   >
     <header v-if="!hideHeader" class="subagent-group-head">
       <div>
         <span class="subagent-eyebrow">{{ groupEyebrow }}</span>
-        <h3 id="subagent-group-title">{{ groupTitle }}</h3>
+        <h3 :id="titleId">{{ groupTitle }}</h3>
       </div>
       <div class="subagent-group-counts" aria-live="polite">
         <span v-if="totals.active" class="state-chip active">{{ t('subAgentGroup.activeCount', { count: totals.active }) }}</span>
@@ -389,11 +391,11 @@ const groupEyebrow = computed(() => (hasTeams.value ? t('subAgentGroup.teamEyebr
               </span>
             </div>
             <dl class="request-facts">
-              <div><dt>name</dt><dd><code>{{ requestName(row) }}</code></dd></div>
-              <div><dt>arguments</dt><dd><code>{{ valueOrUnknown(requestArguments(row)) }}</code></dd></div>
-              <div><dt>scope</dt><dd>{{ valueOrUnknown(requestScope(agent, row)) }}</dd></div>
-              <div><dt>permission</dt><dd>{{ valueOrUnknown(requestPermission(agent, row)) }}</dd></div>
-              <div><dt>risk</dt><dd>{{ valueOrUnknown(requestRisk(row)) }}</dd></div>
+              <div><dt>{{ t('subAgentGroup.factName') }}</dt><dd><code>{{ requestName(row) }}</code></dd></div>
+              <div><dt>{{ t('subAgentGroup.factArguments') }}</dt><dd><code>{{ valueOrUnknown(requestArguments(row)) }}</code></dd></div>
+              <div><dt>{{ t('subAgentGroup.factScope') }}</dt><dd>{{ valueOrUnknown(requestScope(agent, row)) }}</dd></div>
+              <div><dt>{{ t('subAgentGroup.factPermission') }}</dt><dd>{{ valueOrUnknown(requestPermission(agent, row)) }}</dd></div>
+              <div><dt>{{ t('subAgentGroup.factRisk') }}</dt><dd>{{ valueOrUnknown(requestRisk(row)) }}</dd></div>
             </dl>
           </section>
 
@@ -441,6 +443,7 @@ const groupEyebrow = computed(() => (hasTeams.value ? t('subAgentGroup.teamEyebr
 
 <style scoped>
 .subagent-group {
+  container-type: inline-size;
   width: 100%;
   min-width: 0;
   margin: 10px 0 4px;
@@ -800,7 +803,7 @@ const groupEyebrow = computed(() => (hasTeams.value ? t('subAgentGroup.teamEyebr
 @keyframes subagent-pulse {
   50% { opacity: .35; transform: scale(.82); }
 }
-@media (max-width: 620px) {
+@container (max-width: 560px) {
   .subagent-group-head,
   .subagent-group-foot {
     align-items: flex-start;

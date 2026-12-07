@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { t, i18n, LOCALES, currentLocaleMeta } from '../i18n.js'
+import { isImeKeydown } from '../ime.js'
 import { applyLocale } from '../composables/useLocale.js'
 
 const props = defineProps({
@@ -32,10 +33,11 @@ function placeMenu() {
   const r = trigger.getBoundingClientRect()
   const width = Math.min(260, Math.max(r.width, props.variant === 'titlebar' ? 220 : 168))
   const menuH = Math.min(360, LOCALES.length * 46 + 16)
+  const titlebarH = document.body.classList.contains('app-has-titlebar') ? 36 : 0
   const spaceBelow = window.innerHeight - r.bottom - 8
-  const spaceAbove = r.top - 8
+  const spaceAbove = r.top - titlebarH - 8
   const up = props.variant === 'sidebar'
-    ? spaceAbove >= 120 || spaceAbove > spaceBelow
+    ? spaceAbove >= menuH || spaceAbove >= spaceBelow
     : spaceBelow < menuH && spaceAbove > spaceBelow
   let left = props.variant === 'titlebar'
     ? r.right - width
@@ -46,7 +48,7 @@ function placeMenu() {
     left: `${left}px`,
     width: `${width}px`,
     zIndex: 11000,
-    maxHeight: `${Math.min(360, Math.max(spaceBelow, spaceAbove, 160))}px`,
+    maxHeight: `${Math.min(360, Math.max(120, up ? spaceAbove : spaceBelow))}px`,
     overflowY: 'auto',
     ...(up
       ? { bottom: `${window.innerHeight - r.top + 6}px`, top: 'auto' }
@@ -70,7 +72,10 @@ function onDoc(e) {
 }
 
 function onKey(e) {
-  if (e.key === 'Escape') open.value = false
+  if (!open.value || isImeKeydown(e) || e.key !== 'Escape') return
+  e.preventDefault()
+  e.stopPropagation()
+  open.value = false
 }
 
 function onReposition() {

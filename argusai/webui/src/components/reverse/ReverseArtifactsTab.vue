@@ -282,8 +282,9 @@ async function openDecompileDir() {
   overflow: auto;
   padding: 10px;
   border-radius: 8px;
-  font-size: 11px;
-  line-height: 1.45;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.5;
   background: color-mix(in srgb, var(--fg, #fff) 4%, transparent);
   white-space: pre-wrap;
   word-break: break-word;

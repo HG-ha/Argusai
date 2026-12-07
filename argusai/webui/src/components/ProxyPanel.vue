@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, provide, ref } from 'vue'
+import { computed, onMounted, onUnmounted, provide, ref, watch } from 'vue'
 import { api } from '../api.js'
 import { t } from '../i18n.js'
 import { useProxyWorkbench } from '../composables/useProxyWorkbench.js'
@@ -13,6 +13,8 @@ provide('proxyWorkbench', wb)
 const { status, busy } = wb
 
 const view = ref('traffic')
+const settingsMounted = ref(false)
+watch(view, (v) => { if (v === 'settings') settingsMounted.value = true }, { immediate: true })
 const settingsNeedAttention = computed(() => !wb.caTrusted.value || wb.configDirty.value)
 
 const ioItems = computed(() => [
@@ -91,10 +93,10 @@ onUnmounted(() => { wb.stopPolling() })
       </button>
     </nav>
 
-    <ProxyBreakpoints />
+    <ProxyBreakpoints v-show="view === 'traffic'" />
 
     <ProxyTrafficView v-show="view === 'traffic'" @open-settings="view = 'settings'" />
-    <ProxySettingsView v-if="view === 'settings'" />
+    <ProxySettingsView v-if="settingsMounted" v-show="view === 'settings'" />
   </div>
 </template>
 

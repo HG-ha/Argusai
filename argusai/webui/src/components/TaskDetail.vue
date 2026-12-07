@@ -383,7 +383,7 @@ function summarize(evt) {
   const map = {
     'run.start': () => `▶ ${p.target} [${(p.checks||[]).join(', ')}]`,
     'check.start': () => `… ${p.check}`,
-    'check.done': () => `✓ ${p.check} (${p.count} ${t('common.loading')}, ${p.elapsed}s)`,
+    'check.done': () => `✓ ${p.check} (${t('tasks.findings', { n: p.count ?? 0 })}, ${p.elapsed}s)`,
     'check.error': () => `✗ ${p.check}: ${p.error}`,
     'finding': () => `⚠ [${p.finding?.severity}] ${p.finding?.title}`,
     'log': () => `· ${p.msg || ''}`,

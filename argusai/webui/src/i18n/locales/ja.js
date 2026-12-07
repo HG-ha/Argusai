@@ -1456,7 +1456,7 @@ export default {
     "notes": "メモ",
     "openPreset": "開く",
     "optional": "任意",
-    "presetsReadyHint": "OpenCode、Cursor、Codex、Claude Code、CodeBuddy、TRAE、Qoder、Kimi はすでに一覧にあります。下のプリセットを開いて有効化またはテストできます。",
+    "presetsReadyHint": "OpenCode、Cursor、Codex、Claude Code、Antigravity、CodeBuddy、TRAE、Qoder、Kimi はすでに一覧にあります。下のプリセットを開いて有効化またはテストできます。",
     "presetsReadyTitle": "よく使う Agent は内蔵済みです。再追加しないでください",
     "removeHint": "内蔵プリセットは無効化できます。カスタム項目は削除できます。",
     "removeTitle": "カスタムランタイムを削除",

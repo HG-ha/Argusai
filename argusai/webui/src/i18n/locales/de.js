@@ -1456,7 +1456,7 @@ export default {
     "notes": "Notizen",
     "openPreset": "Öffnen",
     "optional": "Optional",
-    "presetsReadyHint": "OpenCode, Cursor, Codex, Claude Code, CodeBuddy, TRAE, Qoder und Kimi stehen bereits in der Liste. Vorgabe unten öffnen zum Aktivieren oder Testen.",
+    "presetsReadyHint": "OpenCode, Cursor, Codex, Claude Code, Antigravity, CodeBuddy, TRAE, Qoder und Kimi stehen bereits in der Liste. Vorgabe unten öffnen zum Aktivieren oder Testen.",
     "presetsReadyTitle": "Häufige Agents sind integriert — nicht erneut hinzufügen",
     "removeHint": "Integrierte Vorgaben können deaktiviert, eigene Einträge gelöscht werden.",
     "removeTitle": "Eigene Runtime entfernen",

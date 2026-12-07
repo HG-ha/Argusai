@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { NSelect } from 'naive-ui'
 import { api } from '../api.js'
 import { t } from '../i18n.js'
+import { isImeKeydown } from '../ime.js'
 import { showToast } from '../state.js'
 import { useConfirm } from '../composables/useConfirm.js'
 import { useClientList } from '../composables/useClientList.js'
@@ -503,7 +504,7 @@ async function loadServers({ silent = false } = {}) {
   if (!silent) loading.value = true
   try {
     const r = await api.listMcpServers()
-    if (!r || r.ok === false) throw new Error(r?.error || t('toast.error'))
+    if (!r || r.ok === false) throw new Error(r?.error || t('common.failed', null, 'Failed'))
     servers.value = Array.isArray(r.servers) ? r.servers : []
     startupProbe.value = r.startup_probe && typeof r.startup_probe === 'object' ? r.startup_probe : null
   } catch (e) {
@@ -535,7 +536,7 @@ async function probeAll() {
   try {
     for (const server of servers.value) delete health[server.id]
     const r = await api.probeMcpServers()
-    if (!r || r.ok === false) throw new Error(r?.error || t('toast.error'))
+    if (!r || r.ok === false) throw new Error(r?.error || t('common.failed', null, 'Failed'))
     await loadServers({ silent: true })
     startPollingIfNeeded()
   } catch (e) {
@@ -551,7 +552,7 @@ async function saveServer(opts = { andTest: false }) {
   try {
     const payload = formPayload()
     const r = await api.saveMcpServer(payload)
-    if (!r || r.ok === false) throw new Error(r?.error || t('toast.error'))
+    if (!r || r.ok === false) throw new Error(r?.error || t('common.failed', null, 'Failed'))
     savedId = r.server?.id || form.id
     showToast(
       r.marketplace_prepared
@@ -583,7 +584,7 @@ async function saveServer(opts = { andTest: false }) {
 
 async function setServerEnabled(server, enabled) {
   const r = await api.saveMcpServer({ ...server, enabled: !!enabled })
-  if (!r || r.ok === false) throw new Error(r?.error || t('toast.error'))
+  if (!r || r.ok === false) throw new Error(r?.error || t('common.failed', null, 'Failed'))
   return r
 }
 
@@ -622,7 +623,7 @@ async function deleteServer(server) {
   if (!ok) return
   try {
     const r = await api.deleteMcpServer(server.id)
-    if (!r || r.ok === false) throw new Error(r?.error || t('toast.error'))
+    if (!r || r.ok === false) throw new Error(r?.error || t('common.failed', null, 'Failed'))
     showToast(t('mcp.deleted'), 'ok')
     mcpToggle(server.id, false)
     if (editingId.value === server.id) resetForm()
@@ -894,10 +895,12 @@ function safeJsonObject(text) {
   }
 }
 
-function onKeydown(event) {
-  if (event.key === 'Escape' && showTools.value && !toolsLoading.value) closeServerTools()
-  else if (event.key === 'Escape' && showForm.value && !saving.value) resetForm()
-  else if (event.key === 'Escape' && showRegistry.value && !registryLoading.value) showRegistry.value = false
+function onRegistrySearchKeydown(event) {
+  if (isImeKeydown(event)) return
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    void searchRegistry({ page: 1 })
+  }
 }
 
 onMounted(async () => {
@@ -907,14 +910,12 @@ onMounted(async () => {
   // probe may still be in flight — start polling so the badges turn
   // from "unknown" / "pending" into "alive" / "dead" on their own.
   if (hasPending()) startPollingIfNeeded()
-  window.addEventListener('keydown', onKeydown)
 })
 onUnmounted(() => {
   if (pollTimer) {
     clearInterval(pollTimer)
     pollTimer = null
   }
-  window.removeEventListener('keydown', onKeydown)
 })
 </script>
 
@@ -1294,10 +1295,10 @@ onUnmounted(() => {
                   v-model:value="form.policy_default_risk"
                   size="medium"
                   :options="[
-                    { label: 'high', value: 'high' },
-                    { label: 'medium', value: 'medium' },
-                    { label: 'medium-low', value: 'medium-low' },
-                    { label: 'low', value: 'low' },
+                    { label: toolRiskLabel('high'), value: 'high' },
+                    { label: toolRiskLabel('medium'), value: 'medium' },
+                    { label: toolRiskLabel('medium-low'), value: 'medium-low' },
+                    { label: toolRiskLabel('low'), value: 'low' },
                   ]"
                 />
               </div>
@@ -1325,18 +1326,18 @@ onUnmounted(() => {
             <div class="row split">
               <div>
                 <label>{{ t('mcp.policyAllowTools') }}</label>
-                <textarea v-model="form.policy_allow_tools_text" rows="3" placeholder="read_file"></textarea>
+                <textarea v-model="form.policy_allow_tools_text" class="mono" rows="3" placeholder="read_file"></textarea>
                 <p class="hint">{{ t('mcp.policyAllowToolsHint') }}</p>
               </div>
               <div>
                 <label>{{ t('mcp.policyDenyTools') }}</label>
-                <textarea v-model="form.policy_deny_tools_text" rows="3" placeholder="write_file"></textarea>
+                <textarea v-model="form.policy_deny_tools_text" class="mono" rows="3" placeholder="write_file"></textarea>
                 <p class="hint">{{ t('mcp.policyDenyToolsHint') }}</p>
               </div>
             </div>
             <div class="row">
               <label>{{ t('mcp.policyToolRisks') }}</label>
-              <textarea v-model="form.policy_tool_risks_text" rows="3" placeholder='{"read_file":"medium","write_file":"high"}'></textarea>
+              <textarea v-model="form.policy_tool_risks_text" class="mono" rows="3" placeholder='{"read_file":"medium","write_file":"high"}'></textarea>
               <p class="hint">{{ t('mcp.policyToolRisksHint') }}</p>
             </div>
           </div>
@@ -1348,14 +1349,7 @@ onUnmounted(() => {
 
       </div>
       <template #footer>
-        <button
-          type="button"
-          class="primary"
-          :disabled="saving || !form.name || (form.transport === 'stdio' ? !form.command : !form.url)"
-          @click="saveServer({ andTest: false })"
-        >
-          {{ saving ? t('common.loading') : t('mcp.save') }}
-        </button>
+        <button type="button" class="ghost" @click="resetForm">{{ t('common.cancel') }}</button>
         <button
           type="button"
           class="ghost"
@@ -1364,7 +1358,14 @@ onUnmounted(() => {
         >
           {{ t('mcp.saveAndTest') }}
         </button>
-        <button type="button" class="ghost" @click="resetForm">{{ t('common.cancel') }}</button>
+        <button
+          type="button"
+          class="primary"
+          :disabled="saving || !form.name || (form.transport === 'stdio' ? !form.command : !form.url)"
+          @click="saveServer({ andTest: false })"
+        >
+          {{ saving ? t('common.loading') : t('mcp.save') }}
+        </button>
       </template>
     </WorkbenchModal>
 
@@ -1402,7 +1403,7 @@ onUnmounted(() => {
               type="search"
               :placeholder="registrySource === 'modelscope' ? t('mcp.searchZh') : t('mcp.searchEn')"
               :aria-label="t('mcp.searchMarketAria')"
-              @keydown.enter.prevent="searchRegistry({ page: 1 })"
+              @keydown="onRegistrySearchKeydown"
             />
             <button type="button" class="primary" :disabled="registryLoading" @click="searchRegistry({ page: 1 })">
               {{ registryLoading ? t('mcp.searching') : t('mcp.searchAction') }}
@@ -1477,7 +1478,7 @@ onUnmounted(() => {
                   <span v-if="entry.publisher">{{ t('mcp.publisher', { name: entry.publisher }) }}</span>
                   <span v-if="entry.remotes?.length">{{ t('mcp.remoteCount', { n: entry.remotes.length }) }}</span>
                   <span v-if="entry.packages?.length">{{ t('mcp.packageCount', { n: entry.packages.length }) }}</span>
-                  <span v-if="entry.updated_at">{{ t('mcp.updated', { date: new Date(entry.updated_at).toLocaleDateString() }) }}</span>
+                  <span v-if="entry.updated_at">{{ t('mcp.updatedAt', { date: new Date(entry.updated_at).toLocaleDateString() }) }}</span>
                 </div>
               </div>
               <div class="registry-row-actions">
@@ -1552,7 +1553,7 @@ onUnmounted(() => {
 .hint { margin: 6px 0 0; color: var(--text-muted); font-size: 12px; }
 .actions, .mcp-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .small { padding: 6px 10px; font-size: 12px; }
-.danger { border: 1px solid rgba(239, 68, 68, 0.35); background: rgba(239, 68, 68, 0.10); color: #ef4444; border-radius: 10px; }
+.danger { border: 1px solid color-mix(in srgb, var(--err) 35%, var(--border)); background: color-mix(in srgb, var(--err) 10%, transparent); color: var(--err); border-radius: 10px; }
 .mcp-server-list {
   display: flex;
   flex-direction: column;
@@ -1571,9 +1572,9 @@ onUnmounted(() => {
   font-size: 10px; font-weight: 600;
 }
 .mcp-status { border-radius: 999px; padding: 4px 9px; font-size: 12px; background: rgba(100, 116, 139, 0.16); color: var(--text-muted); white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
-.mcp-status.alive { background: rgba(34, 197, 94, 0.16); color: #22c55e; }
-.mcp-status.dead { background: rgba(239, 68, 68, 0.16); color: #ef4444; }
-.mcp-status.pending { background: rgba(245, 158, 11, 0.16); color: #f59e0b; }
+.mcp-status.alive { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
+.mcp-status.dead { background: color-mix(in srgb, var(--err) 14%, transparent); color: var(--err); }
+.mcp-status.pending { background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); }
 .mcp-status.unknown { background: rgba(100, 116, 139, 0.16); color: var(--text-muted); }
 .mcp-status.disabled { background: rgba(148, 163, 184, 0.14); color: var(--text-muted); }
 .mcp-status .muted { opacity: 0.65; font-size: 11px; }
@@ -1582,7 +1583,7 @@ onUnmounted(() => {
 .mcp-startup-probe.failed { color: var(--err); }
 .mcp-startup-probe.done { color: var(--muted); }
 .mcp-real-name { margin-top: 4px; display: flex; gap: 6px; align-items: center; font-size: 11px; }
-.mcp-real-name code { font-size: 11px; background: rgba(34, 197, 94, 0.10); color: #22c55e; padding: 1px 6px; border-radius: 6px; }
+.mcp-real-name code { font-size: 11px; background: color-mix(in srgb, var(--ok) 12%, transparent); color: var(--ok); padding: 1px 6px; border-radius: 6px; }
 .dot-spinner { width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: mcpDotPulse 1s ease-in-out infinite; }
 @keyframes mcpDotPulse { 0%, 100% { opacity: 0.3; } 50% { opacity: 1; } }
 .mcp-command { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; color: var(--text-muted); }
@@ -1631,6 +1632,8 @@ onUnmounted(() => {
 }
 .mcp-tools-body { display: flex; min-height: 360px; flex-direction: column; gap: 10px; }
 .mcp-tools-toolbar {
+  position: sticky; top: -16px; z-index: 2; padding: 4px 0 8px;
+  background: var(--card-bg, var(--panel));
   display: grid; grid-template-columns: minmax(180px, 1fr) auto auto; align-items: center; gap: 8px;
 }
 .mcp-tools-toolbar input { min-width: 0; }
@@ -1884,6 +1887,12 @@ onUnmounted(() => {
   .registry-source-switch, .registry-filters { grid-template-columns: 1fr; }
   .registry-notice { align-items: stretch; flex-direction: column; }
   .registry-row-actions button { flex: 1 1 auto; }
+  .registry-body { height: auto; min-height: 0; overflow: visible; }
+  .registry-scroll { overflow: visible; }
   .modal-content { max-height: calc(100dvh - var(--titlebar-h, 0px) - 16px); }
+}
+@media (max-height: 760px) {
+  .registry-body { height: auto; min-height: 0; overflow: visible; }
+  .registry-scroll { overflow: visible; }
 }
 </style>

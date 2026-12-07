@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { api } from '../api.js'
 import { t } from '../i18n.js'
+import { isImeKeydown } from '../ime.js'
 import { showToast } from '../state.js'
 import { useConfirm } from '../composables/useConfirm.js'
 import { useLiveChannel } from '../composables/useLiveChannel.js'
@@ -335,7 +336,7 @@ async function pickMention(candidate) {
 }
 
 function onComposerKeydown(event) {
-  if (event.isComposing || event.keyCode === 229) return
+  if (isImeKeydown(event)) return
   if (mentionOpen.value && mentionCandidates.value.length) {
     if (event.key === 'ArrowDown') {
       event.preventDefault()
@@ -361,6 +362,14 @@ function onComposerKeydown(event) {
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault()
     sendSteer()
+  }
+}
+
+function onNewTeamNameKeydown(event) {
+  if (isImeKeydown(event)) return
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    createTeam()
   }
 }
 
@@ -1069,7 +1078,7 @@ async function pauseMember(m) {
   if (!activeTeamId.value || !m?.agent_id) return
   try {
     const res = await api.call('pause_team_member', activeTeamId.value, m.agent_id)
-    if (!res?.ok) throw new Error(res?.error || 'pause failed')
+    if (!res?.ok) throw new Error(res?.error || t('common.failed'))
     await loadTeamDetail(activeTeamId.value, { quiet: true })
     if (activeMemberId.value === m.agent_id) await loadMember(m.agent_id, { quiet: true })
   } catch (e) {
@@ -1080,8 +1089,8 @@ async function pauseMember(m) {
 async function resumeMember(m, message = '') {
   if (!activeTeamId.value || !m?.agent_id) return
   try {
-    const res = await api.call('resume_team_member', activeTeamId.value, m.agent_id, message || '继续执行当前任务')
-    if (!res?.ok) throw new Error(res?.error || 'resume failed')
+    const res = await api.call('resume_team_member', activeTeamId.value, m.agent_id, message || t('team.resumeDefaultPrompt'))
+    if (!res?.ok) throw new Error(res?.error || t('common.failed'))
     await loadTeamDetail(activeTeamId.value, { quiet: true })
     if (activeMemberId.value === m.agent_id) await loadMember(m.agent_id, { quiet: true })
   } catch (e) {
@@ -1093,7 +1102,7 @@ async function stopMember(m) {
   if (!activeTeamId.value || !m?.agent_id) return
   try {
     const res = await api.call('close_team_member', activeTeamId.value, m.agent_id)
-    if (!res?.ok) throw new Error(res?.error || 'stop failed')
+    if (!res?.ok) throw new Error(res?.error || t('common.failed'))
     await loadTeamDetail(activeTeamId.value, { quiet: true })
     if (activeMemberId.value === m.agent_id) await loadMember(m.agent_id, { quiet: true })
   } catch (e) {
@@ -1103,9 +1112,18 @@ async function stopMember(m) {
 
 async function removeMember(m) {
   if (!activeTeamId.value || !m?.agent_id) return
+  const ok = await confirmDialog({
+    title: t('common.delete'),
+    content: t('team.deleteMemberConfirm', { role: m.role || m.agent_id }, `${t('common.delete')} "${m.role || m.agent_id}"?`),
+    positiveText: t('common.delete'),
+    negativeText: t('common.cancel'),
+    type: 'error',
+  })
+  if (!ok) return
   try {
     const res = await api.call('delete_team_member', activeTeamId.value, m.agent_id)
-    if (!res?.ok) throw new Error(res?.error || 'delete failed')
+    if (!res?.ok) throw new Error(res?.error || t('team.deleteFailed'))
+    if (activeMemberId.value === m.agent_id) openGroupChat()
     await loadTeamDetail(activeTeamId.value, { quiet: true })
   } catch (e) {
     showToast(t('toast.error', { msg: e.message || e }), 'error')
@@ -1256,13 +1274,14 @@ function openAvatarMenu(event, source) {
   const agentId = String(source?.agent_id || '')
   const member = (agentId && members.value.find(m => m.agent_id === agentId)) || memberByRole(role)
   if (!member) return
-  const menuWidth = 168
+  const menuWidth = 210
   const menuHeight = 132
+  const minTop = (typeof document !== 'undefined' && document.body?.classList?.contains('app-has-titlebar') ? 36 : 0) + 8
   const x = Math.min(event.clientX, window.innerWidth - menuWidth - 8)
   const y = Math.min(event.clientY, window.innerHeight - menuHeight - 8)
   avatarMenu.value = {
     x: Math.max(8, x),
-    y: Math.max(8, y),
+    y: Math.max(minTop, y),
     agentId: member.agent_id,
     role: member.role,
   }
@@ -1348,10 +1367,21 @@ function onAvatarMenuDismiss() {
   if (avatarMenu.value) closeAvatarMenu()
 }
 
+function onAvatarMenuKeydown(event) {
+  if (!avatarMenu.value || isImeKeydown(event)) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeAvatarMenu()
+  }
+}
+
 let pollTimer = null
 onMounted(() => {
   document.addEventListener('pointerdown', onAvatarMenuDismiss)
+  document.addEventListener('keydown', onAvatarMenuKeydown)
   window.addEventListener('blur', onAvatarMenuDismiss)
+  window.addEventListener('scroll', onAvatarMenuDismiss, true)
   loadTeams()
   pollTimer = setInterval(() => {
     if (!activeTeamId.value) {
@@ -1376,7 +1406,9 @@ onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer)
   chatResizeObserver?.disconnect()
   document.removeEventListener('pointerdown', onAvatarMenuDismiss)
+  document.removeEventListener('keydown', onAvatarMenuKeydown)
   window.removeEventListener('blur', onAvatarMenuDismiss)
+  window.removeEventListener('scroll', onAvatarMenuDismiss, true)
 })
 </script>
 
@@ -1523,7 +1555,7 @@ onUnmounted(() => {
                   <span class="roster-dot" :class="memberStatusKind(mp)" aria-hidden="true"></span>
                   <strong class="roster-role">{{ mp.role }}</strong>
                   <span class="roster-activity">{{ mp.status_message || mp.summary || mp.objective || memberStatusLabel(mp) }}</span>
-                  <span v-if="mp.tool_calls" class="roster-tools mono">{{ mp.tool_calls }} tools</span>
+                  <span v-if="mp.tool_calls" class="roster-tools mono">{{ t('team.toolCallCount', { n: mp.tool_calls }, `${mp.tool_calls} tools`) }}</span>
                   <span class="roster-state" :class="memberStatusKind(mp)">{{ memberStatusLabel(mp) }}</span>
                   <div v-if="memberStatusKind(mp) === 'running'" class="roster-progress-bar" aria-hidden="true">
                     <i></i>
@@ -1720,7 +1752,7 @@ onUnmounted(() => {
                 </div>
               </div>
 
-              <div v-if="memberDetail && activeMemberId" class="team-chat-actions">
+              <div v-if="(memberDetail || activeFilterMember) && activeMemberId" class="team-chat-actions">
                 <button
                   type="button"
                   class="ghost danger sm"
@@ -1731,31 +1763,31 @@ onUnmounted(() => {
                 <button
                   type="button"
                   class="ghost sm"
-                  @click="openEditMemberModal(memberDetail)"
+                  @click="openEditMemberModal(memberDetail || activeFilterMember)"
                 >{{ t('common.edit') }}</button>
                 <button
-                  v-if="['running', 'queued'].includes(memberDetail.status)"
+                  v-if="['running', 'queued'].includes((memberDetail || activeFilterMember).status)"
                   type="button"
                   class="ghost sm"
-                  @click="pauseMember(memberDetail)"
+                  @click="pauseMember(memberDetail || activeFilterMember)"
                 >{{ t('team.pauseMember') }}</button>
                 <button
-                  v-if="['paused', 'completed', 'failed'].includes(memberDetail.status)"
+                  v-if="['paused', 'completed', 'failed'].includes((memberDetail || activeFilterMember).status)"
                   type="button"
                   class="ghost sm"
-                  @click="resumeMember(memberDetail)"
+                  @click="resumeMember(memberDetail || activeFilterMember)"
                 >{{ t('team.resumeMember') }}</button>
                 <button
-                  v-if="['running', 'queued', 'paused'].includes(memberDetail.status)"
+                  v-if="['running', 'queued', 'paused'].includes((memberDetail || activeFilterMember).status)"
                   type="button"
                   class="ghost danger sm"
-                  @click="stopMember(memberDetail)"
+                  @click="stopMember(memberDetail || activeFilterMember)"
                 >{{ t('team.stopMember') }}</button>
                 <button
-                  v-if="!['running', 'queued', 'closing'].includes(memberDetail.status)"
+                  v-if="!['running', 'queued', 'closing'].includes((memberDetail || activeFilterMember).status)"
                   type="button"
                   class="ghost danger sm"
-                  @click="removeMember(memberDetail)"
+                  @click="removeMember(memberDetail || activeFilterMember)"
                 >{{ t('common.delete') }}</button>
               </div>
             </header>
@@ -1886,6 +1918,7 @@ onUnmounted(() => {
               <div class="team-pending-copy">
                 <span class="pill warn">{{ t('team.statusAttention') }}</span>
                 <strong>{{ pendingTools[0].name }}</strong>
+                <span v-if="pendingTools.length > 1" class="pill warn">+{{ pendingTools.length - 1 }}</span>
                 <span class="mono team-pending-args">
                   {{ JSON.stringify(pendingTools[0].arguments || {}) }}
                 </span>
@@ -2073,7 +2106,7 @@ onUnmounted(() => {
       <div v-if="teamSandboxesLoading" class="team-sandbox-state">{{ t('common.loading') }}</div>
       <div v-else-if="!teamSandboxes.length" class="team-sandbox-state">{{ t('team.noSandboxes') }}</div>
       <div v-else class="team-sandbox-list">
-        <div v-for="row in teamSandboxes" :key="row.agent_id" class="team-sandbox-row">
+        <div v-for="(row, idx) in teamSandboxes" :key="row.agent_id || row.session_id || `${row.kind}-${idx}`" class="team-sandbox-row">
           <span class="member-avatar">
             <span>{{ monogram(row.role) }}</span>
           </span>
@@ -2125,7 +2158,7 @@ onUnmounted(() => {
             type="text"
             autofocus
             :placeholder="t('team.namePlaceholder')"
-            @keydown.enter.prevent="createTeam"
+            @keydown="onNewTeamNameKeydown"
           />
         </div>
         <div class="field">
@@ -2167,13 +2200,14 @@ onUnmounted(() => {
             :placeholder="t('team.memberRolePlaceholder')"
           />
           <div class="checks" style="margin-top: 6px">
-            <span
+            <button
               v-for="r in roleQuickChips"
               :key="r"
+              type="button"
               class="chip"
               :class="{ on: memberRole === r }"
               @click="memberRole = r"
-            >{{ r }}</span>
+            >{{ r }}</button>
           </div>
         </div>
         <div class="field">
@@ -2272,13 +2306,14 @@ onUnmounted(() => {
             >{{ t('team.suggestByRole') }}</button>
           </div>
           <div class="tool-picker-filters">
-            <span
+            <button
               v-for="opt in toolRiskFilterOptions"
               :key="opt.value"
+              type="button"
               class="tool-risk-chip"
               :class="{ on: toolRiskFilter === opt.value, [opt.value]: true }"
               @click="toolRiskFilter = opt.value"
-            >{{ opt.label }}</span>
+            >{{ opt.label }}</button>
             <span class="tool-picker-spacer"></span>
             <button type="button" class="ghost sm" :disabled="!filteredToolCatalog.length" @click="toggleSelectAllFiltered">
               {{ allFilteredSelected ? t('team.deselectAll') : t('team.selectAll') }}
@@ -2335,16 +2370,19 @@ onUnmounted(() => {
       @refresh="loadModelCatalog(true)"
     />
 
-    <div
-      v-if="avatarMenu"
-      class="avatar-menu"
-      :style="{ left: `${avatarMenu.x}px`, top: `${avatarMenu.y}px` }"
-      @pointerdown.stop
-    >
-      <button type="button" @click="mentionFromMenu">@{{ avatarMenu.role }}</button>
-      <button type="button" @click="privateChatFromMenu">{{ t('team.avatarPrivate') }}</button>
-      <button type="button" @click="directTargetFromMenu">{{ t('team.avatarDirect') }}</button>
-    </div>
+    <Teleport to="body">
+      <div
+        v-if="avatarMenu"
+        class="avatar-menu"
+        role="menu"
+        :style="{ left: `${avatarMenu.x}px`, top: `${avatarMenu.y}px` }"
+        @pointerdown.stop
+      >
+        <button type="button" role="menuitem" :title="`@${avatarMenu.role}`" @click="mentionFromMenu">@{{ avatarMenu.role }}</button>
+        <button type="button" role="menuitem" @click="privateChatFromMenu">{{ t('team.avatarPrivate') }}</button>
+        <button type="button" role="menuitem" @click="directTargetFromMenu">{{ t('team.avatarDirect') }}</button>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -2389,7 +2427,7 @@ onUnmounted(() => {
 
 .team-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(340px, 100%), 1fr));
   gap: 12px;
   align-content: start;
 }
@@ -2857,17 +2895,22 @@ onUnmounted(() => {
 }
 .avatar-menu {
   position: fixed;
-  z-index: 80;
+  z-index: 1900;
   min-width: 148px;
+  max-width: 240px;
   display: flex;
   flex-direction: column;
   padding: 4px;
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-strong, var(--border));
   border-radius: 10px;
-  background: var(--panel);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+  background: var(--card-bg);
+  box-shadow: var(--shadow-md);
 }
 .avatar-menu button {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   border: 0;
   background: transparent;
   color: var(--fg);
@@ -2927,6 +2970,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   padding: 12px 16px;
   border-bottom: 1px solid var(--border);
@@ -2962,6 +3006,7 @@ onUnmounted(() => {
 .team-chat-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   flex: 0 0 auto;
 }
@@ -3336,6 +3381,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   padding: 10px 16px;
   border-top: 1px solid color-mix(in srgb, var(--warn) 32%, var(--border));
@@ -3438,7 +3484,7 @@ onUnmounted(() => {
   left: 0;
   bottom: calc(100% + 8px);
   z-index: 40;
-  width: min(340px, calc(100vw - 80px));
+  width: min(340px, 100%);
   max-height: 280px;
   overflow-y: auto;
   padding: 5px;
@@ -3525,6 +3571,7 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
 }
 .team-composer-controls {
@@ -3869,6 +3916,7 @@ button.sm {
 .tool-picker-filters {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 8px;
 }
@@ -3977,6 +4025,45 @@ button.sm {
   font-size: 11.5px;
 }
 .team-tool-steps-ico { display: inline-flex; color: var(--muted-2); }
+
+@container (max-width: 720px) {
+  .team-workbench-shell {
+    grid-template-columns: 1fr;
+  }
+  .team-member-rail {
+    max-height: 220px;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .team-token-total {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .team-token-total > div:nth-child(3) {
+    border-left: 0;
+  }
+  .team-token-total > div:nth-child(n + 3) {
+    border-top: 1px solid var(--border);
+  }
+  .team-sandbox-row {
+    grid-template-columns: 34px minmax(0, 1fr) auto;
+  }
+  .team-sandbox-id {
+    grid-column: 2 / -1;
+  }
+  .team-token-row {
+    grid-template-columns: 34px minmax(0, 1fr);
+  }
+  .team-token-row > span:nth-child(n + 3) {
+    grid-column: 2;
+  }
+}
+
+@media (max-width: 600px) {
+  .preset-grid,
+  .perm-seg {
+    grid-template-columns: 1fr;
+  }
+}
 
 @keyframes team-pulse {
   0%, 100% { opacity: 1; transform: scale(1); }

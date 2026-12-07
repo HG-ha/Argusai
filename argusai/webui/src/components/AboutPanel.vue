@@ -1,7 +1,14 @@
 <script setup>
 import { computed } from 'vue'
+import { api } from '../api.js'
 import { t } from '../i18n.js'
 import { state } from '../state.js'
+
+function openExternal(url) {
+  api.openExternalUrl(url).catch(() => {
+    window.open(url, '_blank', 'noopener,noreferrer')
+  })
+}
 
 const principles = computed(() => [
   { title: t('about.principles.agent.title'), body: t('about.principles.agent.body') },
@@ -123,10 +130,20 @@ const deniedItems = computed(() => [
           <p>{{ t('about.licenseThirdParty') }}</p>
         </div>
         <div class="about-license-links">
-          <a href="https://github.com/HG-ha/Argusai/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">
+          <a
+            href="https://github.com/HG-ha/Argusai/blob/main/LICENSE"
+            target="_blank"
+            rel="noopener noreferrer"
+            @click.prevent="openExternal('https://github.com/HG-ha/Argusai/blob/main/LICENSE')"
+          >
             {{ t('about.licenseRead') }}
           </a>
-          <a href="https://github.com/HG-ha/Argusai/blob/main/THIRD_PARTY_NOTICES.md" target="_blank" rel="noopener noreferrer">
+          <a
+            href="https://github.com/HG-ha/Argusai/blob/main/THIRD_PARTY_NOTICES.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            @click.prevent="openExternal('https://github.com/HG-ha/Argusai/blob/main/THIRD_PARTY_NOTICES.md')"
+          >
             {{ t('about.licenseNotices') }}
           </a>
         </div>
@@ -135,7 +152,12 @@ const deniedItems = computed(() => [
       <footer class="about-footer">
         <div class="about-footer-links">
           <span>ArgusAI<template v-if="state.version"> v{{ state.version }}</template></span>
-          <a href="https://github.com/HG-ha/Argusai" target="_blank" rel="noopener noreferrer">
+          <a
+            href="https://github.com/HG-ha/Argusai"
+            target="_blank"
+            rel="noopener noreferrer"
+            @click.prevent="openExternal('https://github.com/HG-ha/Argusai')"
+          >
             {{ t('about.github') }}
           </a>
         </div>
@@ -399,7 +421,16 @@ const deniedItems = computed(() => [
   text-decoration: underline;
 }
 
+.about-principles article:nth-last-child(-n+2),
+.about-capabilities article:nth-last-child(-n+2) {
+  border-bottom: 0;
+}
+
 @media (max-width: 720px) {
+  .about-principles article:nth-last-child(2),
+  .about-capabilities article:nth-last-child(2) {
+    border-bottom: 1px solid var(--border);
+  }
   .about-agent-core,
   .about-principles,
   .about-capabilities,

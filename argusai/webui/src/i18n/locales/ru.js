@@ -1456,7 +1456,7 @@ export default {
     "notes": "Заметки",
     "openPreset": "Открыть",
     "optional": "Необязательно",
-    "presetsReadyHint": "OpenCode, Cursor, Codex, Claude Code, CodeBuddy, TRAE, Qoder и Kimi уже в списке. Откройте пресет ниже, чтобы включить или проверить.",
+    "presetsReadyHint": "OpenCode, Cursor, Codex, Claude Code, Antigravity, CodeBuddy, TRAE, Qoder и Kimi уже в списке. Откройте пресет ниже, чтобы включить или проверить.",
     "presetsReadyTitle": "Популярные агенты уже встроены — не добавляйте их снова",
     "removeHint": "Встроенные пресеты можно отключить; свои записи можно удалить.",
     "removeTitle": "Удалить свой runtime",

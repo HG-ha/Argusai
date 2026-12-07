@@ -1,20 +1,30 @@
 <script setup>
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { t } from '../i18n.js'
 
 const props = defineProps({ finding: { type: Object, required: true } })
+const open = ref(false)
 
 const sevClass = computed(() => (props.finding.severity || 'info').toLowerCase())
-const cweUrl = computed(() => props.finding.cwe ? `https://cwe.mitre.org/data/definitions/${props.finding.cwe.split('-')[1]}.html` : null)
+const cweId = computed(() => String(props.finding.cwe || '').replace(/^CWE-/i, '').trim())
+const cweUrl = computed(() => (/^\d+$/.test(cweId.value) ? `https://cwe.mitre.org/data/definitions/${cweId.value}.html` : null))
 </script>
 <template>
-  <div class="finding">
-    <div class="head">
+  <div :class="['finding', { open }]">
+    <div
+      class="head"
+      role="button"
+      tabindex="0"
+      :aria-expanded="open"
+      @click="open = !open"
+      @keydown.enter.prevent="open = !open"
+      @keydown.space.prevent="open = !open"
+    >
       <span>
         <span :class="['sev-dot', sevClass]"></span>
         <span class="title">{{ finding.title }}</span>
       </span>
-      <span class="small">{{ finding.id }}</span>
+      <code class="small">{{ finding.id }}</code>
     </div>
     <div class="body">
       <div v-if="finding.url" class="url">{{ finding.url }}</div>

@@ -4,6 +4,7 @@ import { api } from '../../../api.js'
 import { showToast } from '../../../state.js'
 import { navigate } from '../../../router.js'
 import { t } from '../../../i18n.js'
+import { isImeKeydown } from '../../../ime.js'
 import ProgressBar from '../../ProgressBar.vue'
 import SeverityBar from '../../SeverityBar.vue'
 import MarkdownText from '../MarkdownText.vue'
@@ -957,7 +958,7 @@ function referenceFileResource(item) {
   }))
 }
 
-async function askAboutFileResource(item) {
+async function askAboutFileResource(item, event) {
   if (!item || !props.sessionId) return
   const path = resourcePath(item)
   if (!path) return
@@ -967,12 +968,16 @@ async function askAboutFileResource(item) {
     file_path: path,
     file_name: name,
   })
+  const rect = event?.currentTarget?.getBoundingClientRect?.()
+  const anchor = rect
+    ? { left: Math.max(8, rect.left - 448), top: Math.max(44, rect.top) }
+    : { left: 24, top: 52 }
   await openAsk({
     sessionId: props.sessionId,
     selectionReference: ref,
     page: 'assistant_card',
     context: { source: 'file_resource_view', file_path: path, file_name: name },
-    anchor: { left: 8, top: 8 },
+    anchor,
   })
 }
 
@@ -1325,7 +1330,7 @@ watch(
           <span class="frc-actions" @click.stop>
             <button class="ghost icon" :title="t('assistantCard.action.locateInSandbox')" @click="openInSandboxPanel(resourcePath(item))">▤</button>
             <button class="ghost icon" :title="t('assistantCard.action.referenceInChat')" @click="referenceFileResource(item)">⤴</button>
-            <button class="ghost icon" :title="t('assistantCard.action.askAboutFile')" @click="askAboutFileResource(item)">?</button>
+            <button class="ghost icon" :title="t('assistantCard.action.askAboutFile')" @click="askAboutFileResource(item, $event)">?</button>
           </span>
         </div>
       </div>
@@ -1399,8 +1404,8 @@ watch(
           :disabled="actionsDisabled"
           :placeholder="block.input_placeholder || t('assistantCard.decision.placeholder')"
           rows="1"
-          @keydown.ctrl.enter.prevent="submitDecisionInput"
-          @keydown.meta.enter.prevent="submitDecisionInput"
+          @keydown.ctrl.enter.prevent="!isImeKeydown($event) && submitDecisionInput()"
+          @keydown.meta.enter.prevent="!isImeKeydown($event) && submitDecisionInput()"
         ></textarea>
         <div class="user-decision-input-actions">
           <span class="muted">{{ t('assistantCard.decision.keyboardHint') }}</span>
@@ -1606,7 +1611,7 @@ watch(
 
     <div v-else-if="block.type === 'sandbox_run' && expanded" class="card-body">
       <div><strong>{{ block.title || 'run' }}</strong> · {{ t('assistantCard.metrics.runResult', { exitCode: block.exit_code ?? '-', duration: block.duration_ms || 0 }) }}<span v-if="block.timeout_seconds">{{ t('assistantCard.sandbox.timeoutLimitSuffix', { seconds: block.timeout_seconds }) }}</span></div>
-      <div v-if="block.timed_out" class="muted" style="color:#f0a020">
+      <div v-if="block.timed_out" class="muted" style="color: var(--warn)">
         {{ t('assistantCard.sandbox.timeoutKilled', { seconds: Math.round((block.duration_ms || 0) / 1000) }) }}
         <span v-if="block.partial_output">{{ t('assistantCard.sandbox.partialOutputPreserved') }}</span>
         <span v-else>{{ t('assistantCard.sandbox.noOutputProduced') }}</span>
@@ -2300,13 +2305,15 @@ pre {
   border-radius: 8px;
 }
 .assistant-card .data-table-scroll table {
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
-  table-layout: fixed;
+  table-layout: auto;
   font-size: 12px;
 }
 .assistant-card .data-table-scroll th,
 .assistant-card .data-table-scroll td {
+  max-width: 240px;
   padding: 7px 9px;
   border-bottom: 1px solid var(--border);
   text-align: left;
@@ -2326,14 +2333,14 @@ pre {
 }
 .assistant-card .data-table-action-col,
 .assistant-card .data-table-action-cell {
-  width: 180px;
-  min-width: 180px;
+  width: 1%;
+  max-width: none;
+  white-space: nowrap;
   text-align: right;
 }
 .assistant-card .data-table-action-cell {
   overflow: visible;
   text-overflow: clip;
-  white-space: normal;
 }
 .assistant-card .data-table-actions {
   display: flex;

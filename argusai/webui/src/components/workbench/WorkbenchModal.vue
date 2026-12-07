@@ -1,7 +1,20 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, ref, useSlots, watch } from 'vue'
 import { t } from '../../i18n.js'
+import { isImeKeydown } from '../../ime.js'
 import WorkbenchOverlay from './WorkbenchOverlay.vue'
+
+// Module-level modal stack so stacked WorkbenchModals (e.g. ModelPicker over
+// Add Member) only route Escape / Tab focus-trap to the topmost open modal.
+const modalStack = globalThis.__argusModalStack || (globalThis.__argusModalStack = [])
+
+function hasTransientPopupOpen() {
+  if (typeof document === 'undefined') return false
+  const nodes = document.querySelectorAll(
+    '.list-dd-menu--portal, .locale-dd-menu, .n-base-select-menu, .n-dropdown-menu, .n-dialog, .n-popconfirm',
+  )
+  return [...nodes].some(el => el.getClientRects?.().length > 0)
+}
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -40,10 +53,29 @@ function focusableElements() {
   ) || [])].filter(el => !el.hidden && el.getAttribute('aria-hidden') !== 'true')
 }
 
+const modalToken = Symbol('workbench-modal')
+
+function pushModalStack() {
+  const idx = modalStack.indexOf(modalToken)
+  if (idx !== -1) modalStack.splice(idx, 1)
+  modalStack.push(modalToken)
+}
+
+function popModalStack() {
+  const idx = modalStack.indexOf(modalToken)
+  if (idx !== -1) modalStack.splice(idx, 1)
+}
+
+function isTopModal() {
+  return modalStack[modalStack.length - 1] === modalToken
+}
+
 function onKeydown(event) {
-  if (!props.open) return
+  if (!props.open || !isTopModal()) return
+  if (isImeKeydown(event) || hasTransientPopupOpen()) return
   if (event.key === 'Escape' && props.closeOnEsc) {
     event.preventDefault()
+    event.stopPropagation()
     requestClose('escape')
     return
   }
@@ -69,13 +101,22 @@ watch(
   () => props.open,
   async open => {
     if (open) {
+      pushModalStack()
       previouslyFocused = document.activeElement
       document.addEventListener('keydown', onKeydown, true)
       await nextTick()
       const preferred = shell.value?.querySelector?.('[autofocus]')
+      const bodyTarget = shell.value?.querySelector?.(
+        '.workbench-modal-body input:not([disabled]):not([type="hidden"]), '
+        + '.workbench-modal-body textarea:not([disabled]), '
+        + '.workbench-modal-body select:not([disabled]), '
+        + '.workbench-modal-body [tabindex]:not([tabindex="-1"]), '
+        + '.workbench-modal-body button:not([disabled])',
+      )
       const first = focusableElements()[0]
-      ;(preferred || first || shell.value)?.focus?.()
+      ;(preferred || bodyTarget || first || shell.value)?.focus?.()
     } else {
+      popModalStack()
       document.removeEventListener('keydown', onKeydown, true)
       previouslyFocused?.focus?.()
       previouslyFocused = null
@@ -85,6 +126,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  popModalStack()
   document.removeEventListener('keydown', onKeydown, true)
   previouslyFocused?.focus?.()
 })

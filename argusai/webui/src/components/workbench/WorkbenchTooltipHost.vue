@@ -20,13 +20,25 @@ function triggerFrom(node) {
 }
 
 function claimTooltipText(trigger) {
-  const title = trigger.getAttribute('title')
-  if (title != null) {
-    const normalized = title.trim()
+  if (trigger.hasAttribute('title')) {
+    const raw = trigger.getAttribute('title') || ''
+    const normalized = raw.trim()
     if (normalized) trigger.dataset.workbenchTooltip = normalized
+    else delete trigger.dataset.workbenchTooltip
     trigger.removeAttribute('title')
   }
   return String(trigger.dataset.workbenchTooltip || '').trim()
+}
+
+function isTriggerOccluded(trigger) {
+  if (typeof document.elementFromPoint !== 'function') return false
+  const rect = trigger.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return true
+  const cx = Math.min(window.innerWidth - 1, Math.max(0, rect.left + rect.width / 2))
+  const cy = Math.min(window.innerHeight - 1, Math.max(0, rect.top + rect.height / 2))
+  const hit = document.elementFromPoint(cx, cy)
+  if (!hit) return false
+  return !trigger.contains(hit) && !hit.contains(trigger)
 }
 
 function clearShowTimer() {
@@ -58,7 +70,9 @@ function updatePosition() {
   const tooltipRect = tooltipEl.value.getBoundingClientRect()
   const gap = 9
   const viewportPadding = 8
-  const fitsAbove = triggerRect.top >= tooltipRect.height + gap + viewportPadding
+  const titlebarInset = document.body.classList.contains('app-has-titlebar') ? 36 : 0
+  const minTop = titlebarInset + viewportPadding
+  const fitsAbove = triggerRect.top >= tooltipRect.height + gap + minTop
   placement.value = fitsAbove ? 'top' : 'bottom'
   const idealLeft = triggerRect.left + (triggerRect.width - tooltipRect.width) / 2
   const left = Math.min(
@@ -70,13 +84,16 @@ function updatePosition() {
     : triggerRect.bottom + gap
   position.value = {
     left: `${Math.round(left)}px`,
-    top: `${Math.round(Math.max(viewportPadding, top))}px`,
+    top: `${Math.round(Math.max(minTop, top))}px`,
   }
 }
 
 function showTooltip(trigger, { immediate = false } = {}) {
   const content = claimTooltipText(trigger)
-  if (!content) return
+  if (!content) {
+    if (activeTrigger === trigger) hideTooltip()
+    return
+  }
   if (activeTrigger !== trigger) {
     restoreDescription()
     activeTrigger = trigger
@@ -91,6 +108,12 @@ function showTooltip(trigger, { immediate = false } = {}) {
   showTimer = window.setTimeout(async () => {
     showTimer = null
     if (activeTrigger !== trigger) return
+    const fresh = claimTooltipText(trigger)
+    if (!fresh || isTriggerOccluded(trigger)) {
+      hideTooltip()
+      return
+    }
+    text.value = fresh
     visible.value = true
     await nextTick()
     updatePosition()
@@ -99,7 +122,16 @@ function showTooltip(trigger, { immediate = false } = {}) {
 
 function onPointerOver(event) {
   const trigger = triggerFrom(event.target)
-  if (!trigger || trigger === activeTrigger) return
+  if (!trigger) return
+  if (trigger === activeTrigger) {
+    const updated = claimTooltipText(trigger)
+    if (!updated) hideTooltip()
+    else if (visible.value && updated !== text.value) {
+      text.value = updated
+      nextTick(updatePosition)
+    }
+    return
+  }
   showTooltip(trigger)
 }
 
@@ -129,10 +161,15 @@ function onPointerDown() {
   hideTooltip()
 }
 
+function onKeydown(event) {
+  if (event.key === 'Escape' && visible.value) hideTooltip()
+}
+
 onMounted(() => {
   document.addEventListener('pointerover', onPointerOver, true)
   document.addEventListener('pointerout', onPointerOut, true)
   document.addEventListener('pointerdown', onPointerDown, true)
+  document.addEventListener('keydown', onKeydown, true)
   document.addEventListener('focusin', onFocusIn, true)
   document.addEventListener('focusout', onFocusOut, true)
   window.addEventListener('resize', updatePosition)
@@ -143,6 +180,7 @@ onUnmounted(() => {
   document.removeEventListener('pointerover', onPointerOver, true)
   document.removeEventListener('pointerout', onPointerOut, true)
   document.removeEventListener('pointerdown', onPointerDown, true)
+  document.removeEventListener('keydown', onKeydown, true)
   document.removeEventListener('focusin', onFocusIn, true)
   document.removeEventListener('focusout', onFocusOut, true)
   window.removeEventListener('resize', updatePosition)
@@ -178,16 +216,18 @@ onUnmounted(() => {
   padding: 6px 9px;
   border: 1px solid var(--border-strong);
   border-radius: 7px;
-  background: var(--panel-2);
+  background: color-mix(in srgb, var(--panel-2) 86%, var(--fg) 6%);
   color: var(--fg-strong);
   font: 500 11px/1.45 var(--ui);
   letter-spacing: .01em;
   overflow-wrap: anywhere;
   pointer-events: none;
   white-space: pre-line;
+  box-shadow: var(--shadow-sm);
 }
 
 :global(:root[data-theme="light"]) .workbench-tooltip {
+  background: var(--card-bg);
   box-shadow: var(--shadow-sm);
 }
 

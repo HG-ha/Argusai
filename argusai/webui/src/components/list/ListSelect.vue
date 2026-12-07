@@ -36,12 +36,14 @@ function placeMenu() {
   const up = props.preferUp
     ? spaceAbove >= Math.min(menuH, 120) || spaceAbove > spaceBelow
     : spaceBelow < menuH && spaceAbove > spaceBelow
-  const width = Math.max(r.width, 120)
-  const left = Math.min(Math.max(8, r.left), window.innerWidth - width - 8)
+  const minW = Math.max(r.width, 120)
+  const maxW = Math.min(420, window.innerWidth - 16)
+  const left = Math.min(Math.max(8, r.left), Math.max(8, window.innerWidth - minW - 8))
   menuStyle.value = {
     position: 'fixed',
     left: `${left}px`,
-    width: `${width}px`,
+    minWidth: `${minW}px`,
+    maxWidth: `${maxW}px`,
     zIndex: 10050,
     maxHeight: '240px',
     overflowY: 'auto',
@@ -67,7 +69,12 @@ function onDoc(e) {
 }
 
 function onKey(e) {
-  if (e.key === 'Escape') open.value = false
+  if (!open.value) return
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    open.value = false
+  }
 }
 
 function onReposition() {
@@ -94,7 +101,13 @@ onUnmounted(() => {
 
 <template>
   <div ref="root" class="list-dd" :class="{ open }" :style="{ minWidth }">
-    <button type="button" class="list-dd-trigger" @click="toggle">
+    <button
+      type="button"
+      class="list-dd-trigger"
+      aria-haspopup="listbox"
+      :aria-expanded="open"
+      @click="toggle"
+    >
       <span class="list-dd-label">{{ label }}</span>
       <span class="list-dd-caret" aria-hidden="true">▾</span>
     </button>
@@ -113,6 +126,8 @@ onUnmounted(() => {
           class="list-dd-opt"
           :class="{ on: opt.value === modelValue }"
           role="option"
+          :aria-selected="opt.value === modelValue"
+          :title="String(opt.label || '')"
           @click="pick(opt.value)"
         >{{ opt.label }}</button>
       </div>

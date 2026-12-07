@@ -268,7 +268,7 @@ function formatSize(bytes) {
 }
 .sb-path {
   font-size: 10px;
-  color: var(--text-2, rgba(255,255,255,0.45));
+  color: var(--muted-2);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -276,7 +276,7 @@ function formatSize(bytes) {
 
 .sb-meta {
   font-size: 10px;
-  color: var(--text-2, rgba(255,255,255,0.45));
+  color: var(--muted-2);
   flex-shrink: 0;
 }
 .sb-row.flat:hover .sb-meta,
@@ -297,14 +297,14 @@ function formatSize(bytes) {
   border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
 }
 .sb-badge.tone-muted {
-  background: color-mix(in srgb, var(--muted, #888) 18%, transparent);
-  color: var(--text-2, rgba(255,255,255,0.55));
-  border: 1px solid color-mix(in srgb, var(--muted, #888) 25%, transparent);
+  background: color-mix(in srgb, var(--muted) 14%, transparent);
+  color: var(--muted);
+  border: 1px solid color-mix(in srgb, var(--muted) 25%, transparent);
 }
 .sb-badge.tone-dim {
   background: transparent;
-  color: var(--text-2, rgba(255,255,255,0.42));
-  border: 1px dashed color-mix(in srgb, var(--muted, #888) 30%, transparent);
+  color: var(--muted-2);
+  border: 1px dashed color-mix(in srgb, var(--muted) 30%, transparent);
 }
 .sb-row.flat:hover .sb-badge,
 .sb-row.flat:focus-within .sb-badge { display: none; }

@@ -13,6 +13,7 @@ import {
 import { api } from '../api.js'
 import { route, navigate } from '../router.js'
 import { t } from '../i18n.js'
+import { isImeKeydown } from '../ime.js'
 import { useConfirm } from '../composables/useConfirm.js'
 import { useClientList } from '../composables/useClientList.js'
 import { useLiveChannel } from '../composables/useLiveChannel.js'
@@ -72,7 +73,7 @@ const events = ref([])
 const eventsLoading = ref(false)
 
 const targetTypeOptions = computed(() => [
-  { label: t('reverse.targetType.auto'), value: null },
+  { label: t('reverse.targetType.auto'), value: '' },
   { label: t('reverse.targetType.web_js'), value: 'web_js' },
   { label: t('reverse.targetType.android'), value: 'android' },
   { label: t('reverse.targetType.ios'), value: 'ios' },
@@ -613,7 +614,13 @@ watch(selectedId, (id) => {
   if (activeTab.value === 'evidence' && evidenceTab.value === 'events') loadEvents(id)
 })
 
-watch(includeTrashed, () => { load() })
+watch(includeTrashed, (inc) => {
+  if (!inc && detail.value?._trashed) {
+    selectedId.value = ''
+    detail.value = null
+  }
+  load()
+})
 watch(statusFilter, () => { load() })
 
 // ---- Hook tab actions ----
@@ -974,12 +981,12 @@ onUnmounted(() => {
                     @click.stop
                     @change="revToggle(job.id, $event.target.checked)"
                   />
-                  {{ job.title || '(untitled)' }}
+                  <span class="rev-list-title-text">{{ job.title || t('reverse.finding.untitled', null, '(untitled)') }}</span>
                   <span v-if="formatTargetBadge(job)" class="rev-target-pill">{{ formatTargetBadge(job) }}</span>
                   <span v-if="job.trashed" class="rev-trashed-pill">{{ t('reverse.trashed') }}</span>
                 </div>
                 <div class="rev-list-meta">
-                  <span class="rev-list-status" :data-status="job.status">{{ job.status }}</span>
+                  <span class="rev-list-status" :data-status="job.status">{{ t('reverse.status.' + job.status, null, job.status) }}</span>
                   <span class="rev-list-time">{{ formatRelTime(job.updated_at || job.created_at) }}</span>
                 </div>
               </div>
@@ -1020,8 +1027,8 @@ onUnmounted(() => {
             <div class="rev-detail-head-left">
               <h3>{{ detail.title }}</h3>
               <div class="rev-detail-meta">
-                <span class="rev-list-status" :data-status="detail.status">{{ detail.status }}</span>
-                <span class="rev-target-pill">{{ detail.target_type && detail.target_type !== 'unknown' ? detail.target_type : t('reverse.overview.typeUnknown') }}</span>
+                <span class="rev-list-status" :data-status="detail.status">{{ t('reverse.status.' + detail.status, null, detail.status) }}</span>
+                <span class="rev-target-pill">{{ detail.target_type && detail.target_type !== 'unknown' ? t('reverse.targetType.' + detail.target_type, null, detail.target_type) : t('reverse.overview.typeUnknown') }}</span>
                 <span class="rev-platform-pill">{{ detail.platform && detail.platform !== 'unknown' ? detail.platform : t('reverse.overview.platformUnknown') }}</span>
                 <span v-if="detail.target_url" class="rev-detail-url">{{ detail.target_url }}</span>
                 <span v-if="detail.scope" class="rev-detail-scope">scope: <code>{{ detail.scope }}</code></span>
@@ -1339,7 +1346,10 @@ onUnmounted(() => {
             </section>
 
             <section v-if="activeTab === 'evidence' && evidenceTab === 'reproduce'" class="rev-tab-pane">
-              <div v-if="!(detail.reproduce_scripts || []).length" class="rev-muted">{{ t('reverse.empty.reproduce') }}</div>
+              <div v-if="!(detail.reproduce_scripts || []).length" class="rev-phase-notice">
+                <div>{{ t('reverse.empty.reproduce') }}</div>
+                <div class="rev-muted" style="padding: 4px 0 0">{{ t('reverse.script.noPlaceholder') }}</div>
+              </div>
               <table v-else class="rev-table">
                 <thead>
                   <tr>
@@ -1356,7 +1366,6 @@ onUnmounted(() => {
                   </tr>
                 </tbody>
               </table>
-              <div v-if="!(detail.reproduce_scripts || []).length" class="rev-phase-notice">{{ t('reverse.script.noPlaceholder') }}</div>
             </section>
 
             <section v-if="activeTab === 'evidence' && evidenceTab === 'events'" class="rev-tab-pane">
@@ -1384,8 +1393,8 @@ onUnmounted(() => {
     >
       <div
           class="rev-modal-body"
-          @keydown.ctrl.enter.stop.prevent="saveCustomHook"
-          @keydown.meta.enter.stop.prevent="saveCustomHook"
+          @keydown.ctrl.enter.stop.prevent="!isImeKeydown($event) && saveCustomHook()"
+          @keydown.meta.enter.stop.prevent="!isImeKeydown($event) && saveCustomHook()"
         >
             <div class="rev-field">
               <span class="rev-field-label">{{ t('reverse.hooks.customTargetLabel') }} *</span>
@@ -1426,8 +1435,8 @@ onUnmounted(() => {
     >
       <div
           class="rev-modal-body"
-          @keydown.ctrl.enter.stop.prevent="createJob"
-          @keydown.meta.enter.stop.prevent="createJob"
+          @keydown.ctrl.enter.stop.prevent="!isImeKeydown($event) && createJob()"
+          @keydown.meta.enter.stop.prevent="!isImeKeydown($event) && createJob()"
         >
             <div class="rev-field">
               <span class="rev-field-label">{{ t('reverse.create.titleLabel') }} *</span>
@@ -1502,8 +1511,8 @@ onUnmounted(() => {
     >
       <div
           class="rev-modal-body"
-          @keydown.ctrl.enter.stop.prevent="runExportJob(selectedId)"
-          @keydown.meta.enter.stop.prevent="runExportJob(selectedId)"
+          @keydown.ctrl.enter.stop.prevent="!isImeKeydown($event) && runExportJob(selectedId)"
+          @keydown.meta.enter.stop.prevent="!isImeKeydown($event) && runExportJob(selectedId)"
         >
             <div class="rev-option-list">
               <label class="rev-option-row">
@@ -1648,16 +1657,23 @@ onUnmounted(() => {
   gap: 8px;
 }
 .rev-list-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
   font-size: 13px;
   font-weight: 500;
   color: var(--fg-strong, inherit);
+}
+.rev-list-title-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .rev-trashed-pill {
   display: inline-block;
-  margin-left: 6px;
+  flex-shrink: 0;
   padding: 0 5px;
   border-radius: 3px;
   font-size: 9.5px;
@@ -2389,7 +2405,7 @@ onUnmounted(() => {
   word-break: break-all;
   color: var(--fg, inherit);
 }
-@media (max-width: 980px) {
+@container (max-width: 980px) {
   .reverse-panel {
     padding: 18px;
   }
@@ -2401,7 +2417,7 @@ onUnmounted(() => {
     max-width: 520px;
   }
 }
-@media (max-width: 760px) {
+@container (max-width: 760px) {
   .reverse-panel {
     padding: 12px;
     gap: 10px;

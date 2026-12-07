@@ -243,6 +243,9 @@ const copyableText = computed(() => {
   if (pane.value === 'decoded') {
     return (decodedPart.value?.items || []).filter((i) => i.text).map((i) => i.text).join('\n\n')
   }
+  if (pane.value === 'ws') {
+    return wsFrames.value.map((f) => `${f.dir === 'up' ? '▲' : '▼'} [${f.kind}] ${f.text ?? f.hex ?? ''}`).join('\n')
+  }
   return bodyText.value || bodyHex.value
 })
 
@@ -837,7 +840,7 @@ function saveBodyAs() {
 }
 .proxy-headers {
   display: grid;
-  grid-template-columns: minmax(110px, max-content) minmax(0, 1fr);
+  grid-template-columns: minmax(100px, min(42%, max-content)) minmax(0, 1fr);
   gap: 0;
   margin: 0;
   font-size: 12px;
@@ -851,7 +854,7 @@ function saveBodyAs() {
 }
 .proxy-headers dt {
   color: var(--muted);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .proxy-headers dd {
   color: var(--fg);
@@ -900,7 +903,7 @@ function saveBodyAs() {
   object-fit: contain;
   border: 1px solid var(--border);
   border-radius: 4px;
-  background: repeating-conic-gradient(rgba(255, 255, 255, 0.05) 0 25%, transparent 0 50%) 50% / 16px 16px;
+  background: repeating-conic-gradient(color-mix(in srgb, var(--fg) 8%, transparent) 0 25%, transparent 0 50%) 50% / 16px 16px;
 }
 .proxy-body-video,
 .proxy-body-audio { width: 100%; max-width: 100%; }

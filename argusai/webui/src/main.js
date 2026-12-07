@@ -10,6 +10,9 @@ import './assets/theme.css'
 // Side-effect import: installs window.__argusPush so backend live pushes are
 // received even before any panel subscribes.
 import './livebus.js'
+// Side-effect import: tracks capture-phase IME composition state so macOS
+// WKWebView post-compositionend Return/Escape keydowns are not misread as submit/cancel.
+import './ime.js'
 
 function applyAppInfo(info) {
   if (!info || typeof info !== 'object') return

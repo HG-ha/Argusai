@@ -1,7 +1,20 @@
 'use strict';
 const $=id=>document.getElementById(id);
-let sid='',run='',offset=0,polling=false,sending=false,loading=false,stopped=false,live=null,lastRefresh=0,loadToken=0,pending=false;
+let sid='',run='',offset=0,polling=false,sending=false,loading=false,stopped=false,live=null,lastRefresh=0,loadToken=0,pending=false,isZh=true;
 const drafts=new Map();let viewMode='chat',tickTimer=null;
+function L(zhText,enText){return isZh?zhText:enText}
+function applyPetI18n(locale){
+ isZh=String(locale||'zh').toLowerCase().startsWith('zh');
+ document.documentElement.lang=isZh?'zh-CN':'en';
+ for(const [id,z,en] of [['menu-chat','聊天','Chat'],['menu-workbench','打开工作台','Open workbench'],['menu-snap','贴边吸附','Snap to edges'],['menu-recover','桌宠归位','Bring back'],['menu-hide','隐藏桌宠','Hide companion'],['snap-label','贴边吸附','Snap to edges'],['recover','桌宠归位','Bring back'],['approval','需要确认 · 打开工作台 ↗','Confirmation needed · Open workbench ↗']]){if($(id))$(id).textContent=isZh?z:en}
+ for(const [id,z,en] of [['action-chat','聊天','Chat'],['action-workbench','打开工作台','Open workbench'],['action-more','更多','More'],['workbench','打开工作台','Open workbench'],['tasks-toggle','任务与会话','Tasks & sessions'],['send','发送','Send'],['close','收起','Collapse']]){const el=$(id);if(el){el.title=isZh?z:en;el.setAttribute('aria-label',isZh?z:en)}}
+ $('input').placeholder=L('交给 ArgusAI…','Ask ArgusAI…');
+ $('input').setAttribute('aria-label',L('消息','Message'));
+ $('session').setAttribute('aria-label',L('选择对话','Choose conversation'));
+ $('session-menu').setAttribute('aria-label',L('对话列表','Conversation list'));
+ $('tasks').setAttribute('aria-label',L('当前任务','Active tasks'));
+ $('pet-actions').setAttribute('aria-label',L('桌宠操作','Companion actions'));
+}
 function queueTick(delay){clearTimeout(tickTimer);if(!stopped)tickTimer=setTimeout(tick,delay)}
 const api=()=>window.pywebview.api;
 function status(text,error=false){
@@ -53,7 +66,7 @@ function updatePending(value){
  const wasPending=pending;
  pending=Boolean(value);
  $('approval').hidden=!pending;
- if(pending)status('等待你的确认，请在工作台处理');
+ if(pending)status(L('等待你的确认，请在工作台处理','Waiting for your confirmation in workbench'));
  else if(wasPending)status('');
 }
 function layout(){
@@ -87,9 +100,9 @@ async function load(target=''){
   if(token!==loadToken)return false;
   if(!r.ok)throw Error(r.error);
   showMode(r.mode||'chat');
-  const zh=String(r.locale||'zh').startsWith('zh');for(const [id,z,en] of [['menu-chat','聊天','Chat'],['menu-workbench','打开工作台','Open workbench'],['menu-snap','贴边吸附','Snap to edges'],['menu-recover','桌宠归位','Bring back'],['menu-hide','隐藏桌宠','Hide companion']])$(id).textContent=zh?z:en;
+  applyPetI18n(r.locale);
   $('menu-snap').setAttribute('aria-checked',String(!!r.snap));
-  if(viewMode!=='chat')return true;
+  if(viewMode!=='chat'){if(viewMode==='menu')$('menu-chat')?.focus();return true;}
   sid=r.session_id;run=r.active_run||'';offset=0;live=null;
   $('input').value=drafts.get(sid)||'';
   $('input').oninput();
@@ -99,7 +112,7 @@ async function load(target=''){
   for(const entry of (r.messages||[]).slice(-8))message(entry.role,entry.text);
   $('title').textContent='ArgusAI';
   renderTasks(r.sessions);
-  status(run?'Agent 正在处理…':'');
+  status(run?L('Agent 正在处理…','Agent is working…'):'');
   updatePending(r.pending);
   lastRefresh=Date.now();
   layout();
@@ -109,7 +122,7 @@ async function load(target=''){
   if(token===loadToken){loading=false;buttons();}
  }
 }
-function renderTasks(sessions){$('tasks').replaceChildren();for(const s of sessions.filter(s=>s.running||s.pending)){const b=document.createElement('button');b.type='button';b.className='task';b.textContent=(s.pending?'◉ 待确认 · ':'● 进行中 · ')+s.name;b.onclick=()=>{if(!sending&&!loading)load(s.id).catch(e=>status(e.message,true))};$('tasks').append(b)}}
+function renderTasks(sessions){$('tasks').replaceChildren();for(const s of sessions.filter(s=>s.running||s.pending)){const b=document.createElement('button');b.type='button';b.className='task';b.textContent=(s.pending?L('◉ 待确认 · ','◉ Needs confirm · '):L('● 进行中 · ','● Running · '))+s.name;b.onclick=()=>{if(!sending&&!loading)load(s.id).catch(e=>status(e.message,true))};$('tasks').append(b)}}
 async function tick(){
  if(stopped||polling||viewMode!=='chat')return;
  if(loading||sending){queueTick(400);return;}
@@ -137,7 +150,7 @@ async function tick(){
     }
    }
    if(r.done){run='';if(!failed&&!pending)status('');buttons();}
-   if(r.pending&&!failed)status('等待你的确认，请在工作台处理');
+   if(r.pending&&!failed)status(L('等待你的确认，请在工作台处理','Waiting for your confirmation in workbench'));
    if(r.events.length)layout();
    if(follow)scrollMessages();
   }else if(Date.now()-lastRefresh>5000){
@@ -154,8 +167,8 @@ async function tick(){
 }
 function closeSessions(){ $('session-menu').hidden=true;$('session').setAttribute('aria-expanded','false');layout() }
 function renderSessions(sessions){
- const rows=[...sessions];if(sid&&!rows.some(s=>s.id===sid))rows.unshift({id:sid,name:'新对话'});
- $('session-name').textContent=rows.find(s=>s.id===sid)?.name||'选择对话';$('session-menu').replaceChildren();
+ const rows=[...sessions];if(sid&&!rows.some(s=>s.id===sid))rows.unshift({id:sid,name:L('新对话','New chat')});
+ $('session-name').textContent=rows.find(s=>s.id===sid)?.name||L('选择对话','Choose chat');$('session-menu').replaceChildren();
  for(const row of rows){const button=document.createElement('button');button.type='button';button.className='session-option';button.setAttribute('role','option');button.setAttribute('aria-selected',String(row.id===sid));button.textContent=row.name;button.onclick=()=>{closeSessions();load(row.id).catch(e=>status(e.message,true))};$('session-menu').append(button)}
  $('session-menu').hidden=true;$('session').setAttribute('aria-expanded','false');
 }
@@ -167,9 +180,15 @@ $('new').onclick=async()=>{try{const r=await api().chat_new();if(!r.ok)throw Err
 $('workbench').onclick=$('approval').onclick=()=>api().open_assistant();
 $('close').onclick=()=>api().chat_hide();
 $('tasks-toggle').onclick=()=>{$('context').hidden=!$('context').hidden;if($('context').hidden)closeSessions();layout()};
-$('snap').onchange=async()=>{const value=$('snap').checked;try{const r=await api().snap_enabled(value);if(!r?.ok)throw Error(r?.error||'保存失败')}catch(e){$('snap').checked=!value;status(e.message,true)}};
+$('snap').onchange=async()=>{const value=$('snap').checked;try{const r=await api().snap_enabled(value);if(!r?.ok)throw Error(r?.error||L('保存失败','Save failed'))}catch(e){$('snap').checked=!value;status(e.message,true)}};
 $('input').oninput=()=>{$('input').style.height='34px';$('input').style.height=Math.min(70,$('input').scrollHeight)+'px';layout()};
-$('input').onkeydown=e=>{if(e.key==='Escape'){api().chat_hide();return;}if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();document.querySelector('form').requestSubmit()}};
+let imeComposing=false,imeEndedAt=-Infinity;
+$('input').addEventListener('compositionstart',()=>{imeComposing=true;imeEndedAt=-Infinity});
+$('input').addEventListener('compositionend',()=>{imeComposing=false;imeEndedAt=performance.now()});
+$('input').addEventListener('keyup',e=>{if(e.key===' '||e.code==='Space'||/^[0-9]$/.test(e.key||'')||e.key==='Enter'||e.key==='Escape')imeEndedAt=-Infinity});
+$('input').addEventListener('blur',()=>{imeComposing=false;imeEndedAt=-Infinity});
+function isPetImeKeydown(e){const postEnd=imeEndedAt>-Infinity&&performance.now()-imeEndedAt<40;imeEndedAt=-Infinity;return Boolean(imeComposing||e.isComposing||e.keyCode===229||e.which===229||e.key==='Process'||(postEnd&&(e.key==='Enter'||e.key==='Escape')))}
+$('input').onkeydown=e=>{if(isPetImeKeydown(e))return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();document.querySelector('form').requestSubmit()}};
 document.querySelector('form').onsubmit=async e=>{
  e.preventDefault();
  if(sending||loading||run)return;
@@ -184,14 +203,14 @@ document.querySelector('form').onsubmit=async e=>{
    sid=created.session_id;
   }
   const r=await api().chat_send(sid,text);
-  if(!r.ok)throw Error(r.error||'发送失败');
+  if(!r.ok)throw Error(r.error||L('发送失败','Send failed'));
   drafts.delete(draftSession);
   drafts.delete(sid);
   input.value='';
   input.style.height='34px';
   message('user',text);
   run=r.run_id;offset=0;live=null;
-  status('Agent 正在处理…');
+  status(L('Agent 正在处理…','Agent is working…'));
   layout();
   scrollMessages();
  }catch(error){status(error.message,true)}
@@ -215,7 +234,8 @@ $('menu-workbench').onclick=$('workbench').onclick;
 $('menu-snap').onclick=async()=>{const value=$('menu-snap').getAttribute('aria-checked')!=='true';const r=await api().snap_enabled(value);if(r?.ok){$('menu-snap').setAttribute('aria-checked',String(value));$('snap').checked=value}};
 $('menu-recover').onclick=()=>api().reset_position();
 $('menu-hide').onclick=async()=>{await api().chat_hide();await api().hide()};
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&viewMode!=='chat')api().chat_hide()});
+$('pet-menu').onkeydown=e=>{if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();const items=[...$('pet-menu').querySelectorAll('button')];const idx=items.indexOf(document.activeElement);items[(idx+(e.key==='ArrowDown'?1:-1)+items.length)%items.length]?.focus()}};
+document.addEventListener('keydown',e=>{if(isPetImeKeydown(e))return;if(e.key==='Escape'){if(viewMode==='chat'&&!$('session-menu').hidden){closeSessions();$('session').focus();e.stopPropagation();return;}api().chat_hide()}});
 
 $('action-chat').onclick=()=>api().chat_open();
 $('action-workbench').onclick=$('menu-workbench').onclick;

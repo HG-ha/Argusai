@@ -36,7 +36,7 @@ export function statusBucket(flow) {
 export const STATUS_BUCKETS = ['2xx', '3xx', '4xx', '5xx', 'failed']
 
 // ``resource_kind`` values from proxy_media.classify_flow.
-export const RESOURCE_KINDS = ['api', 'document', 'script', 'stylesheet', 'image', 'video', 'other']
+export const RESOURCE_KINDS = ['api', 'websocket', 'document', 'script', 'stylesheet', 'image', 'video', 'other']
 
 export const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD']
 

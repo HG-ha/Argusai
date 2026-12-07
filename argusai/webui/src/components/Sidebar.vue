@@ -103,20 +103,12 @@ function setTheme(value) {
       </button>
     </div>
     <nav class="nav">
+      <div class="nav-group-label">{{ t('nav.groupAudit') }}</div>
       <a :class="{ active: isTasks }" :title="t('nav.tasks')" @click="go($event, '/')">
         <span class="icon">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 9h8M8 13h5M8 17h8"/></svg>
         </span>
         <span class="nav-label">{{ t('nav.tasks') }}</span>
-      </a>
-      <a :class="{ active: isAssistantSessions }" :title="t('nav.assistantSessions')" @click="go($event, '/assistant')">
-        <span class="icon">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-5 4v-4.5A2.5 2.5 0 0 1 4 13.5z"/>
-            <path d="M8 8h8M8 12h5"/>
-          </svg>
-        </span>
-        <span class="nav-label">{{ t('nav.assistantSessions') }}</span>
       </a>
       <a :class="{ active: isProxy }" :title="t('nav.proxy')" @click="go($event, '/proxy')">
         <span class="icon">
@@ -130,6 +122,24 @@ function setTheme(value) {
         </span>
         <span class="nav-label">{{ t('nav.browser') }}</span>
       </a>
+      <a :class="{ active: isReverse }" :title="t('nav.reverse')" @click="go($event, '/reverse')">
+        <span class="icon">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/></svg>
+        </span>
+        <span class="nav-label">{{ t('nav.reverse') }}</span>
+      </a>
+
+      <div class="nav-group-divider" aria-hidden="true"></div>
+      <div class="nav-group-label">{{ t('nav.groupAgent') }}</div>
+      <a :class="{ active: isAssistantSessions }" :title="t('nav.assistantSessions')" @click="go($event, '/assistant')">
+        <span class="icon">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-5 4v-4.5A2.5 2.5 0 0 1 4 13.5z"/>
+            <path d="M8 8h8M8 12h5"/>
+          </svg>
+        </span>
+        <span class="nav-label">{{ t('nav.assistantSessions') }}</span>
+      </a>
       <a :class="{ active: isTeam }" :title="t('nav.team')" @click="go($event, '/team')">
         <span class="icon">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9.5" r="2.3"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0"/><path d="M15 19a4 4 0 0 1 6 0"/></svg>
@@ -140,6 +150,27 @@ function setTheme(value) {
           {{ teamActiveCount }}
         </span>
       </a>
+      <a :class="{ active: isCron }" :title="t('nav.cron')" @click="go($event, '/cron')">
+        <span class="icon">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+        </span>
+        <span class="nav-label">{{ t('nav.cron') }}</span>
+      </a>
+      <a :class="{ active: isKnowledge }" :title="t('nav.knowledge')" @click="go($event, '/knowledge')">
+        <span class="icon">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h13a3 3 0 0 1 3 3v13a0 0 0 0 0 0 0H7a3 3 0 0 1-3-3V4z"/><path d="M4 17a3 3 0 0 1 3-3h13"/><path d="M8 7h7"/></svg>
+        </span>
+        <span class="nav-label">{{ t('nav.knowledge') }}</span>
+      </a>
+      <a :class="{ active: isUserTodos }" :title="t('nav.userTodos')" @click="go($event, '/user-todos')">
+        <span class="icon">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3 8-8"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+        </span>
+        <span class="nav-label">{{ t('nav.userTodos') }}</span>
+      </a>
+
+      <div class="nav-group-divider" aria-hidden="true"></div>
+      <div class="nav-group-label">{{ t('nav.groupSystem') }}</div>
       <a :class="{ active: isMcp }" :title="t('nav.mcp')" @click="go($event, '/mcp')">
         <span class="icon">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 8h8v8H8z"/><path d="M4 12h4M16 12h4M12 4v4M12 16v4"/><circle cx="4" cy="12" r="1.5"/><circle cx="20" cy="12" r="1.5"/><circle cx="12" cy="4" r="1.5"/><circle cx="12" cy="20" r="1.5"/></svg>
@@ -157,30 +188,6 @@ function setTheme(value) {
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-5 4v-4.5A2.5 2.5 0 0 1 4 13.5z"/><path d="m8 9 2 2 5-5"/></svg>
         </span>
         <span class="nav-label">{{ t('nav.channels') }}</span>
-      </a>
-      <a :class="{ active: isUserTodos }" :title="t('nav.userTodos')" @click="go($event, '/user-todos')">
-        <span class="icon">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3 8-8"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
-        </span>
-        <span class="nav-label">{{ t('nav.userTodos') }}</span>
-      </a>
-      <a :class="{ active: isCron }" :title="t('nav.cron')" @click="go($event, '/cron')">
-        <span class="icon">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-        </span>
-        <span class="nav-label">{{ t('nav.cron') }}</span>
-      </a>
-      <a :class="{ active: isKnowledge }" :title="t('nav.knowledge')" @click="go($event, '/knowledge')">
-        <span class="icon">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h13a3 3 0 0 1 3 3v13a0 0 0 0 0 0 0H7a3 3 0 0 1-3-3V4z"/><path d="M4 17a3 3 0 0 1 3-3h13"/><path d="M8 7h7"/></svg>
-        </span>
-        <span class="nav-label">{{ t('nav.knowledge') }}</span>
-      </a>
-      <a :class="{ active: isReverse }" :title="t('nav.reverse')" @click="go($event, '/reverse')">
-        <span class="icon">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/></svg>
-        </span>
-        <span class="nav-label">{{ t('nav.reverse') }}</span>
       </a>
       <a :class="{ active: isSettings }" :title="t('nav.settings')" @click="go($event, '/settings')">
         <span class="icon">

@@ -1456,7 +1456,7 @@ export default {
     "notes": "說明",
     "openPreset": "開啟",
     "optional": "可選",
-    "presetsReadyHint": "OpenCode、Cursor、Codex、Claude Code、CodeBuddy、TRAE、Qoder 和 Kimi 已在左側列表中。點選下面的預設即可返回檢視、啟用和測試。",
+    "presetsReadyHint": "OpenCode、Cursor、Codex、Claude Code、Antigravity、CodeBuddy、TRAE、Qoder 和 Kimi 已在左側列表中。點選下面的預設即可返回檢視、啟用和測試。",
     "presetsReadyTitle": "常用 Agent 已經內建，不用重複新增",
     "removeHint": "內建預設只能停用；自訂條目可永久刪除。",
     "removeTitle": "移除自訂執行階段",

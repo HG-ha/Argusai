@@ -18,8 +18,9 @@ function inferDialogType(requestedType, title, content) {
 
 function actionFromTitle(title, fallback) {
   const cleaned = String(title || '')
+    .replace(/^[¿¡]+/g, '')
     .replace(/[？?！!。.\s]+$/g, '')
-    .replace(/^(?:确定|确认|是否|要不要)\s*/i, '')
+    .replace(/^(?:确定|确认|是否|要不要|confirm|are you sure(?:\s+you\s+want\s+to)?)\s*/i, '')
     .trim()
   if (cleaned && cleaned.length <= 24) return cleaned
   return fallback
@@ -27,7 +28,7 @@ function actionFromTitle(title, fallback) {
 
 function explicitActionLabel(positiveText, title, semantic) {
   const supplied = String(positiveText || '').trim()
-  if (supplied && !GENERIC_ACTION_RE.test(supplied)) return supplied
+  if (supplied && supplied !== t('common.confirm') && !GENERIC_ACTION_RE.test(supplied)) return supplied
   const fallback = semantic === 'error'
     ? t('common.dangerousAction')
     : semantic === 'warning'
@@ -156,9 +157,10 @@ export function useConfirm() {
     const {
       title = '',
       content = '',
-      positiveText = t('common.confirm'),
+      positiveText = '',
       negativeText = t('common.cancel'),
       type,
+      distinguishCancel = false,
     } = options
     return new Promise((resolve) => {
       const text = String(content ?? '')
@@ -180,10 +182,10 @@ export function useConfirm() {
           fontSize: '13px',
           lineHeight: 1.6,
         },
-      }, (paragraphs.length ? paragraphs : ['']).map(renderParagraph))
+      }, paragraphs.map(renderParagraph))
       variant.call(dialog, {
         title,
-        content: renderContent,
+        content: paragraphs.length ? renderContent : undefined,
         positiveText: explicitActionLabel(positiveText, title, semantic),
         negativeText,
         positiveButtonProps: {
@@ -202,11 +204,11 @@ export function useConfirm() {
         maskClosable: true,
         // Do not place keyboard focus on a destructive primary action.
         autoFocus: false,
-        onPositiveClick: () => settle(true),
-        onNegativeClick: () => settle(false),
-        onMaskClick: () => settle(false),
-        onClose: () => settle(false),
-        onEsc: () => settle(false),
+        onPositiveClick: () => settle(distinguishCancel ? 'positive' : true),
+        onNegativeClick: () => settle(distinguishCancel ? 'negative' : false),
+        onMaskClick: () => settle(distinguishCancel ? 'dismiss' : false),
+        onClose: () => settle(distinguishCancel ? 'dismiss' : false),
+        onEsc: () => settle(distinguishCancel ? 'dismiss' : false),
       })
     })
   }

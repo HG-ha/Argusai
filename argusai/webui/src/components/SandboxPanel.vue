@@ -21,9 +21,10 @@
 
       <header
         class="sb-head"
-        :class="{ 'sb-head-draggable': !paired }"
-        :title="paired ? undefined : t('explorer.dragTitle')"
+        :class="{ 'sb-head-draggable': !paired && !isMaximized }"
+        :title="paired || isMaximized ? undefined : t('explorer.dragTitle')"
         @pointerdown="!paired && startPanelDrag($event)"
+        @dblclick="!paired && togglePanelMaximized()"
       >
         <div class="sb-head-title">
           <span class="sb-head-icon" aria-hidden="true">
@@ -103,13 +104,13 @@
                 <circle cx="7" cy="7" r="4.2" />
                 <path d="m10.2 10.2 3.3 3.3" />
               </svg>
-              <input
-                v-model="searchTerm"
-                type="search"
-                :aria-label="t('explorer.searchAria')"
-                :placeholder="t('explorer.searchPlaceholder')"
-                @keydown.escape.stop="searchTerm = ''"
-              />
+                <input
+                  v-model="searchTerm"
+                  type="search"
+                  :aria-label="t('explorer.searchAria')"
+                  :placeholder="t('explorer.searchPlaceholder')"
+                  @keydown="onSearchKeydown"
+                />
               <button
                 v-if="searchTerm"
                 type="button"
@@ -188,7 +189,7 @@
                   v-model="moveDestination"
                   :aria-label="t('explorer.moveDestAria')"
                   :placeholder="t('explorer.moveDestPlaceholder')"
-                  @keydown.enter.stop="moveSelected"
+                  @keydown="onMoveDestKeydown"
                 />
                 <button type="button" class="ghost tiny" :disabled="bulkBusy" @click="moveSelected">{{ t('common.move') }}</button>
               </div>
@@ -265,6 +266,7 @@ import { useConfirm } from '../composables/useConfirm.js'
 import { useSandboxBrowser } from '../composables/useSandboxBrowser.js'
 import { useSandboxExplain } from '../composables/useSandboxExplain.js'
 import { useSandboxPanelGeometry } from '../composables/useSandboxPanelGeometry.js'
+import { isImeKeydown } from '../ime.js'
 import SandboxTree from './SandboxTree.vue'
 import SandboxInlinePreview from './SandboxInlinePreview.vue'
 import SandboxContextMenu from './SandboxContextMenu.vue'
@@ -275,6 +277,7 @@ const props = defineProps({
   context: { type: Object, default: null },
   avoidTitlebar: { type: Boolean, default: false },
   paired: Boolean,
+  rightInset: { type: Number, default: 0 },
 })
 
 const emit = defineEmits(['reference-file'])
@@ -326,7 +329,10 @@ const {
   workspaceBodyRef,
   isMaximized,
   togglePanelMaximized,
-} = useSandboxPanelGeometry({ avoidTitlebar: computed(() => props.avoidTitlebar) })
+} = useSandboxPanelGeometry({
+  avoidTitlebar: computed(() => props.avoidTitlebar),
+  rightInset: computed(() => props.rightInset),
+})
 
 const rootEntry = computed(() => state.directories[''] || null)
 const hasContent = computed(() => Array.isArray(rootEntry.value?.items) && rootEntry.value.items.length > 0)
@@ -715,6 +721,22 @@ async function deletePaths(paths) {
 }
 async function deleteSelected() {
   await deletePaths(selectedPaths.value)
+}
+
+function onSearchKeydown(event) {
+  if (isImeKeydown(event)) return
+  if (event.key === 'Escape') {
+    event.stopPropagation()
+    searchTerm.value = ''
+  }
+}
+
+function onMoveDestKeydown(event) {
+  if (isImeKeydown(event)) return
+  if (event.key === 'Enter') {
+    event.stopPropagation()
+    void moveSelected()
+  }
 }
 
 async function moveSelected() {

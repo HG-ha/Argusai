@@ -5,8 +5,8 @@ export function emptyCreateDraft() {
     scope: '',
     tagsText: '',
     intent: '',
-    // null (not '') so Naive UI NSelect treats "auto" as a real selected option
-    target_type: null,
+    // Empty string matches targetTypeOptions[0] ('Auto detect') in Naive UI NSelect
+    target_type: '',
     platform: '',
   }
 }

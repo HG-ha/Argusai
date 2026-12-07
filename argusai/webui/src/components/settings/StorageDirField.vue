@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { NButton, NInput } from 'naive-ui'
 import { api } from '../../api.js'
 import { t } from '../../i18n.js'
@@ -56,21 +56,34 @@ const isUsingDefault = computed(() => !String(props.value || '').trim())
 const opening = ref(false)
 const picking = ref(false)
 const openError = ref('')
+let errorTimer = null
+
+function showFieldError(message) {
+  if (errorTimer) clearTimeout(errorTimer)
+  openError.value = message
+  errorTimer = setTimeout(() => {
+    openError.value = ''
+    errorTimer = null
+  }, 3000)
+}
+
+onBeforeUnmount(() => {
+  if (errorTimer) clearTimeout(errorTimer)
+})
 
 async function openInExplorer() {
   const path = effectivePath.value
   if (!path) return
   opening.value = true
+  if (errorTimer) { clearTimeout(errorTimer); errorTimer = null }
   openError.value = ''
   try {
     const res = await api.openFolder(path)
     if (!res || res.ok === false) {
-      openError.value = (res && res.error) || t('settings.storage.openFailed')
-      setTimeout(() => { openError.value = '' }, 3000)
+      showFieldError((res && res.error) || t('settings.storage.openFailed'))
     }
   } catch (e) {
-    openError.value = String((e && e.message) || e)
-    setTimeout(() => { openError.value = '' }, 3000)
+    showFieldError(String((e && e.message) || e))
   } finally {
     opening.value = false
   }
@@ -83,20 +96,19 @@ function restoreDefault() {
 async function chooseDirectory() {
   if (picking.value) return
   picking.value = true
+  if (errorTimer) { clearTimeout(errorTimer); errorTimer = null }
   openError.value = ''
   try {
     const res = await api.chooseDataRootDirectory(effectivePath.value)
     if (res?.cancelled) return
     if (!res?.ok || !res.path) {
-      openError.value = res?.error || t('settings.storage.chooseFailed')
-      setTimeout(() => { openError.value = '' }, 3000)
+      showFieldError(res?.error || t('settings.storage.chooseFailed'))
       return
     }
     emit('update:value', res.path)
     emit('directory-picked', res.path)
   } catch (e) {
-    openError.value = String((e && e.message) || e)
-    setTimeout(() => { openError.value = '' }, 3000)
+    showFieldError(String((e && e.message) || e))
   } finally {
     picking.value = false
   }
@@ -165,9 +177,10 @@ async function chooseDirectory() {
 }
 .storage-field-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 6px 12px;
 }
 .storage-field-label {
   font-size: 13px;
@@ -177,6 +190,7 @@ async function chooseDirectory() {
 }
 .storage-field-actions {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
 }

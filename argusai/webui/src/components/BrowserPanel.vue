@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { api } from '../api.js'
 import { t } from '../i18n.js'
+import { isImeKeydown } from '../ime.js'
 import { showToast } from '../state.js'
 import { useLiveChannel } from '../composables/useLiveChannel.js'
 
@@ -210,7 +211,7 @@ function focusStage() {
 
 // ---- input forwarding (CSS-pixel page coords) ----------------------
 
-function mapToPage(ev) {
+function mapToPage(ev, clamp = false) {
   const img = imgEl.value
   if (!img) return null
   const rect = img.getBoundingClientRect()
@@ -231,9 +232,11 @@ function mapToPage(ev) {
     offX = 0
     offY = (rect.height - dispH) / 2
   }
-  const px = (ev.clientX - rect.left - offX) / dispW
-  const py = (ev.clientY - rect.top - offY) / dispH
-  if (px < 0 || px > 1 || py < 0 || py > 1) return null
+  let px = (ev.clientX - rect.left - offX) / dispW
+  let py = (ev.clientY - rect.top - offY) / dispH
+  if (!clamp && (px < 0 || px > 1 || py < 0 || py > 1)) return null
+  px = Math.max(0, Math.min(1, px))
+  py = Math.max(0, Math.min(1, py))
   const cssW = meta.deviceWidth || natW
   const cssH = meta.deviceHeight || natH
   return { x: px * cssW, y: py * cssH }
@@ -253,11 +256,14 @@ function sendEvents(events) {
   api.call('browser_live_input', { events }).catch(() => {})
 }
 
+let stageMouseDown = false
+
 function onMouseDown(e) {
   if (!userHasControl.value) return
   focusStage()
   const pt = mapToPage(e)
   if (!pt) return
+  stageMouseDown = true
   e.preventDefault()
   sendEvents([
     { domain: 'mouse', kind: 'down', ...pt, button: e.button, buttons: e.buttons || 1, clickCount: e.detail || 1, modifiers: modMask(e) },
@@ -265,8 +271,12 @@ function onMouseDown(e) {
 }
 
 function onMouseUp(e) {
-  if (!userHasControl.value) return
-  const pt = mapToPage(e)
+  if (!userHasControl.value) {
+    stageMouseDown = false
+    return
+  }
+  const pt = mapToPage(e, stageMouseDown)
+  stageMouseDown = false
   if (!pt) return
   e.preventDefault()
   sendEvents([
@@ -274,12 +284,17 @@ function onMouseUp(e) {
   ])
 }
 
+function onWindowMouseUp(e) {
+  if (!stageMouseDown) return
+  onMouseUp(e)
+}
+
 function onMouseMove(e) {
   if (!userHasControl.value) return
   const now = performance.now()
   if (now - lastMoveSent < MOVE_THROTTLE_MS) return
   lastMoveSent = now
-  const pt = mapToPage(e)
+  const pt = mapToPage(e, stageMouseDown)
   if (!pt) return
   sendEvents([{ domain: 'mouse', kind: 'move', ...pt, buttons: e.buttons || 0, modifiers: modMask(e) }])
 }
@@ -293,7 +308,14 @@ function onWheel(e) {
 }
 
 function onKeyDown(e) {
-  if (!userHasControl.value) return
+  if (!userHasControl.value || isImeKeydown(e)) return
+  if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
+    stageEl.value?.blur?.()
+    return
+  }
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') {
+    return
+  }
   if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) {
     e.preventDefault()
     sendEvents([{ domain: 'key', kind: 'text', text: e.key }])
@@ -304,7 +326,9 @@ function onKeyDown(e) {
 }
 
 function onKeyUp(e) {
-  if (!userHasControl.value) return
+  if (!userHasControl.value || isImeKeydown(e)) return
+  if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) return
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'k') return
   if (e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey) return
   e.preventDefault()
   sendEvents([{ domain: 'key', kind: 'keyup', key: e.key, code: e.code, modifiers: modMask(e) }])
@@ -322,12 +346,14 @@ useLiveChannel('browser_live', () => {
 }, { debounceMs: 120 })
 
 onMounted(async () => {
+  window.addEventListener('mouseup', onWindowMouseUp)
   await refreshStatus()
   statusTimer = setInterval(refreshStatus, STATUS_MS)
   if (status.available) startThumbPolling()
 })
 
 onUnmounted(() => {
+  window.removeEventListener('mouseup', onWindowMouseUp)
   destroyed = true
   stopFramePolling()
   stopThumbPolling()
@@ -430,10 +456,12 @@ onUnmounted(() => {
 
 <style scoped>
 .browser-page { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.browser-head-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.browser-head-left { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1 1 auto; }
+.browser-head-left > div { min-width: 0; }
+.browser-head-left h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .browser-back { flex: 0 0 auto; }
-.browser-live-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: #2f7d32; }
-.browser-live-pill .live-dot { width: 8px; height: 8px; border-radius: 50%; background: #2f7d32; box-shadow: 0 0 0 3px color-mix(in srgb, #2f7d32 22%, transparent); animation: browser-live-pulse 1.6s ease-in-out infinite; }
+.browser-live-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--ok, #2f7d32); }
+.browser-live-pill .live-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok, #2f7d32); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok, #2f7d32) 22%, transparent); animation: browser-live-pulse 1.6s ease-in-out infinite; }
 @keyframes browser-live-pulse { 50% { opacity: .4; } }
 
 /* Grid overview */
@@ -462,16 +490,16 @@ onUnmounted(() => {
 }
 .browser-state { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; font-size: 13px; }
 .browser-state .state-dot { width: 9px; height: 9px; border-radius: 50%; background: currentColor; box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 22%, transparent); }
-.browser-state.user { color: #2f7d32; }
-.browser-state.busy { color: #c76a12; }
-.browser-state.idle { color: #5b6270; }
+.browser-state.user { color: var(--ok, #2f7d32); }
+.browser-state.busy { color: var(--warn, #c76a12); }
+.browser-state.idle { color: var(--muted, #5b6270); }
 .browser-controls { margin-left: auto; display: inline-flex; gap: 8px; }
 .browser-stage {
   position: relative; flex: 1 1 auto; min-height: 0; border-radius: 12px; overflow: hidden;
   background: #0f1115; border: 1px solid var(--border, #e3e3e8);
   display: flex; align-items: center; justify-content: center; outline: none;
 }
-.browser-stage.interactive { cursor: crosshair; box-shadow: 0 0 0 2px #2f7d32 inset; }
+.browser-stage.interactive { cursor: crosshair; box-shadow: 0 0 0 2px var(--ok, #2f7d32) inset; }
 .browser-frame { max-width: 100%; max-height: 100%; object-fit: contain; user-select: none; -webkit-user-drag: none; }
 .browser-stage-waiting { color: #8a90a0; font-size: 13px; }
 .browser-overlay {

@@ -175,7 +175,7 @@
           @click.stop
         >
           <button type="button" role="menuitem" @click.prevent.stop="copyTextSelection">{{ t('common.copy') }}</button>
-          <button type="button" role="menuitem" @click.prevent.stop="askTextSelection">{{ t('explorer.ask') }}</button>
+          <button type="button" role="menuitem" :disabled="!sessionId" @click.prevent.stop="askTextSelection">{{ t('explorer.ask') }}</button>
           <button type="button" role="menuitem" @click.prevent.stop="referenceTextSelection">{{ t('explorer.referenceSnippet') }}</button>
         </div>
       </div>
@@ -225,8 +225,8 @@ let pointerSelecting = false
 const PILL_W = 168
 const PILL_W_WHOLE = 220
 const PILL_H = 30
-const MENU_W = 132
-const MENU_H = 72
+const MENU_W = 200
+const MENU_H = 108
 
 const selectionPillStyle = computed(() => ({
   left: `${selectionPill.value.left}px`,
@@ -547,7 +547,13 @@ function onPreviewClick(event) {
 }
 
 function onTextKeyup(event) {
-  if (event.key === 'Shift' || event.key === 'Control' || event.key === 'Alt' || event.key === 'Meta') {
+  if (
+    event.key === 'Escape'
+    || event.key === 'Shift'
+    || event.key === 'Control'
+    || event.key === 'Alt'
+    || event.key === 'Meta'
+  ) {
     return
   }
   handleTextSelection(event)
@@ -573,8 +579,10 @@ function handleContextMenu(event) {
 async function copyTextSelection() {
   const text = String(previewSelection.value?.text || window.getSelection?.()?.toString() || '').trim()
   if (!text) return
+  let copied = false
   try {
     await navigator.clipboard.writeText(text)
+    copied = true
   } catch (_) {
     try {
       const ta = document.createElement('textarea')
@@ -584,12 +592,13 @@ async function copyTextSelection() {
       ta.style.left = '-9999px'
       document.body.appendChild(ta)
       ta.select()
-      document.execCommand('copy')
+      copied = document.execCommand('copy')
       document.body.removeChild(ta)
     } catch (err) {
       console.warn('copy selection failed', err)
     }
   }
+  if (copied) showToast(t('toast.copied'), 'ok')
   selectionMenu.value = { visible: false, left: 0, top: 0 }
 }
 
@@ -779,12 +788,12 @@ watch(() => preview.value.path, () => {
   color: var(--text-2, var(--muted));
 }
 .sb-preview-title .sb-preview-path {
-  max-width: min(48vw, 520px);
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--fg);
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
 }
 .sb-preview-title .sb-preview-meta {
   color: var(--muted-2, var(--muted));
@@ -858,7 +867,7 @@ watch(() => preview.value.path, () => {
   font-size: 12px;
   color: var(--text-2, var(--muted));
 }
-.sb-preview-empty.error { color: #f48771; }
+.sb-preview-empty.error { color: var(--err); }
 .sb-preview-empty .muted {
   margin-top: 6px;
   font-size: 11px;
@@ -1055,13 +1064,14 @@ watch(() => preview.value.path, () => {
 @container sandbox-panel (max-width: 680px) {
   .sb-preview-head {
     align-items: flex-start;
+    flex-wrap: wrap;
     padding: 7px 10px;
   }
   .sb-preview-title .sb-preview-path {
-    max-width: 58vw;
+    max-width: 100%;
   }
   .sb-preview-actions {
-    max-width: 52%;
+    max-width: 100%;
   }
   .sb-preview-text {
     padding: 12px;

@@ -1456,7 +1456,7 @@ export default {
     "notes": "메모",
     "openPreset": "열기",
     "optional": "선택",
-    "presetsReadyHint": "OpenCode, Cursor, Codex, Claude Code, CodeBuddy, TRAE, Qoder, Kimi가 이미 목록에 있습니다. 아래 프리셋을 열어 사용하거나 테스트하세요.",
+    "presetsReadyHint": "OpenCode, Cursor, Codex, Claude Code, Antigravity, CodeBuddy, TRAE, Qoder, Kimi가 이미 목록에 있습니다. 아래 프리셋을 열어 사용하거나 테스트하세요.",
     "presetsReadyTitle": "자주 쓰는 Agent는 내장되어 있습니다. 다시 추가하지 마세요",
     "removeHint": "내장 프리셋은 비활성화할 수 있고, 사용자 지정 항목은 삭제할 수 있습니다.",
     "removeTitle": "사용자 지정 런타임 제거",

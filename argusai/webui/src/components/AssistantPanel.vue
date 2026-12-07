@@ -3,8 +3,9 @@ import { computed, ref, reactive, nextTick, onMounted, onUnmounted, watch } from
 import { NSelect } from 'naive-ui'
 import { navigate } from '../router.js'
 import { api } from '../api.js'
-import { showToast, state } from '../state.js'
+import { ASSISTANT_DOCKED_KEY, ASSISTANT_DOCK_WIDTH_KEY, showToast, state } from '../state.js'
 import { t } from '../i18n.js'
+import { isImeKeydown } from '../ime.js'
 import { useConfirm } from '../composables/useConfirm.js'
 import { useAssistantTabs } from '../composables/useAssistantTabs.js'
 import { useMediaPreview } from '../composables/useMediaPreview.js'
@@ -114,7 +115,7 @@ const sandboxBrowser = useSandboxBrowser()
 const { openAsk: openSelectionAsk } = useSandboxExplain()
 
 const props = defineProps({ visible: Boolean, page: String, context: Object, avoidTitlebar: Boolean, paired: Boolean })
-const emit = defineEmits(['close', 'open', 'toggle'])
+const emit = defineEmits(['close', 'open', 'toggle', 'maximized-change'])
 
 const reverseJobId = computed(() => {
   const fromRoute = props.page === 'reverse_job'
@@ -466,12 +467,16 @@ const messageContextActions = computed(() => {
     { id: 'copy', label: t('assistant.copy') },
   ]
 })
-const tabContextActions = computed(() => [
-  { id: 'edit-context', label: t('assistant.tabEditContext') },
-  { id: 'import-context', label: t('assistant.tabImportContext') },
-  { id: 'export-context', label: t('assistant.tabExportContext') },
-  { id: 'close-tab', label: t('assistant.tabCloseTitle'), disabled: tabs.length <= 1 },
-])
+const tabContextActions = computed(() => {
+  const targetTab = tabs.find(item => item.sessionId === tabContextMenu.sessionId)
+  const busy = Boolean(targetTab && (targetTab.sending || targetTab.confirmingAction || targetTab.activeRunId))
+  return [
+    { id: 'edit-context', label: t('assistant.tabEditContext'), disabled: busy },
+    { id: 'import-context', label: t('assistant.tabImportContext'), disabled: busy },
+    { id: 'export-context', label: t('assistant.tabExportContext') },
+    { id: 'close-tab', label: t('assistant.tabCloseTitle'), disabled: tabs.length <= 1 },
+  ]
+})
 
 async function refreshDesktopControl() {
   const tab = activeTab.value
@@ -778,6 +783,8 @@ function closeAgentCenter() {
   selectedAgentIds.value = []
 }
 
+const sideCardEl = ref(null)
+
 function closeSideQuestion() {
   sideQuestion.open = false
   sideQuestion.loading = false
@@ -791,6 +798,7 @@ async function askSideQuestion(rawQuestion) {
   tab.inputPathRefs = {}
   nextTick(resizeAssistantInput)
   Object.assign(sideQuestion, { open: true, loading: false, question, answer: '', error: '' })
+  nextTick(() => sideCardEl.value?.focus?.())
   if (!question) {
     sideQuestion.error = t('assistant.sideUsage')
     return
@@ -1098,12 +1106,48 @@ const restoredPanel = ref({
   left: panelLeft.value,
   top: panelTop.value,
 })
-const panelStyle = computed(() => ({
-  top: panelTop.value + 'px',
-  left: panelLeft.value + 'px',
-  width: panelWidth.value + 'px',
-  height: panelHeight.value + 'px',
-}))
+const isDocked = computed(() => Boolean(state.assistantDocked && !isMaximized.value))
+watch(isMaximized, val => emit('maximized-change', Boolean(val)), { immediate: true })
+
+function clampDockWidth(raw) {
+  const maxDock = typeof window !== 'undefined'
+    ? Math.max(MIN_PANEL_WIDTH, Math.floor(window.innerWidth * 0.56))
+    : 720
+  return Math.min(maxDock, Math.max(MIN_PANEL_WIDTH, Math.round(Number(raw) || DEFAULT_PANEL_WIDTH)))
+}
+
+const panelStyle = computed(() => {
+  if (isDocked.value) {
+    const w = clampDockWidth(state.assistantDockWidth)
+    return {
+      top: 'var(--titlebar-h, 0px)',
+      right: '0px',
+      bottom: '0px',
+      left: 'auto',
+      width: w + 'px',
+      height: 'auto',
+    }
+  }
+  return {
+    top: panelTop.value + 'px',
+    left: panelLeft.value + 'px',
+    width: panelWidth.value + 'px',
+    height: panelHeight.value + 'px',
+  }
+})
+
+function toggleDockPanel() {
+  if (isMaximized.value) {
+    isMaximized.value = false
+  }
+  state.assistantDocked = !state.assistantDocked
+  try {
+    localStorage.setItem(ASSISTANT_DOCKED_KEY, state.assistantDocked ? '1' : '0')
+  } catch (_) {}
+  if (!state.assistantDocked) {
+    alignPanelToDefault()
+  }
+}
 
 function clearPendingTools(tab = activeTab.value) {
   if (!tab) return
@@ -2789,33 +2833,28 @@ function fileSystemPathFromEntry(entry) {
   return ''
 }
 
+function escapeDraftHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/\r?\n/g, '<br>')
+}
+
 function appendTextToInput(text) {
   const value = String(text || '').trim()
   if (!value) return
+  const safeHtml = escapeDraftHtml(value)
   const el = inputEl.value
   if (!el) {
-    input.value = `${input.value || ''}${input.value ? ' ' : ''}${value}`
+    input.value = `${input.value || ''}${input.value ? ' ' : ''}${safeHtml}`
     nextTick(resizeAssistantInput)
     return
   }
-  const current = String(input.value || '')
-  const start = Number.isFinite(el.selectionStart) ? el.selectionStart : current.length
-  const end = Number.isFinite(el.selectionEnd) ? el.selectionEnd : start
-  const prefix = current.slice(0, start)
-  const suffix = current.slice(end)
-  const leftPad = prefix && !/\s$/.test(prefix) ? ' ' : ''
-  const rightPad = !suffix ? ' ' : (/^\s/.test(suffix) ? '' : ' ')
-  input.value = `${prefix}${leftPad}${value}${rightPad}${suffix}`
-  nextTick(() => {
-    const pos = prefix.length + leftPad.length + value.length + rightPad.length
-    el.focus()
-    try {
-      el.setSelectionRange(pos, pos)
-    } catch {
-      // Ignore selection failures in older WebViews.
-    }
-    resizeAssistantInput()
-  })
+  const padLeft = isInputVisuallyEmpty(el) ? '' : ' '
+  insertHTMLAtCursor(`${padLeft}${safeHtml} `)
+  onCEInput()
 }
 
 function clearPreviewSelectionContext() {
@@ -2928,9 +2967,12 @@ function insertHTMLAtCursor(html) {
   if (!el) return
   el.focus()
   const sel = window.getSelection()
-  if (!sel || !sel.rangeCount) return
-  let range = sel.getRangeAt(0)
-  if (!el.contains(range.commonAncestorContainer)) {
+  if (!sel) return
+  let range
+  if (sel.rangeCount && el.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+    range = sel.getRangeAt(0)
+  } else {
+    range = document.createRange()
     range.selectNodeContents(el)
     range.collapse(false)
   }
@@ -4052,6 +4094,41 @@ function attachExternalStream(tab, projection) {
 
 function startPanelResize(edge, e) {
   e.preventDefault()
+  if (isDocked.value) {
+    if (!edge.includes('w')) return
+    const startX = e.clientX
+    const startDockW = clampDockWidth(state.assistantDockWidth)
+    let rafId = 0
+    let latestEv = null
+    document.body.classList.add('panel-dragging')
+    const applyDock = () => {
+      rafId = 0
+      if (!latestEv) return
+      const dx = latestEv.clientX - startX
+      state.assistantDockWidth = clampDockWidth(startDockW - dx)
+    }
+    const onMoveDock = (ev) => {
+      latestEv = ev
+      if (!rafId) rafId = requestAnimationFrame(applyDock)
+    }
+    const stopDock = () => {
+      window.removeEventListener('pointermove', onMoveDock)
+      window.removeEventListener('pointerup', stopDock)
+      window.removeEventListener('pointercancel', stopDock)
+      if (rafId) {
+        cancelAnimationFrame(rafId)
+        applyDock()
+      }
+      document.body.classList.remove('panel-dragging')
+      try {
+        localStorage.setItem(ASSISTANT_DOCK_WIDTH_KEY, String(state.assistantDockWidth))
+      } catch (_) {}
+    }
+    window.addEventListener('pointermove', onMoveDock)
+    window.addEventListener('pointerup', stopDock)
+    window.addEventListener('pointercancel', stopDock)
+    return
+  }
   if (isMaximized.value) {
     isMaximized.value = false
   }
@@ -4114,7 +4191,7 @@ function startPanelResize(edge, e) {
 }
 
 function startPanelDrag(e) {
-  if (isMaximized.value || props.paired) return
+  if (isMaximized.value || isDocked.value || props.paired) return
   if (e.button !== undefined && e.button !== 0) return
   if (e.target?.closest?.('button, input, textarea, select, a, [data-no-drag]')) return
   e.preventDefault()
@@ -4593,20 +4670,26 @@ async function setAllAutoAllow(enabled) {
   let includeReverseDynamic = false
   let includeHighRisk = false
   if (enabled) {
-    includeReverseDynamic = await confirmDialog({
+    const revChoice = await confirmDialog({
       title: t('assistant.toolAllowAllReverseTitle'),
       content: t('assistant.toolAllowAllIncludeReverseDynamic'),
       positiveText: t('assistant.toolAllowAllIncludeReverseYes'),
       negativeText: t('assistant.toolAllowAllIncludeReverseNo'),
       type: 'warning',
+      distinguishCancel: true,
     })
-    includeHighRisk = await confirmDialog({
+    if (revChoice === 'dismiss') return
+    includeReverseDynamic = revChoice === 'positive' || revChoice === true
+    const riskChoice = await confirmDialog({
       title: t('assistant.toolAllowAllTitle'),
       content: t('assistant.toolAllowAllIncludeHighRisk'),
       positiveText: t('assistant.toolAllowAllIncludeYes'),
       negativeText: t('assistant.toolAllowAllIncludeNo'),
       type: 'warning',
+      distinguishCancel: true,
     })
+    if (riskChoice === 'dismiss') return
+    includeHighRisk = riskChoice === 'positive' || riskChoice === true
   }
   const previous = [...tab.autoAllowTools]
   try {
@@ -4896,7 +4979,7 @@ async function send(msg, options = {}) {
   const outboundText = text
   // Checked before the busy guard below: asking while the agent works is the
   // entire reason `/btw` exists.
-  const sideMatch = /^\/(?:btw|side)\b([\s\S]*)$/i.exec(displayText)
+  const sideMatch = /^\/(?:btw|side)\b([\s\S]*)$/i.exec(text)
   if (sideMatch) {
     void askSideQuestion(sideMatch[1] || '')
     return
@@ -6186,13 +6269,24 @@ watch(
   },
 )
 
-function onModelSearchKeydown(event) {
+function onModelPickerKeydown(event) {
+  if (isImeKeydown(event)) return
   if (event.key === 'Escape' && modelSearch.value) {
     event.preventDefault()
+    event.stopPropagation()
+    clearModelSearch()
+  }
+}
+
+function onModelSearchKeydown(event) {
+  if (isImeKeydown(event)) return
+  if (event.key === 'Escape' && modelSearch.value) {
+    event.preventDefault()
+    event.stopPropagation()
     clearModelSearch()
     return
   }
-  if (event.key !== 'Enter' || event.isComposing) return
+  if (event.key !== 'Enter') return
   const first = visibleSessionModelGroups.value[0]?.models[0]
   if (!first) return
   event.preventDefault()
@@ -6378,6 +6472,7 @@ watch(showModelModal, (open) => {
 }, { flush: 'sync' })
 
 async function addTab() {
+  if (agentRuntimesLoading.value) return
   if (!canOpenNewTab.value) {
     showToast(t('assistant.tabMaxReached', { n: MAX_TABS }), 'info')
     return
@@ -6389,8 +6484,8 @@ async function addTab() {
   newRuntimeCapabilities.value = null
   ++newRuntimeProbeSeq
   newRuntimeProbing.value = false
-  await loadAgentRuntimeInventory()
   showNewSessionModal.value = true
+  await loadAgentRuntimeInventory()
 }
 
 function createAgentSessionTab() {
@@ -6401,7 +6496,7 @@ function createAgentSessionTab() {
     return
   }
   openTab({
-    name: t('assistant.newSession'),
+    name: '新会话',
     runtime: {
       runtime_id: newSessionForm.runtime_id,
       acp_system_prompt_mode: selectedNewRuntime.value?.backend === 'acp'
@@ -6530,7 +6625,7 @@ async function loadHistory() {
   if (!tab) return
   const sid = tab.sessionId
   try {
-    const r = await withTimeout(api.getAssistantSession(sid), HISTORY_LOAD_TIMEOUT_MS, null)
+    const r = await withTimeout(api.getAssistantSession(tab.sessionId), HISTORY_LOAD_TIMEOUT_MS, null)
     if (!tabs.includes(tab) || tab.sessionId !== sid) return
     if (!r) throw new Error(t('assistant.historyLoadTimeout'))
     if (r.ok) {
@@ -6844,6 +6939,7 @@ async function saveSessionMeta(s, event) {
 }
 
 function onKeydown(e) {
+  if (isImeKeydown(e, isComposingInput.value)) return
   if (voiceState.value === 'requesting' && e.key === 'Escape') {
     e.preventDefault()
     cancelVoiceRecording()
@@ -6864,8 +6960,53 @@ function onKeydown(e) {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send() }
 }
 
+function onQueuedInputKeydown(e, qi) {
+  if (isImeKeydown(e)) return
+  if (e.key === 'Enter') {
+    e.preventDefault()
+    void sendQueuedNow(qi)
+  }
+}
+
+function onSessionFilterKeydown(e) {
+  if (isImeKeydown(e)) return
+  if (e.key === 'Escape' && sessionFilter.value) {
+    e.stopPropagation()
+    e.preventDefault()
+    sessionFilter.value = ''
+  }
+}
+
+function onMessageEditKeydown(e, message) {
+  if (isImeKeydown(e)) return
+  if (e.key === 'Escape') {
+    e.stopPropagation()
+    e.preventDefault()
+    cancelEditUserMessage()
+    return
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.stopPropagation()
+    e.preventDefault()
+    void submitEditedUserMessage(message)
+  }
+}
+
+function closeTransientPopovers(event) {
+  if (!(showToolList.value || showSessionList.value || showTokenUsage.value || showThinkingMenu.value)) return
+  if (event?.target?.closest?.('.n-dialog, .n-modal-container, .n-modal-mask, .workbench-overlay')) return
+  showToolList.value = false
+  showSessionList.value = false
+  showTokenUsage.value = false
+  showThinkingMenu.value = false
+}
+
 function onGlobalKey(e) {
-  if (e.ctrlKey && e.shiftKey && e.key === 'A') { e.preventDefault(); props.visible ? emit('close') : emit('toggle') }
+  if (e.defaultPrevented) return
+  if (isImeKeydown(e, isComposingInput.value)) return
+  if (document?.querySelector?.('.n-dialog, .n-popconfirm, .n-base-select-menu, .n-dropdown-menu, .workbench-overlay')) return
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'A' || e.key === 'a')) { e.preventDefault(); props.visible ? emit('close') : emit('toggle'); return }
+  if (!props.visible) return
   if (e.key === 'Escape' && sideQuestion.open) {
     e.preventDefault()
     closeSideQuestion()
@@ -6961,7 +7102,7 @@ async function hydrateIfNeeded(tab) {
   }
   const sid = tab.sessionId
   try {
-    const r = await withTimeout(api.getAssistantSession(sid), HISTORY_LOAD_TIMEOUT_MS, null)
+    const r = await withTimeout(api.getAssistantSession(tab.sessionId), HISTORY_LOAD_TIMEOUT_MS, null)
     if (!tabs.includes(tab) || tab.sessionId !== sid) return
     if (r && r.ok) {
       tab.messages = normalizeHistory(r.history, r.events)
@@ -7032,6 +7173,7 @@ async function onAssistantSessionUpdatedEvent(ev) {
 
 onMounted(() => {
   window.addEventListener('keydown', onGlobalKey)
+  document.addEventListener('click', closeTransientPopovers)
   window.addEventListener('resize', onWindowResize)
   window.addEventListener('argusai:native-file-drop', onNativeFileDrop)
   window.addEventListener('argusai:add-assistant-attachment', onAddAssistantAttachment)
@@ -7092,6 +7234,7 @@ onUnmounted(() => {
   bodyResizeObserver?.disconnect()
   bodyResizeObserver = null
   window.removeEventListener('keydown', onGlobalKey)
+  document.removeEventListener('click', closeTransientPopovers)
   window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('argusai:native-file-drop', onNativeFileDrop)
   window.removeEventListener('argusai:add-assistant-attachment', onAddAssistantAttachment)
@@ -7151,6 +7294,10 @@ watch(() => props.visible, (v) => {
     })
   } else {
     showMacosPermissionPanel.value = false
+    showToolList.value = false
+    showSessionList.value = false
+    showThinkingMenu.value = false
+    showTokenUsage.value = false
     closeMessageContextMenu()
     closeTabContextMenu()
     cancelEditUserMessage()
@@ -7163,6 +7310,8 @@ watch(activeTabId, async (sid) => {
   closeMessageContextMenu()
   closeTabContextMenu()
   cancelEditUserMessage()
+  showToolList.value = false
+  showSessionList.value = false
   showThinkingMenu.value = false
   showTokenUsage.value = false
   agentPanelOpen.value = false
@@ -7205,23 +7354,23 @@ watch(input, (newVal) => {
     <div
       v-if="visible"
       class="assistant-panel"
-      :class="{ maximized: isMaximized && !paired, 'workspace-paired': paired }"
+      :class="{ maximized: isMaximized && !paired, docked: isDocked && !paired, 'workspace-paired': paired }"
       :style="paired ? null : panelStyle"
       @dragover="onPanelDragOver"
       @dragleave="onPanelDragLeave"
       @drop="onPanelDrop"
     >
-      <div v-if="!isMaximized && !paired" class="assistant-resize-handle north" @pointerdown="startPanelResize('n', $event)"></div>
-      <div v-if="!isMaximized && !paired" class="assistant-resize-handle northwest" @pointerdown="startPanelResize('nw', $event)"></div>
-      <div v-if="!isMaximized && !paired" class="assistant-resize-handle northeast" @pointerdown="startPanelResize('ne', $event)"></div>
+      <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle north" @pointerdown="startPanelResize('n', $event)"></div>
+      <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle northwest" @pointerdown="startPanelResize('nw', $event)"></div>
+      <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle northeast" @pointerdown="startPanelResize('ne', $event)"></div>
       <div v-if="!isMaximized && !paired" class="assistant-resize-handle west" @pointerdown="startPanelResize('w', $event)"></div>
-      <div v-if="!isMaximized && !paired" class="assistant-resize-handle east" @pointerdown="startPanelResize('e', $event)"></div>
-      <div v-if="!isMaximized && !paired" class="assistant-resize-handle south" @pointerdown="startPanelResize('s', $event)"></div>
-      <div v-if="!isMaximized && !paired" class="assistant-resize-handle southwest" @pointerdown="startPanelResize('ws', $event)"></div>
-      <div v-if="!isMaximized && !paired" class="assistant-resize-handle southeast" @pointerdown="startPanelResize('se', $event)"></div>
+      <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle east" @pointerdown="startPanelResize('e', $event)"></div>
+      <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle south" @pointerdown="startPanelResize('s', $event)"></div>
+      <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle southwest" @pointerdown="startPanelResize('ws', $event)"></div>
+      <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle southeast" @pointerdown="startPanelResize('se', $event)"></div>
       <div
         class="assistant-head"
-        :class="{ draggable: !isMaximized && !paired }"
+        :class="{ draggable: !isMaximized && !isDocked && !paired }"
         @pointerdown="startPanelDrag"
         @dblclick="toggleMaximizePanel"
       >
@@ -7288,6 +7437,22 @@ watch(input, (newVal) => {
           </button>
           </div>
           <div class="assistant-window-actions">
+            <button
+              v-if="!paired"
+              type="button"
+              class="icon-btn"
+              :class="{ active: isDocked }"
+              :title="isDocked ? t('nav.undockAssistant') : t('nav.dockAssistant')"
+              :aria-label="isDocked ? t('nav.undockAssistant') : t('nav.dockAssistant')"
+              :aria-pressed="isDocked"
+              @click="toggleDockPanel"
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <rect x="2" y="2.5" width="12" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.4" />
+                <path d="M9.5 2.5v11" fill="none" stroke="currentColor" stroke-width="1.4" />
+                <rect v-if="isDocked" x="9.5" y="2.5" width="4.5" height="11" rx="1" fill="currentColor" fill-opacity="0.28" />
+              </svg>
+            </button>
             <button
               class="icon-btn"
               v-if="!paired"
@@ -7515,6 +7680,17 @@ watch(input, (newVal) => {
           <span>{{ t('assistant.sessionHistory') }}</span>
           <div class="session-popover-actions">
             <button class="ghost" @click="newSession">{{ t('assistant.sessionNew') }}</button>
+            <button
+              type="button"
+              class="usage-popover-close"
+              :title="t('assistant.close')"
+              :aria-label="t('assistant.close')"
+              @click="showSessionList = false"
+            >
+              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                <path d="M3.5 3.5l9 9m0-9-9 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
+            </button>
           </div>
         </div>
         <div class="session-filter-wrap">
@@ -7523,7 +7699,7 @@ watch(input, (newVal) => {
             class="session-filter"
             type="search"
             :placeholder="t('assistant.sessionFilterPlaceholder')"
-            @keydown.esc.stop.prevent="sessionFilter = ''"
+            @keydown="onSessionFilterKeydown"
           />
         </div>
         <div v-if="!filteredSessions.length" class="session-empty">
@@ -7740,9 +7916,7 @@ watch(input, (newVal) => {
                 rows="4"
                 maxlength="50000"
                 :aria-label="t('assistant.editUserMessage')"
-                @keydown.esc.stop.prevent="cancelEditUserMessage"
-                @keydown.ctrl.enter.stop.prevent="submitEditedUserMessage(m)"
-                @keydown.meta.enter.stop.prevent="submitEditedUserMessage(m)"
+                @keydown="onMessageEditKeydown($event, m)"
               ></textarea>
               <div class="message-edit-actions">
                 <span class="message-edit-hint">{{ t('assistant.sendShortcut') }}</span>
@@ -7883,10 +8057,12 @@ watch(input, (newVal) => {
         @pointerdown.self="closeSideQuestion"
       >
         <section
+          ref="sideCardEl"
           class="assistant-side-card"
           role="dialog"
           aria-modal="true"
           aria-labelledby="assistant-side-title"
+          tabindex="-1"
           @keydown.esc.stop.prevent="closeSideQuestion"
         >
           <header class="assistant-side-head">
@@ -8202,7 +8378,7 @@ watch(input, (newVal) => {
             @click="denyAllPending()"
           >{{ t('assistant.denyAll') }}</button>
           <button
-            class="ghost tiny pending-execute"
+            class="primary tiny pending-execute"
             :disabled="sending || confirmingAction || !pendingAllDecided"
             @click="submitPendingBatch('allow')"
           >{{ t('assistant.executeSelected') }}</button>
@@ -8291,7 +8467,7 @@ watch(input, (newVal) => {
               :value="queuedItemDisplayText(item)"
               :placeholder="sending ? t('assistant.queueAfterFinish') : t('assistant.sessionEdit')"
               @input="updateQueuedDisplayText(qi, $event.target.value)"
-              @keydown.enter.prevent="sendQueuedNow(qi)"
+              @keydown="onQueuedInputKeydown($event, qi)"
             />
             <button
               type="button"
@@ -8497,7 +8673,7 @@ watch(input, (newVal) => {
                 </button>
                 <button
                   type="button"
-                  class="composer-control"
+                  class="composer-control composer-model-btn"
                   :disabled="sending || activeTab?.runtimePending"
                   :title="t('assistant.acpModelTitle')"
                   @click.stop="openModelPicker(false)"
@@ -8646,7 +8822,7 @@ watch(input, (newVal) => {
     <div class="new-agent-session">
       <div class="new-agent-flow">
         <span>{{ t('assistant.conversation') }}</span><b>→</b>
-        <span class="accent">{{ selectedNewRuntime?.backend === 'native' ? 'Native' : 'ACP' }}</span><b>→</b>
+        <span class="accent">{{ selectedNewRuntime?.backend === 'acp' ? 'ACP' : 'Native' }}</span><b>→</b>
         <span>{{ selectedNewRuntime?.name || t('assistant.nativeRuntime') }}</span>
       </div>
       <label class="new-agent-field">
@@ -8703,7 +8879,7 @@ watch(input, (newVal) => {
     :close-on-esc="!modelSearchQuery"
     @close="showModelModal = false"
   >
-    <div class="acp-model-picker">
+    <div class="acp-model-picker" @keydown.capture="onModelPickerKeydown">
       <label v-if="sessionModels.length" class="acp-model-search">
         <svg viewBox="0 0 16 16" aria-hidden="true">
           <circle cx="7" cy="7" r="4.2" />
@@ -8808,10 +8984,10 @@ watch(input, (newVal) => {
     <div class="assistant-context-editor">
       <div class="assistant-context-editor-toolbar">
         <div>
-          <button class="ghost" type="button" :disabled="contextEditorImporting" @click="importContextFromEditor">
+          <button class="ghost" type="button" :disabled="contextEditorSaving || contextEditorImporting || contextEditorExporting" @click="importContextFromEditor">
             {{ contextEditorImporting ? t('common.loading') : t('assistant.tabImportContext') }}
           </button>
-          <button class="ghost" type="button" :disabled="contextEditorExporting" @click="exportContextFromEditor">
+          <button class="ghost" type="button" :disabled="contextEditorSaving || contextEditorImporting || contextEditorExporting" @click="exportContextFromEditor">
             {{ contextEditorExporting ? t('common.loading') : t('assistant.tabExportContext') }}
           </button>
         </div>
@@ -8860,10 +9036,10 @@ watch(input, (newVal) => {
       </div>
     </div>
     <template #footer>
-      <button class="ghost" type="button" :disabled="contextEditorSaving" @click="closeContextEditor">
+      <button class="ghost" type="button" :disabled="contextEditorSaving || contextEditorImporting || contextEditorExporting" @click="closeContextEditor">
         {{ t('common.cancel') }}
       </button>
-      <button class="primary" type="button" :disabled="contextEditorSaving" @click="saveContextEditor">
+      <button class="primary" type="button" :disabled="contextEditorSaving || contextEditorImporting || contextEditorExporting" @click="saveContextEditor">
         {{ contextEditorSaving ? t('common.loading') : t('common.save') }}
       </button>
     </template>
@@ -8972,7 +9148,7 @@ watch(input, (newVal) => {
   padding: 0 24px 0 8px;
   border: 1px solid var(--border);
   border-radius: 7px;
-  background: var(--input-bg, var(--bg-sunken));
+  background-color: var(--input-bg, var(--bg-sunken));
   color: var(--fg);
   font: 11px/1.2 var(--mono);
 }
@@ -9252,12 +9428,53 @@ watch(input, (newVal) => {
   border: 1px solid var(--border);
   border-radius: 20px;
   display: flex; flex-direction: column;
+  container-type: inline-size;
   z-index: 50;
   box-shadow: var(--shadow-md);
   overflow: hidden;
 }
 .assistant-panel.maximized {
   border-radius: 16px;
+}
+.assistant-panel.docked {
+  max-width: 58vw;
+  max-height: none;
+  border-radius: 0;
+  border-top: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-left: 1px solid var(--border);
+  box-shadow: none;
+  z-index: 40;
+}
+.assistant-panel.docked .assistant-resize-handle.west {
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  width: 6px;
+}
+.assistant-panel.docked .assistant-resize-handle.west:hover {
+  background: color-mix(in srgb, var(--accent) 45%, transparent);
+}
+.assistant-panel.maximized .msg {
+  width: min(920px, 100%);
+  margin-inline: auto;
+}
+.assistant-panel.maximized .msg.user {
+  align-self: center;
+  justify-content: flex-start;
+}
+.assistant-panel.maximized .load-earlier,
+.assistant-panel.maximized .subagent-dock,
+.assistant-panel.maximized .pending-batch-bar {
+  max-width: 920px;
+  width: 100%;
+  margin-inline: auto;
+}
+.assistant-panel.maximized .assistant-foot > * {
+  max-width: 920px;
+  width: 100%;
+  margin-inline: auto;
 }
 .assistant-resize-handle {
   position: absolute;
@@ -9829,7 +10046,7 @@ watch(input, (newVal) => {
   transition: width 200ms linear;
   pointer-events: none;
 }
-@media (max-width: 540px) {
+@container (max-width: 540px) {
   .voice-cap-hint { display: none; }
 }
 .msg.user .msg-attachments {
@@ -10032,9 +10249,9 @@ watch(input, (newVal) => {
 
 .tools-popover {
   position: absolute;
-  top: 58px; right: 12px;
+  bottom: 86px; left: 12px;
   width: min(420px, calc(100% - 24px));
-  max-height: min(520px, calc(100% - 86px));
+  max-height: min(520px, calc(100% - 110px));
   z-index: 6;
   display: flex; flex-direction: column;
   background: var(--card-bg);
@@ -10669,7 +10886,7 @@ watch(input, (newVal) => {
   color: var(--muted);
   font: inherit;
   font-size: 11.5px;
-  line-height: 1;
+  line-height: 1.35;
   white-space: nowrap;
 }
 button.composer-control {
@@ -10708,6 +10925,7 @@ button.composer-control:focus-visible {
   color: var(--fg);
   font-size: 10.5px;
   font-weight: 600;
+  line-height: 1.35;
   text-overflow: ellipsis;
 }
 .context-ring {
@@ -10769,14 +10987,20 @@ button.composer-control:focus-visible {
   flex: 0 0 auto;
 }
 @container (max-width: 520px) {
-  .assistant-composer-controls .composer-control {
+  .assistant-composer-controls .composer-control:not(.composer-model-btn) {
     width: 30px;
     max-width: 30px;
     padding: 0;
   }
-  .assistant-composer-controls .composer-control-label,
-  .assistant-composer-controls .composer-control-value {
+  .assistant-composer-controls .composer-control-label {
     display: none;
+  }
+  .assistant-composer-controls .composer-control:not(.composer-model-btn) .composer-control-value {
+    display: none;
+  }
+  .assistant-composer-controls .composer-model-btn {
+    max-width: 148px;
+    padding: 0 7px;
   }
   .assistant-composer-controls button.composer-control.active::after {
     content: "";
@@ -11050,7 +11274,7 @@ button.composer-control:focus-visible {
   padding: 0 2px;
   border-radius: 999px;
   background: var(--warning, #d99100);
-  color: #fff;
+  color: #111;
   font-size: 9px;
   font-weight: 800;
   line-height: 12px;
@@ -11058,6 +11282,7 @@ button.composer-control:focus-visible {
 }
 .attach-btn.is-capability-unsupported .composer-capability-badge {
   background: var(--danger, #e05252);
+  color: #fff;
 }
 .attach-strip {
   display: flex; flex-wrap: wrap; gap: 8px;
@@ -11378,23 +11603,15 @@ button.composer-control:focus-visible {
   overflow-x: auto;
 }
 .msg.user .msg-text {
-  --md-link-color: #fff;
-  --md-link-underline: rgba(255, 255, 255, 0.72);
-  --fg: #fff;
-  --fg-strong: #fff;
-  --muted: rgba(255, 255, 255, 0.86);
-  --muted-2: rgba(255, 255, 255, 0.72);
-  --bg-sunken: rgba(0, 0, 0, 0.18);
-  --border: rgba(255, 255, 255, 0.28);
-  --panel-2: rgba(0, 0, 0, 0.16);
-  background: linear-gradient(135deg, var(--accent), var(--accent-2));
-  color: #fff;
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel-2));
+  color: var(--fg-strong);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
   border-bottom-right-radius: 5px;
 }
 .msg.user .msg-text :deep(a.md-link) {
-  color: #fff;
+  color: var(--accent);
   text-decoration: none;
-  border-bottom: 1px dashed rgba(255, 255, 255, 0.72);
+  border-bottom: 1px dashed color-mix(in srgb, var(--accent) 65%, transparent);
 }
 .msg.user .msg-text :deep(a.md-link:hover) {
   border-bottom-style: solid;
@@ -11692,7 +11909,7 @@ button.composer-control:focus-visible {
   color: var(--muted);
   font-size: 11px;
 }
-@media (max-width: 640px) {
+@container (max-width: 640px) {
   .assistant-side-card {
     width: 100%;
     max-height: 100%;
@@ -11943,11 +12160,14 @@ button.composer-control:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-@media (max-width: 640px) {
+@container (max-width: 640px) {
   .assistant-agent-center {
     width: 100%;
     height: 100%;
     border-radius: 0;
+  }
+  .assistant-agent-center-head {
+    flex-wrap: wrap;
   }
   .assistant-agent-center-body {
     flex-direction: column;
@@ -12035,7 +12255,7 @@ button.composer-control:focus-visible {
   height: 7px;
   flex: 0 0 auto;
   border-radius: 50%;
-  background: var(--primary);
+  background: var(--warn, var(--accent));
   animation: assistant-job-pulse 1.4s ease-in-out infinite;
 }
 .assistant-job-copy {

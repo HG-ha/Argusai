@@ -20,7 +20,7 @@ defineEmits(['update:modelValue'])
     <div v-if="$slots.filters" class="list-toolbar-filters">
       <slot name="filters" />
     </div>
-    <div class="list-toolbar-actions">
+    <div v-if="$slots.default" class="list-toolbar-actions">
       <slot />
     </div>
   </div>

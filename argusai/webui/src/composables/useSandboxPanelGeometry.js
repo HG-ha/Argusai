@@ -90,6 +90,7 @@ function loadTreeWidth() {
 
 export function useSandboxPanelGeometry(options = {}) {
   const avoidTitlebar = () => Boolean(options.avoidTitlebar?.value ?? options.avoidTitlebar ?? false)
+  const rightInset = () => Math.max(0, Number(options.rightInset?.value ?? options.rightInset ?? 0) || 0)
 
   const panelLeft = ref(0)
   const panelTop = ref(0)
@@ -100,12 +101,26 @@ export function useSandboxPanelGeometry(options = {}) {
   const isMaximized = ref(false)
   const restoreGeometry = ref(null)
 
-  const panelStyle = computed(() => ({
-    left: `${panelLeft.value}px`,
-    top: `${panelTop.value}px`,
-    width: `${panelWidth.value}px`,
-    height: `${panelHeight.value}px`,
-  }))
+  const panelStyle = computed(() => {
+    if (isMaximized.value) {
+      const top = minPanelTop()
+      const insetR = rightInset()
+      const w = Math.max(MIN_PANEL_WIDTH, window.innerWidth - insetR - PANEL_MARGIN * 2)
+      const h = Math.max(MIN_PANEL_HEIGHT, window.innerHeight - top - PANEL_MARGIN)
+      return {
+        left: `${PANEL_MARGIN}px`,
+        top: `${top}px`,
+        width: `${w}px`,
+        height: `${h}px`,
+      }
+    }
+    return {
+      left: `${panelLeft.value}px`,
+      top: `${panelTop.value}px`,
+      width: `${panelWidth.value}px`,
+      height: `${panelHeight.value}px`,
+    }
+  })
 
   const treePaneStyle = computed(() => ({
     flex: `0 0 ${treeWidth.value}px`,

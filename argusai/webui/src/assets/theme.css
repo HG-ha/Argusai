@@ -26,12 +26,21 @@
   --faint: var(--muted-2);
   --surface: var(--card-bg);
   --surface-hover: var(--panel-hover);
+  --bg-soft: var(--panel-2);
+  --text: var(--fg);
+  --text-1: var(--fg-strong);
+  --text-2: var(--muted);
+  --text-muted: var(--muted);
   --text-primary: var(--fg-strong);
   --text-secondary: var(--muted);
   --text-tertiary: var(--muted-2);
   --font-mono: var(--mono);
+  --mono-font: var(--mono);
   --border-subtle: var(--border);
   --danger: var(--err);
+  --error-color: var(--err);
+  --success: var(--ok);
+  --warning: var(--warn);
 }
 
 :root[data-theme="dark"] {
@@ -255,6 +264,26 @@ button.danger:hover:not(:disabled) {
   background: color-mix(in srgb, var(--err) 10%, transparent);
 }
 button:disabled { opacity: 0.48; cursor: not-allowed; transform: none; }
+button.sm {
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+button.tiny {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
 button.icon,
 button.icon-btn,
 button.modal-close-btn {
@@ -264,6 +293,8 @@ button.modal-close-btn {
   padding: 0;
   line-height: 1;
 }
+button.icon.sm { width: 30px; height: 30px; }
+button.icon.tiny { width: 26px; height: 26px; }
 button.icon svg,
 button.icon-btn svg,
 button.modal-close-btn svg {
@@ -297,11 +328,18 @@ select {
   padding-right: 30px;
 }
 textarea {
-  font-family: "Cascadia Code", "Fira Code", Consolas, "Courier New", monospace;
-  font-size: 12px;
-  line-height: 1.5;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.55;
   resize: vertical;
   min-height: 60px;
+}
+textarea.mono,
+.mono textarea,
+.field textarea.mono {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
 }
 input:hover, textarea:hover, select:hover {
   border-color: var(--accent);
@@ -343,6 +381,10 @@ input[type="checkbox"] {
    the language switcher remain reachable. */
 :root { --titlebar-h: 0px; }
 body.app-has-titlebar { --titlebar-h: 36px; }
+.n-modal-mask,
+.n-modal-body-wrapper {
+  top: var(--titlebar-h, 0px) !important;
+}
 
 .titlebar {
   display: flex; align-items: center;
@@ -421,6 +463,9 @@ body.app-has-titlebar { --titlebar-h: 36px; }
 }
 .shell.has-sandbox-workspace {
   overflow: hidden;
+}
+.shell.assistant-docked {
+  padding-right: var(--assistant-dock-width, 0px);
 }
 
 /* ============================================================
@@ -520,6 +565,31 @@ body.app-has-titlebar { --titlebar-h: 36px; }
 }
 .sidebar .nav::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-h);
+}
+.sidebar .nav .nav-group-label {
+  padding: 10px 10px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted-2);
+  user-select: none;
+}
+.sidebar .nav .nav-group-label:first-child {
+  padding-top: 2px;
+}
+.sidebar .nav .nav-group-divider {
+  display: none;
+  height: 1px;
+  margin: 5px 8px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+.shell.sidebar-collapsed .sidebar .nav .nav-group-label {
+  display: none;
+}
+.shell.sidebar-collapsed .sidebar .nav .nav-group-divider {
+  display: block;
 }
 .sidebar .nav a {
   display: flex; align-items: center; gap: 10px;
@@ -838,6 +908,8 @@ body.app-has-titlebar { --titlebar-h: 36px; }
   overflow: hidden;
   display: flex;
   flex-direction: column;
+  container-type: inline-size;
+  container-name: workbench-main;
   background: var(--card-bg);
   border: 1px solid var(--border);
   border-radius: var(--r-card);
@@ -1366,6 +1438,7 @@ body.app-has-titlebar { --titlebar-h: 36px; }
 .check-grid label:hover { background: var(--panel-hover); }
 .check-grid small { color: var(--muted); font-weight: normal; }
 .actions { display: flex; gap: 10px; margin-top: 20px; }
+.page-head .actions { margin-top: 0; align-items: center; flex-wrap: wrap; }
 
 /* ============================================================
    Task detail
@@ -1848,8 +1921,8 @@ details > summary:hover { color: var(--fg); }
   background: var(--card-bg, var(--input-bg));
   color: var(--fg);
   padding: 0 10px;
-  font-family: "Cascadia Code", "Fira Code", Consolas, ui-monospace, monospace;
-  font-size: 11px;
+  font-family: inherit;
+  font-size: 12.5px;
   outline: none;
 }
 .list-toolbar-search::placeholder { color: var(--muted-2); }
@@ -1932,6 +2005,8 @@ details > summary:hover { color: var(--fg); }
   justify-content: space-between;
   gap: 10px;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   cursor: pointer;
   text-align: left;
   box-shadow: none !important;

@@ -315,7 +315,7 @@ async function save() {
 <style scoped>
 .dr-editor {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr));
   gap: 16px 20px;
   align-items: start;
 }
@@ -393,7 +393,7 @@ async function save() {
 .dr-mini > small { color: var(--muted-2); font-size: 11px; line-height: 1.5; }
 .dr-mini input[type='number'] { width: 110px; }
 .dr-wide { flex: 1 1 100%; }
-.dr-pair { display: flex; gap: 6px; min-width: 0; }
+.dr-pair { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .dr-pair input { flex: 1 1 auto; min-width: 0; }
 .dr-check {
   display: inline-flex;

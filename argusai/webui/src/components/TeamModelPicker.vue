@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, ref, watch } from 'vue'
 import { t } from '../i18n.js'
+import { isImeKeydown } from '../ime.js'
 import WorkbenchModal from './workbench/WorkbenchModal.vue'
 
 const props = defineProps({
@@ -72,13 +73,19 @@ function pick(value) {
   emit('close')
 }
 
-function onSearchKeydown(event) {
+function onPickerKeydown(event) {
+  if (isImeKeydown(event)) return
   if (event.key === 'Escape' && search.value) {
     event.preventDefault()
+    event.stopPropagation()
     search.value = ''
-    return
+    searchInput.value?.focus?.()
   }
-  if (event.key !== 'Enter' || event.isComposing) return
+}
+
+function onSearchKeydown(event) {
+  if (isImeKeydown(event)) return
+  if (event.key !== 'Enter') return
   const first = visibleGroups.value[0]?.models?.[0]
   if (!first) return
   event.preventDefault()
@@ -103,10 +110,10 @@ watch(
     size="md"
     :title="t('assistant.acpModelTitle')"
     :close-label="t('common.close')"
-    :close-on-esc="!query"
+    :close-on-esc="!search"
     @close="emit('close')"
   >
-    <div class="team-model-picker">
+    <div class="team-model-picker" @keydown.capture="onPickerKeydown">
       <label v-if="models.length" class="team-model-search">
         <svg viewBox="0 0 16 16" aria-hidden="true">
           <circle cx="7" cy="7" r="4.2"/>
@@ -122,7 +129,7 @@ watch(
           :placeholder="t('assistant.acpModelSearchPlaceholder')"
           @keydown="onSearchKeydown"
         />
-        <button v-if="search" type="button" class="search-clear" @click="search = ''">×</button>
+        <button v-if="search" type="button" class="search-clear" :aria-label="t('common.close')" @click="search = ''">×</button>
       </label>
 
       <p class="model-hint">{{ t('team.memberModelPickerHint') }}</p>
@@ -192,7 +199,7 @@ watch(
   display: flex; align-items: center; gap: 8px; width: 100%; padding: 9px 11px;
   border: 1px solid var(--border); border-radius: 9px; background: var(--card-bg); text-align: left;
 }
-.default-model strong { flex: 1; color: var(--fg-strong); font-size: 12px; }
+.default-model strong { min-width: 0; flex: 1; color: var(--fg-strong); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
 .default-model.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .model-groups { display: flex; max-height: 420px; flex-direction: column; gap: 8px; overflow-y: auto; }
 .model-group { border: 1px solid var(--border); border-radius: 10px; background: var(--bg-sunken); }
@@ -207,13 +214,14 @@ watch(
   border-bottom: 1.5px solid var(--muted); transform: rotate(45deg); transition: transform .16s ease;
 }
 .model-group.collapsed .group-chevron { transform: rotate(-45deg); }
-.group-title { min-width: 0; flex: 1; color: var(--fg-strong); font-size: 12px; font-weight: 600; }
+.group-title { min-width: 0; flex: 1; color: var(--fg-strong); font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .group-meta { color: var(--muted-2); font-size: 10px; }
 .current-label { flex: none; color: var(--accent); font-size: 10px; }
 .model-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0 8px 8px; list-style: none; }
 .model-list button {
   width: 100%; display: flex; align-items: center; gap: 8px; padding: 8px 10px;
   border: 1px solid var(--border); border-radius: 8px; background: var(--card-bg); color: var(--fg); text-align: left;
+  white-space: normal;
 }
 .model-list button:hover:not(:disabled) { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
 .model-list button.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }

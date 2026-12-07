@@ -256,6 +256,7 @@ function startResize(e) {
   document.body.classList.add('panel-dragging')
   window.addEventListener('pointermove', onResizeMove)
   window.addEventListener('pointerup', stopResize, { once: true })
+  window.addEventListener('pointercancel', stopResize, { once: true })
 }
 function onResizeMove(e) {
   if (!dragState) return
@@ -271,11 +272,15 @@ function stopResize() {
   dragState = null
   document.body.classList.remove('panel-dragging')
   window.removeEventListener('pointermove', onResizeMove)
+  window.removeEventListener('pointerup', stopResize)
+  window.removeEventListener('pointercancel', stopResize)
   try { localStorage.setItem(INSPECTOR_KEY, String(inspectorWidth.value)) } catch {}
 }
 onUnmounted(() => {
   if (dragFrame) cancelAnimationFrame(dragFrame)
   window.removeEventListener('pointermove', onResizeMove)
+  window.removeEventListener('pointerup', stopResize)
+  window.removeEventListener('pointercancel', stopResize)
   document.body.classList.remove('panel-dragging')
 })
 
@@ -1008,7 +1013,7 @@ const gridStyle = computed(() => ({
 .proxy-inspector-placeholder strong { color: var(--fg); font-size: 13px; }
 .proxy-inspector-placeholder p { margin: 0; font-size: 12px; line-height: 1.55; }
 
-@media (max-width: 980px) {
+@container (max-width: 980px) {
   .proxy-traffic.has-history { grid-template-columns: var(--rail-w) minmax(0, 1fr) 0 0; }
   .proxy-resize-handle { display: none; }
   .proxy-inspector-slot {

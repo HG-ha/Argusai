@@ -1,34 +1,50 @@
 <script setup>
-import { computed, nextTick, onErrorCaptured, onMounted, onUnmounted, ref, watch } from 'vue'
-import { darkTheme, lightTheme } from 'naive-ui'
+import { computed, defineAsyncComponent, nextTick, onErrorCaptured, onMounted, onUnmounted, ref, watch } from 'vue'
+import {
+  darkTheme,
+  lightTheme,
+  zhCN, dateZhCN,
+  zhTW, dateZhTW,
+  enUS, dateEnUS,
+  jaJP, dateJaJP,
+  koKR, dateKoKR,
+  deDE, dateDeDE,
+  esAR, dateEsAR,
+  frFR, dateFrFR,
+  ptBR, datePtBR,
+  ruRU, dateRuRU,
+} from 'naive-ui'
 import { route, navigate } from '../router.js'
-import { toast, showToast, state } from '../state.js'
-import { t } from '../i18n.js'
+import { ASSISTANT_DOCKED_KEY, formatShortcut, toast, showToast, state } from '../state.js'
+import { i18n, t } from '../i18n.js'
+import { isImeKeydown } from '../ime.js'
 import LocaleSelect from './LocaleSelect.vue'
 import { theme } from '../theme.js'
 import { api } from '../api.js'
 import Sidebar from './Sidebar.vue'
 import TaskList from './TaskList.vue'
-import TaskDetail from './TaskDetail.vue'
-import ProxyPanel from './ProxyPanel.vue'
-import BrowserPanel from './BrowserPanel.vue'
-import TeamPanel from './TeamPanel.vue'
-import McpPanel from './McpPanel.vue'
-import AgentRuntimesPanel from './AgentRuntimesPanel.vue'
-import ChannelsPanel from './ChannelsPanel.vue'
-import SettingsPanel from './SettingsPanel.vue'
-import AboutPanel from './AboutPanel.vue'
 import AssistantPanel from './AssistantPanel.vue'
-import AssistantSessionsPanel from './AssistantSessionsPanel.vue'
-import KnowledgePanel from './KnowledgePanel.vue'
-import UserTodosPanel from './UserTodosPanel.vue'
-import CronPanel from './CronPanel.vue'
 import MediaPreview from './MediaPreview.vue'
 import SandboxExplainPopover from './SandboxExplainPopover.vue'
 import { useSandboxExplain } from '../composables/useSandboxExplain.js'
-import ReversePanel from './ReversePanel.vue'
 import SandboxPanel from './SandboxPanel.vue'
 import WorkbenchTooltipHost from './workbench/WorkbenchTooltipHost.vue'
+import WorkbenchCommandPalette from './workbench/WorkbenchCommandPalette.vue'
+
+const TaskDetail = defineAsyncComponent(() => import('./TaskDetail.vue'))
+const ProxyPanel = defineAsyncComponent(() => import('./ProxyPanel.vue'))
+const BrowserPanel = defineAsyncComponent(() => import('./BrowserPanel.vue'))
+const TeamPanel = defineAsyncComponent(() => import('./TeamPanel.vue'))
+const McpPanel = defineAsyncComponent(() => import('./McpPanel.vue'))
+const AgentRuntimesPanel = defineAsyncComponent(() => import('./AgentRuntimesPanel.vue'))
+const ChannelsPanel = defineAsyncComponent(() => import('./ChannelsPanel.vue'))
+const SettingsPanel = defineAsyncComponent(() => import('./SettingsPanel.vue'))
+const AboutPanel = defineAsyncComponent(() => import('./AboutPanel.vue'))
+const AssistantSessionsPanel = defineAsyncComponent(() => import('./AssistantSessionsPanel.vue'))
+const KnowledgePanel = defineAsyncComponent(() => import('./KnowledgePanel.vue'))
+const UserTodosPanel = defineAsyncComponent(() => import('./UserTodosPanel.vue'))
+const CronPanel = defineAsyncComponent(() => import('./CronPanel.vue'))
+const ReversePanel = defineAsyncComponent(() => import('./ReversePanel.vue'))
 import { useAssistantTabs } from '../composables/useAssistantTabs.js'
 import { useSandboxBrowser } from '../composables/useSandboxBrowser.js'
 import { useUiContextPublisher } from '../composables/useUiContextPublisher.js'
@@ -64,6 +80,8 @@ const currentView = computed(() => {
 })
 
 const showAssistant = ref(false)
+const showCommandPalette = ref(false)
+const assistantMaximized = ref(false)
 const showOnboarding = ref(false)
 const onboardingStepIndex = ref(0)
 const onboardingDialogEl = ref(null)
@@ -272,6 +290,23 @@ onErrorCaptured((err, instance, info) => {
   return false
 })
 
+const effectiveAssistantDocked = computed(() =>
+  Boolean(showAssistant.value && state.assistantDocked && !assistantMaximized.value && !pairedWorkspace.value),
+)
+
+const shellDockStyle = computed(() =>
+  effectiveAssistantDocked.value
+    ? { '--assistant-dock-width': `${Math.max(360, Number(state.assistantDockWidth) || 440)}px` }
+    : {},
+)
+
+function toggleAssistantDock() {
+  state.assistantDocked = !state.assistantDocked
+  try {
+    localStorage.setItem(ASSISTANT_DOCKED_KEY, state.assistantDocked ? '1' : '0')
+  } catch (_) {}
+  if (!showAssistant.value) showAssistant.value = true
+}
 // If the sandbox workspace is open but empty for the old session, switch it to
 // match the conversation the user just focused (tab switch / history session).
 watch(
@@ -633,7 +668,7 @@ function onBeforeUnloadPersistGeometry() {
 function handleOpenAssistantSessionEvent(ev) {
   const sessionId = String(ev?.detail?.sessionId || '').trim()
   if (!sessionId) return
-  const tab = openTab({ sessionId, name: '加载中...' })
+  const tab = openTab({ sessionId, name: t('common.loading') })
   if (!tab) {
     showToast(t('assistant.tabMaxReached', { n: MAX_TABS }), 'info')
     return
@@ -688,11 +723,21 @@ watch(showAssistant, scheduleAttentionStatePublish)
 watch(() => activeTab.value?.sessionId, scheduleAttentionStatePublish)
 watch(() => tabs.map(tab => tab.sessionId), scheduleAttentionStatePublish)
 
+function onAppGlobalKeydown(e) {
+  if (isImeKeydown(e)) return
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) {
+    if (showOnboarding.value || document.querySelector('.n-dialog')) return
+    e.preventDefault()
+    showCommandPalette.value = !showCommandPalette.value
+  }
+}
+
 onMounted(() => {
   startUpdateMonitor()
   // The native launcher starts this probe before WebView boot. Calling the
   // idempotent ensure endpoint here also covers dev/Vite and embedded hosts.
   api.ensureMcpStartupProbe().catch(() => {})
+  window.addEventListener('keydown', onAppGlobalKeydown)
   window.addEventListener('argusai:open-assistant', handleOpenAssistantEvent)
   window.addEventListener('argusai:close-assistant', handleCloseAssistantEvent)
   window.addEventListener('argusai:open-assistant-session', handleOpenAssistantSessionEvent)
@@ -709,6 +754,7 @@ onMounted(() => {
 })
 onUnmounted(() => {
   stopUpdateMonitor()
+  window.removeEventListener('keydown', onAppGlobalKeydown)
   window.removeEventListener('argusai:open-assistant', handleOpenAssistantEvent)
   window.removeEventListener('argusai:close-assistant', handleCloseAssistantEvent)
   window.removeEventListener('argusai:open-assistant-session', handleOpenAssistantSessionEvent)
@@ -761,8 +807,8 @@ function startWindowResize(edge, e) {
     if (edge.includes('w')) { width = startW - dx; left = startLeft + dx }
     if (edge.includes('n')) { height = startH - dy; top = startTop + dy }
 
-    if (width < 1000) { if (edge.includes('w')) left -= 1000 - width; width = 1000 }
-    if (height < 680) { if (edge.includes('n')) top -= 680 - height; height = 680 }
+    if (width < 780) { if (edge.includes('w')) left -= 780 - width; width = 780 }
+    if (height < 600) { if (edge.includes('n')) top -= 600 - height; height = 600 }
 
     lastGeom = { left, top, width, height }
 
@@ -809,10 +855,36 @@ function startWindowResize(edge, e) {
 }
 
 const naiveTheme = computed(() => theme.effective === 'dark' ? darkTheme : lightTheme)
+const NAIVE_LOCALE_MAP = {
+  zh: { locale: zhCN, dateLocale: dateZhCN },
+  'zh-Hant': { locale: zhTW, dateLocale: dateZhTW },
+  en: { locale: enUS, dateLocale: dateEnUS },
+  ja: { locale: jaJP, dateLocale: dateJaJP },
+  ko: { locale: koKR, dateLocale: dateKoKR },
+  de: { locale: deDE, dateLocale: dateDeDE },
+  es: { locale: esAR, dateLocale: dateEsAR },
+  fr: { locale: frFR, dateLocale: dateFrFR },
+  pt: { locale: ptBR, dateLocale: datePtBR },
+  ru: { locale: ruRU, dateLocale: dateRuRU },
+}
+const naiveLocale = computed(() => NAIVE_LOCALE_MAP[i18n.locale] || NAIVE_LOCALE_MAP.en)
+const assistantShortcutLabel = computed(() => {
+  void state.platform
+  return formatShortcut('Mod+Shift+A')
+})
+const commandPaletteShortcutLabel = computed(() => {
+  void state.platform
+  return formatShortcut('Mod+K')
+})
 </script>
 
 <template>
-<n-config-provider :theme="naiveTheme" :theme-overrides="themeOverrides">
+<n-config-provider
+  :theme="naiveTheme"
+  :theme-overrides="themeOverrides"
+  :locale="naiveLocale.locale"
+  :date-locale="naiveLocale.dateLocale"
+>
  <n-message-provider>
  <n-dialog-provider>
   <template v-if="showCustomTitlebar && !nativeWindowControls">
@@ -824,6 +896,19 @@ const naiveTheme = computed(() => theme.effective === 'dark' ? darkTheme : light
       <div class="titlebar-spacer"></div>
     </div>
     <div class="titlebar-btns" @pointerdown.stop @dblclick.stop>
+      <button
+        type="button"
+        class="titlebar-cmd-btn"
+        :title="`${t('nav.commandPalette')} · ${commandPaletteShortcutLabel}`"
+        @click="showCommandPalette = true"
+      >
+        <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.4" />
+          <path d="m10.5 10.5 3.2 3.2" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+        </svg>
+        <span class="titlebar-cmd-label">{{ t('nav.commandPalette') }}</span>
+        <kbd class="titlebar-cmd-kbd">{{ commandPaletteShortcutLabel }}</kbd>
+      </button>
       <button class="titlebar-btn" @click="openOnboarding" :title="t('onboarding.reopenTitle')">
         <span class="titlebar-help">?</span>
       </button>
@@ -847,7 +932,9 @@ const naiveTheme = computed(() => theme.effective === 'dark' ? darkTheme : light
       'has-titlebar': showCustomTitlebar,
       'sidebar-collapsed': sidebarCollapsed,
       'sidebar-expanded': !sidebarCollapsed,
+      'assistant-docked': effectiveAssistantDocked,
     }"
+    :style="shellDockStyle"
   >
     <Sidebar />
     <main class="main">
@@ -867,6 +954,7 @@ const naiveTheme = computed(() => theme.effective === 'dark' ? darkTheme : light
       :page="assistantContext.route"
       :context="assistantContext"
       :avoid-titlebar="showCustomTitlebar"
+      :right-inset="effectiveAssistantDocked ? state.assistantDockWidth : 0"
       @reference-file="onSandboxReferenceFile"
     />
   </div>
@@ -881,7 +969,7 @@ const naiveTheme = computed(() => theme.effective === 'dark' ? darkTheme : light
       'context-compact': true,
     }"
     :style="assistantFabStyle"
-    :title="`${t('assistant.title')} · Ctrl+Shift+A`"
+    :title="`${t('assistant.title')} · ${assistantShortcutLabel}`"
     @pointerdown="startAssistantFabDrag"
     @dragover="onAssistantFabDragOver"
     @drop="onAssistantFabDrop"
@@ -906,11 +994,19 @@ const naiveTheme = computed(() => theme.effective === 'dark' ? darkTheme : light
     @close="closeAssistant"
     @open="handleOpenAssistantEvent"
     @toggle="toggleAssistant"
+    @maximized-change="assistantMaximized = $event"
   />
   <MediaPreview />
   <SandboxExplainPopover
     :session-id="sandboxSessionId"
     @send-to-assistant="onExplainSendToAssistant"
+  />
+  <WorkbenchCommandPalette
+    :open="showCommandPalette"
+    :assistant-open="showAssistant"
+    @close="showCommandPalette = false"
+    @toggle-assistant="toggleAssistant"
+    @toggle-dock="toggleAssistantDock"
   />
   <WorkbenchTooltipHost />
   <div v-if="showOnboarding" class="onboarding-overlay" @click.self="closeOnboarding()">
@@ -1067,6 +1163,39 @@ const naiveTheme = computed(() => theme.effective === 'dark' ? darkTheme : light
   font-size: 11px;
   font-weight: 700;
   line-height: 1;
+}
+.titlebar-cmd-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  margin-right: 4px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--panel-2) 72%, transparent);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  -webkit-app-region: no-drag;
+}
+.titlebar-cmd-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--panel-hover);
+  color: var(--fg);
+  transform: none;
+}
+.titlebar-cmd-kbd {
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  font: 600 9.5px/1.2 var(--mono);
+  color: var(--muted-2);
+}
+@media (max-width: 820px) {
+  .titlebar-cmd-label { display: none; }
 }
 
 .onboarding-overlay {

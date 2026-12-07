@@ -232,9 +232,9 @@ function openConversation(sessionId = selectedId.value) {
   const session = sessions.value.find(item => item.id === sessionId)
   const tab = sessionId
     ? openTab({ sessionId, name: session?.name || t('assistantCenter.defaultConversationName') })
-    : openTab({ name: '新会话' })
+    : openTab({ name: t('assistantCenter.defaultConversationName') })
   if (!tab) {
-    showToast(t('assistantCenter.tabLimitReached'), 'warning')
+    showToast(t('assistantCenter.tabLimitReached'), 'warn')
     return
   }
   setActiveTab(tab.sessionId)
@@ -432,7 +432,7 @@ onUnmounted(() => {
               </span>
               <span v-if="session.note" class="assistant-session-note" :title="session.note">{{ session.note }}</span>
               <span class="assistant-session-meta">
-                <span class="session-origin">{{ typeLabel(session) }} · {{ session.runtime_id || 'argusai-native' }} · {{ originLabel(session.origin) }}</span>
+                <span class="session-origin">{{ typeLabel(session) }}<template v-if="session.runtime_id && session.runtime_id !== 'argusai-native'"> · {{ session.runtime_id }}</template> · {{ originLabel(session.origin) }}</span>
                 <span>{{ t('assistantCenter.messageCount', { count: session.msg_count || 0 }) }}</span>
                 <span>{{ formatTime(session.updated_at) }}</span>
                 <span v-if="session.sandbox?.exists">{{ t('assistantCenter.sandboxFileCount', { count: session.sandbox.file_count || 0 }) }}</span>
@@ -518,7 +518,7 @@ onUnmounted(() => {
                 </p>
                 <p v-else>{{ t('assistantCenter.noSandboxFiles') }}</p>
               </div>
-              <button type="button" class="ghost sm" @click="browseSandbox">{{ t('assistantCenter.open') }}</button>
+              <button type="button" class="ghost sm" @click="browseSandbox()">{{ t('assistantCenter.open') }}</button>
             </div>
             <div v-if="sandbox?.root_items?.length" class="assistant-sandbox-items">
               <div v-for="item in sandbox.root_items.slice(0, 8)" :key="item.relative_path || item.path || item.name" class="assistant-sandbox-item">
@@ -651,6 +651,8 @@ onUnmounted(() => {
 }
 .assistant-center-list :deep(.list-pager) {
   flex: 0 0 auto;
+  padding: 10px 12px;
+  margin-top: 0;
   border-top: 1px solid var(--border);
   background: var(--card-bg);
 }

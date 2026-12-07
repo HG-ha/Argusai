@@ -2,6 +2,8 @@
 import { computed, onMounted, onUnmounted, ref, watch, nextTick } from 'vue'
 import { api } from '../api.js'
 import { t } from '../i18n.js'
+import { isImeKeydown } from '../ime.js'
+import { showToast } from '../state.js'
 import { normalizeSelectionReference } from '../assistantProtocol.js'
 import { useMediaPreview } from '../composables/useMediaPreview.js'
 import { useSandboxExplain } from '../composables/useSandboxExplain.js'
@@ -369,8 +371,10 @@ function referenceCurrentTextSelection() {
 async function copyTextSelection() {
   const text = String(previewSelection.value?.text || window.getSelection?.()?.toString() || '').trim()
   if (!text) return
+  let copied = false
   try {
     await navigator.clipboard.writeText(text)
+    copied = true
   } catch (_) {
     try {
       const ta = document.createElement('textarea')
@@ -380,12 +384,13 @@ async function copyTextSelection() {
       ta.style.left = '-9999px'
       document.body.appendChild(ta)
       ta.select()
-      document.execCommand('copy')
+      copied = document.execCommand('copy')
       document.body.removeChild(ta)
     } catch (err) {
       console.warn('copy selection failed', err)
     }
   }
+  if (copied) showToast(t('toast.copied'), 'ok')
   hideSelectionAnchor()
 }
 
@@ -488,13 +493,17 @@ function trapPreviewFocus(e) {
 }
 
 function onKeydown(e) {
-  if (!state.open) return
+  if (!state.open || isImeKeydown(e)) return
   trapPreviewFocus(e)
   if (e.key === 'Escape') {
     if (editingImage.value) cancelEditing()
     else closePreview()
+    return
   }
-  if (e.key === '0' && item.value.kind === 'image') resetImageTransform()
+  const tag = e.target?.tagName
+  if (e.key === '0' && item.value.kind === 'image' && !editingImage.value && !['INPUT', 'TEXTAREA', 'SELECT'].includes(tag)) {
+    resetImageTransform()
+  }
 }
 
 async function imageSourceForExport() {
@@ -618,6 +627,7 @@ async function copyImageToClipboard() {
       throw new Error(t('mediaPreview.clipboardUnsupported'))
     }
     await navigator.clipboard.write([new ClipboardItem({ [blob.type || 'image/png']: blob })])
+    showToast(t('toast.copied'), 'ok')
   } catch (e) {
     state.error = String(e?.message || e)
   } finally {
@@ -644,7 +654,10 @@ async function saveImage(mode) {
 
 async function copyReference() {
   const text = item.value.path || item.value.url || item.value.content || ''
-  if (text) await navigator.clipboard?.writeText(text)
+  if (text) {
+    await navigator.clipboard?.writeText(text)
+    showToast(t('toast.copied'), 'ok')
+  }
 }
 
 // Tell the assistant input "the user is pointing at THIS image". Unlike

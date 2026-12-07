@@ -87,8 +87,11 @@ async function resolve(p, action) {
       if (e.body_is_text) edits.body_text = e.body_text
     }
     const r = await api.call('resolve_proxy_breakpoint', p.id, action, edits || {})
-    if (r && r.ok === false) showToast(r.error || 'failed', 'error')
-    delete edited[p.id]
+    if (r && r.ok === false) {
+      showToast(r.error || t('common.failed', null, 'Failed'), 'error')
+    } else {
+      delete edited[p.id]
+    }
     loadPaused()
   } catch (e) {
     showToast(String(e?.message || e), 'error')
@@ -116,9 +119,9 @@ onUnmounted(() => { destroyed = true })
       </label>
       <span class="bp-hint">{{ t('proxy.breakpoint.hint') }}</span>
       <template v-if="cfg.enabled">
-        <input v-model="cfg.url_contains" class="bp-filter" :placeholder="t('proxy.breakpoint.urlContains')" @change="applyConfig" />
-        <input v-model="cfg.host_contains" class="bp-filter" :placeholder="t('proxy.breakpoint.hostContains')" @change="applyConfig" />
-        <input v-model="cfg.methods" class="bp-filter" :placeholder="t('proxy.breakpoint.methods')" @change="applyConfig" />
+        <input v-model="cfg.url_contains" class="bp-filter" :placeholder="t('proxy.breakpoint.urlContains')" @change="applyConfig" @keydown.enter.prevent="applyConfig" />
+        <input v-model="cfg.host_contains" class="bp-filter" :placeholder="t('proxy.breakpoint.hostContains')" @change="applyConfig" @keydown.enter.prevent="applyConfig" />
+        <input v-model="cfg.methods" class="bp-filter" :placeholder="t('proxy.breakpoint.methods')" @change="applyConfig" @keydown.enter.prevent="applyConfig" />
       </template>
     </div>
 
@@ -152,7 +155,7 @@ onUnmounted(() => { destroyed = true })
 .bp-toggle { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--fg); cursor: pointer; }
 .bp-hint { color: var(--muted); }
 .bp-filter { height: 26px; padding: 0 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--input-bg, var(--panel-2)); color: var(--fg); font-size: 12px; max-width: 160px; }
-.bp-held { margin-top: 10px; border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border)); border-radius: 10px; background: color-mix(in srgb, var(--warn) 7%, transparent); padding: 10px; }
+.bp-held { margin-top: 10px; max-height: min(36vh, 300px); overflow-y: auto; border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border)); border-radius: 10px; background: color-mix(in srgb, var(--warn) 7%, transparent); padding: 10px; }
 .bp-held-head { font-size: 12px; font-weight: 700; color: var(--warn); margin-bottom: 8px; }
 .bp-card { border: 1px solid var(--border); border-radius: 9px; background: var(--card-bg, var(--panel)); padding: 9px; margin-top: 8px; }
 .bp-row { display: flex; gap: 6px; }

@@ -620,26 +620,15 @@ function disabledReason(job) {
   return job.disabled_reason
 }
 
-function onKeydown(event) {
-  if (event.key !== 'Escape') return
-  if (runsJobId.value) {
-    closeRuns()
-    return
-  }
-  if (showForm.value && !saving.value) resetForm()
-}
-
 onMounted(() => {
   reload()
   refreshTimer = window.setInterval(() => {
     if (document.visibilityState === 'hidden') return
     reload(true)
   }, 15000)
-  window.addEventListener('keydown', onKeydown)
 })
 onUnmounted(() => {
   if (refreshTimer) window.clearInterval(refreshTimer)
-  window.removeEventListener('keydown', onKeydown)
 })
 </script>
 
@@ -729,7 +718,7 @@ onUnmounted(() => {
                     <circle cx="2" cy="2" r="1.6" /><circle cx="8" cy="2" r="1.6" /><circle cx="14" cy="2" r="1.6" />
                   </svg>
                 </summary>
-                <div class="cron-more-menu" role="menu">
+                <div class="cron-more-menu" role="menu" @click="$event.currentTarget.closest('details')?.removeAttribute('open')">
                   <button type="button" role="menuitem" @click="editJob(job)">{{ t('cron.editJob') }}</button>
                   <button type="button" role="menuitem" class="danger" @click="removeJob(job)">
                     {{ t('common.delete') }}
@@ -1112,11 +1101,11 @@ onUnmounted(() => {
 .modal-close-btn:hover { background: var(--panel-hover); color: var(--fg); }
 .cron-runs-search {
   display: flex; align-items: center; gap: 10px; flex: 0 0 auto;
-  padding: 10px 20px; border-bottom: 1px solid var(--border); background: var(--panel-2);
+  padding: 0 0 12px; border-bottom: 1px solid var(--border);
 }
 .cron-runs-search-input { min-width: 0; flex: 1 1 auto; }
 .cron-runs-count { flex: 0 0 auto; color: var(--muted); font-size: 10px; }
-.cron-runs-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px 20px 16px; }
+.cron-runs-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px 0 4px; }
 .cron-runs-empty :deep(.page-empty) { padding: 28px 16px; }
 .cron-run-list { display: flex; flex-direction: column; gap: 6px; }
 .cron-run-item {
@@ -1157,7 +1146,7 @@ onUnmounted(() => {
   background: transparent; color: var(--muted);
 }
 .cron-form-body {
-  min-height: 0; flex: 1 1 auto; overflow-y: auto; padding: 16px 20px;
+  min-height: 0; flex: 1 1 auto; overflow-y: auto; padding: 2px 0 4px;
 }
 .cron-form-body .row { margin-bottom: 12px; }
 .cron-form-body .row > label,

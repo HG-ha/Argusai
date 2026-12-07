@@ -402,7 +402,7 @@ onMounted(reload)
             <button v-else class="ghost sm" type="button" @click.stop="setStatus(item, 'pending')">{{ t('userTodos.reopen') }}</button>
             <details class="todo-more" @click.stop>
               <summary :aria-label="t('userTodos.moreActions')">•••</summary>
-              <div class="todo-more-menu">
+              <div class="todo-more-menu" @click="$event.currentTarget.closest('details')?.removeAttribute('open')">
                 <button v-if="item.status === 'pending'" type="button" @click="setStatus(item, 'completed')">{{ t('userTodos.markComplete') }}</button>
                 <button type="button" @click="openEditModal(item)">{{ t('userTodos.edit') }}</button>
                 <button type="button" class="danger" @click="remove(item)">{{ t('common.delete') }}</button>
@@ -434,12 +434,34 @@ onMounted(reload)
   outline-offset: -2px;
 }
 .todo-item-main { min-width: 0; }
+.todo-item-main .t {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg-strong);
+  line-height: 1.4;
+  margin-bottom: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .todo-item-main .m {
   display: -webkit-box;
   overflow: hidden;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   white-space: pre-wrap;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.todo-item-main .meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--muted);
 }
 .todo-more {
   position: relative;
@@ -554,7 +576,7 @@ onMounted(reload)
     max-height: calc(100vh - var(--titlebar-h, 0px) - 12px);
     border-radius: 14px 14px 0 0;
   }
-  .todo-form-grid { grid-template-columns: 1fr; gap: 0; }
+  .todo-form-grid { grid-template-columns: 1fr; gap: 10px; }
   .todo-modal-actions { flex-wrap: wrap; }
   .todo-key-hint { flex-basis: 100%; }
   .todo-modal-actions .btn,

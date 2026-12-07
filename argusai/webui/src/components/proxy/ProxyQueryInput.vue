@@ -4,6 +4,7 @@
 // clickable cheat sheet.
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { t } from '../../i18n.js'
+import { isImeKeydown } from '../../ime.js'
 
 const props = defineProps({
   modelValue: { type: String, default: '' },
@@ -47,12 +48,20 @@ const caret = computed(() => {
 })
 
 function onKeydown(e) {
+  if (isImeKeydown(e)) return
   if (e.key === 'Enter') {
     e.preventDefault()
     emit('apply', props.modelValue)
   } else if (e.key === 'Escape') {
-    if (helpOpen.value) helpOpen.value = false
-    else if (props.modelValue) value.value = ''
+    if (helpOpen.value) {
+      e.preventDefault()
+      e.stopPropagation()
+      helpOpen.value = false
+    } else if (props.modelValue) {
+      e.preventDefault()
+      e.stopPropagation()
+      value.value = ''
+    }
   }
 }
 
@@ -244,7 +253,7 @@ defineExpose({ focus: () => inputEl.value?.focus() })
 .pq-error {
   display: grid;
   gap: 6px;
-  width: max(100%, 360px);
+  width: min(420px, 100%);
   padding: 9px 11px;
   border-color: color-mix(in srgb, var(--err) 45%, var(--border));
   color: var(--err);
@@ -263,8 +272,8 @@ defineExpose({ focus: () => inputEl.value?.focus() })
   text-decoration: underline wavy var(--err);
 }
 .pq-help {
-  width: min(720px, calc(100vw - 48px));
-  max-height: min(70vh, 560px);
+  width: min(720px, 100%);
+  max-height: min(56vh, 460px);
   overflow-y: auto;
   padding: 14px 16px 12px;
   color: var(--fg);
@@ -275,6 +284,9 @@ defineExpose({ focus: () => inputEl.value?.focus() })
   display: grid;
   grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
   gap: 18px;
+}
+@container (max-width: 680px) {
+  .pq-help-grid { grid-template-columns: 1fr; gap: 12px; }
 }
 .pq-help h4 {
   margin: 0 0 7px;
@@ -320,6 +332,7 @@ defineExpose({ focus: () => inputEl.value?.focus() })
   border-radius: 7px;
   background: transparent;
   text-align: left;
+  white-space: normal;
 }
 .pq-example + .pq-example { margin-top: 2px; }
 .pq-example:hover { background: var(--panel-hover); }

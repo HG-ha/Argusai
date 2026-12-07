@@ -72,7 +72,7 @@ function bytes(value) {
 }
 async function openRelease() {
   const url = update.release_url
-  if (url && /^https:\/\/github\.com\/HG-ha\/Argusai\/releases\/tag\/v[0-9]/.test(url)) {
+  if (url && /^https:\/\/github\.com\/HG-ha\/Argusai\/releases(?:\/tag\/v[0-9][^\s?#]*)?\/?$/i.test(url)) {
     try { await api.openExternalUrl(url) } catch (_) {}
   }
 }

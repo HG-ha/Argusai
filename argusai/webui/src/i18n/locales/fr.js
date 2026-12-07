@@ -1456,7 +1456,7 @@ export default {
     "notes": "Notes",
     "openPreset": "Ouvrir",
     "optional": "Facultatif",
-    "presetsReadyHint": "OpenCode, Cursor, Codex, Claude Code, CodeBuddy, TRAE, Qoder et Kimi figurent déjà dans la liste. Ouvrez un préréglage ci-dessous pour l’activer ou le tester.",
+    "presetsReadyHint": "OpenCode, Cursor, Codex, Claude Code, Antigravity, CodeBuddy, TRAE, Qoder et Kimi figurent déjà dans la liste. Ouvrez un préréglage ci-dessous pour l’activer ou le tester.",
     "presetsReadyTitle": "Les Agents courants sont intégrés — ne les ajoutez pas à nouveau",
     "removeHint": "Les préréglages intégrés peuvent être désactivés ; les entrées personnalisées peuvent être supprimées.",
     "removeTitle": "Supprimer le runtime personnalisé",

@@ -16,6 +16,7 @@ import pytest
 REPO = Path(__file__).resolve().parents[2]
 WEBUI = REPO / "argusai" / "webui"
 COMPONENT = WEBUI / "src" / "components" / "TeamPanel.vue"
+IME = WEBUI / "src" / "ime.js"
 VUE = WEBUI / "node_modules" / "vue" / "index.mjs"
 NODE = shutil.which("node")
 
@@ -79,6 +80,7 @@ const services = {
   useConfirm: () => async () => true,
   useLiveChannel: () => {},
   useSandboxBrowser: () => ({}),
+  isImeKeydown,
   requestAnimationFrame: callback => callback(),
   setTimeout: callback => callback(),
 };
@@ -343,6 +345,16 @@ assert.ok(refreshCalls().some(call =>
 ui.steerDraft.value = '正在输入中文';
 ui.onComposerKeydown({ key: 'Enter', isComposing: true, keyCode: 13, preventDefault() {} });
 ui.onComposerKeydown({ key: 'Enter', isComposing: false, keyCode: 229, preventDefault() {} });
+let clock = 100;
+const tracker = createImeTracker({ now: () => clock });
+const target = {};
+tracker.onCompositionStart({ target });
+clock = 120;
+tracker.onCompositionEnd({ target });
+clock = 123;
+const wkTrailingEnter = { key: 'Enter', isComposing: false, keyCode: 13, target, preventDefault() {} };
+tracker.onKeydown(wkTrailingEnter);
+ui.onComposerKeydown(wkTrailingEnter);
 assert.equal(sendCalls().length, 0);
 assert.equal(ui.steerDraft.value, '正在输入中文');
 """,
@@ -356,6 +368,7 @@ def test_team_composer(scenario: str) -> None:
         "import assert from 'node:assert/strict';\n"
         "import { readFileSync } from 'node:fs';\n"
         f"import {{ ref, computed, nextTick }} from {json.dumps(VUE.resolve().as_uri())};\n"
+        f"import {{ createImeTracker, isImeKeydown }} from {json.dumps(IME.resolve().as_uri())};\n"
         f"const componentFile = new URL({json.dumps(COMPONENT.resolve().as_uri())});\n"
         + HARNESS
         + "\n"

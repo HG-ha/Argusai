@@ -317,6 +317,7 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
                 <textarea
                   id="scan-headers"
                   v-model="form.headers"
+                  class="mono"
                   rows="3"
                   :aria-invalid="form.headers.trim() && !parsedHeaders.ok ? 'true' : 'false'"
                   :placeholder="t('newScan.headersPlaceholder')"
@@ -370,7 +371,7 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
               </div>
               <div class="field field-spaced">
                 <label for="scan-paths">{{ t('newScan.pathsLabel') }}</label>
-                <textarea id="scan-paths" v-model="form.paths" rows="3" :placeholder="t('newScan.pathsPlaceholder')"></textarea>
+                <textarea id="scan-paths" v-model="form.paths" class="mono" rows="3" :placeholder="t('newScan.pathsPlaceholder')"></textarea>
               </div>
             </fieldset>
           </div>
@@ -457,8 +458,8 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
 
             <div class="launch-summary" :aria-label="t('newScan.launchSummaryAria')">
               <div><span>{{ t('newScan.summaryChecks') }}</span><strong>{{ selectedChecksCount }} / {{ totalChecksCount }}</strong></div>
-              <div><span>{{ t('newScan.summaryActive') }}</span><strong>{{ t('newScan.headerCount', { n: selectedActiveCount }) }}</strong></div>
-              <div><span>{{ t('newScan.summaryBrowser') }}</span><strong>{{ t('newScan.headerCount', { n: selectedBrowserCount }) }}</strong></div>
+              <div><span>{{ t('newScan.summaryActive') }}</span><strong>{{ t('newScan.checkCount', { n: selectedActiveCount }) }}</strong></div>
+              <div><span>{{ t('newScan.summaryBrowser') }}</span><strong>{{ t('newScan.checkCount', { n: selectedBrowserCount }) }}</strong></div>
               <div><span>{{ t('newScan.summaryScope') }}</span><strong class="mono">{{ scopeSummary }}</strong></div>
               <div><span>{{ t('newScan.summaryHeaders') }}</span><strong>{{ parsedHeaders.ok ? t('newScan.headerCount', { n: parsedHeaders.count }) : t('newScan.headersInvalidShort') }}</strong></div>
               <div><span>{{ t('newScan.summaryAi') }}</span><strong>{{ aiRouteSummary }}</strong></div>

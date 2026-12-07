@@ -308,8 +308,8 @@ onUnmounted(() => {
               tabindex="0"
               :aria-label="t('tasks.openAria', { name: task.name || task.target_url || task.id })"
               @click="openDetail(task.id)"
-              @keydown.enter.prevent="openDetail(task.id)"
-              @keydown.space.prevent="openDetail(task.id)"
+              @keydown.enter.self.prevent="openDetail(task.id)"
+              @keydown.space.self.prevent="openDetail(task.id)"
             >
               <span class="task-copy">
                 <span class="name">{{ task.name || task.target_url || task.id }}</span>

@@ -89,11 +89,13 @@ function changeOp(idx, op) {
   if (form.actions[idx]?.op !== op) form.actions.splice(idx, 1, newAction(op))
 }
 function scHeadersText(action) {
+  if (typeof action._headersText === 'string') return action._headersText
   return Object.entries(action.headers || {}).map(([k, v]) => `${k}: ${v}`).join('\n')
 }
 function setScHeaders(action, text) {
+  action._headersText = String(text ?? '')
   const headers = {}
-  for (const line of String(text || '').split('\n')) {
+  for (const line of action._headersText.split('\n')) {
     const idx = line.indexOf(':')
     if (idx > 0) headers[line.slice(0, idx).trim()] = line.slice(idx + 1).trim()
   }
@@ -260,7 +262,7 @@ async function save() {
 <style scoped>
 .rw-editor {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(380px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(380px, 100%), 1fr));
   gap: 16px 20px;
   align-items: start;
 }

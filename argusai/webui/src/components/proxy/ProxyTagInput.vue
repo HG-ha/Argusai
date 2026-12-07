@@ -1,5 +1,6 @@
 <script setup>
 import { ref } from 'vue'
+import { isImeKeydown } from '../../ime.js'
 
 const props = defineProps({
   modelValue: { type: Array, default: () => [] },
@@ -37,6 +38,7 @@ function remove(value) {
 }
 
 function onKeydown(e) {
+  if (isImeKeydown(e)) return
   if (e.key === 'Enter' || e.key === ',' || e.key === '，' || e.key === ' ') {
     if (draft.value.trim()) {
       e.preventDefault()

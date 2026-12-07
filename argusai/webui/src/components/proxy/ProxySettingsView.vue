@@ -167,7 +167,7 @@ function openCaDir() {
   min-height: 0;
   overflow-y: auto;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
   align-content: start;
   gap: 14px;
   padding: 2px 2px 16px;
@@ -289,7 +289,7 @@ function openCaDir() {
 }
 .proxy-scope-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
   gap: 16px;
 }
 .proxy-bypass-note {

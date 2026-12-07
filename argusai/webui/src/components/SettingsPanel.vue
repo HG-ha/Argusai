@@ -2,6 +2,7 @@
 import { ref, reactive, onMounted, onUnmounted, computed, watch } from 'vue'
 import { NInput, NInputNumber, NSelect, NButton, NSwitch, NSlider, NText, NSpace, NEmpty, NTag, NRadioGroup, NRadio, NAlert, NProgress } from 'naive-ui'
 import { t } from '../i18n.js'
+import { isImeKeydown } from '../ime.js'
 import { onLiveChannel } from '../livebus.js'
 import { api } from '../api.js'
 import { showToast, state } from '../state.js'
@@ -420,15 +421,23 @@ async function openDataRootMigrateModal() {
   }
 }
 
+const COPY_ONLY_BLOCKER_CODES = new Set(['dest_subdir_nonempty', 'insufficient_space'])
+const activeMigrateBlockers = computed(() => {
+  const blockers = migratePreview.value?.blockers || []
+  if (migrateMode.value === 'switch') {
+    return blockers.filter((b) => !COPY_ONLY_BLOCKER_CODES.has(b?.code || b))
+  }
+  return blockers
+})
+
 async function confirmDataRootMigrate() {
   if (!dataRootPending.value || migrateBusy.value) return
   const mode = migrateMode.value || 'copy'
+  if (activeMigrateBlockers.value.length) {
+    migrateError.value = migrateIssueText(activeMigrateBlockers.value[0])
+    return
+  }
   if (mode !== 'switch') {
-    const blockers = migratePreview.value?.blockers || []
-    if (blockers.length) {
-      migrateError.value = migrateIssueText(blockers[0])
-      return
-    }
     const conflicts = (migratePreview.value?.subdirs || []).filter((row) => row.conflict)
     if (conflicts.length) {
       migrateError.value = t('settings.storage.migrateDestConflict')
@@ -1531,9 +1540,10 @@ async function clearAuxiliaryApiKey(auxKey) {
   if (!endpoint || !String(endpoint.api_key || '').trim()) return
   const ok = await confirmDialog({
     title: t('settings.aiAuxiliaryClearKey'),
-    message: t('settings.aiAuxiliaryClearKeyConfirm'),
-    confirmText: t('settings.aiAuxiliaryClearKey'),
-    danger: true,
+    content: t('settings.aiAuxiliaryClearKeyConfirm'),
+    positiveText: t('settings.aiAuxiliaryClearKey'),
+    negativeText: t('common.cancel'),
+    type: 'warning',
   })
   if (!ok) return
   pendingAuxiliaryKeyClears.add(auxKey)
@@ -1546,9 +1556,10 @@ async function clearMineruApiKey() {
   if (!mineru || !String(mineru.api_key || '').trim()) return
   const ok = await confirmDialog({
     title: t('settings.documentParse.clearKey'),
-    message: t('settings.documentParse.clearKeyConfirm'),
-    confirmText: t('settings.documentParse.clearKey'),
-    danger: true,
+    content: t('settings.documentParse.clearKeyConfirm'),
+    positiveText: t('settings.documentParse.clearKey'),
+    negativeText: t('common.cancel'),
+    type: 'warning',
   })
   if (!ok) return
   pendingMineruKeyClear = true
@@ -2097,13 +2108,55 @@ function endpointTestSignature(endpoint) {
   })
 }
 
-const defaultShellOptions = computed(() => [
-  { label: t('settings.assistantDefaultShellAuto'), value: 'auto' },
-  { label: 'PowerShell', value: 'powershell' },
-  { label: 'pwsh', value: 'pwsh' },
-  { label: 'cmd', value: 'cmd' },
-  { label: 'bash', value: 'bash' },
-])
+const auditDomainsDraft = ref('')
+const auditDomainsFocused = ref(false)
+watch(
+  () => settings.user_habits?.audit_domains,
+  (list) => {
+    if (!auditDomainsFocused.value) {
+      auditDomainsDraft.value = (list || []).join('\n')
+    }
+  },
+  { immediate: true, deep: true },
+)
+function commitAuditDomainsDraft() {
+  auditDomainsFocused.value = false
+  const parsed = String(auditDomainsDraft.value || '')
+    .split(/[\n,，]+/)
+    .map(s => s.trim())
+    .filter(Boolean)
+  settings.user_habits.audit_domains = parsed
+  auditDomainsDraft.value = parsed.join('\n')
+}
+
+const defaultShellOptions = computed(() => {
+  const isWin = state.platform === 'win32'
+  const isMac = state.platform === 'darwin'
+  if (isMac) {
+    return [
+      { label: t('settings.assistantDefaultShellAuto'), value: 'auto' },
+      { label: 'zsh', value: 'zsh' },
+      { label: 'bash', value: 'bash' },
+      { label: 'pwsh', value: 'pwsh' },
+    ]
+  }
+  if (state.platform && !isWin) {
+    return [
+      { label: t('settings.assistantDefaultShellAuto'), value: 'auto' },
+      { label: 'bash', value: 'bash' },
+      { label: 'zsh', value: 'zsh' },
+      { label: 'pwsh', value: 'pwsh' },
+    ]
+  }
+  return [
+    { label: t('settings.assistantDefaultShellAuto'), value: 'auto' },
+    { label: 'PowerShell', value: 'powershell' },
+    { label: 'pwsh', value: 'pwsh' },
+    { label: 'cmd', value: 'cmd' },
+    { label: 'bash', value: 'bash' },
+    { label: 'zsh', value: 'zsh' },
+  ]
+})
 
 const assistantThinkingEffortOptions = computed(() => [
   { label: t('assistant.thinkingEffortAuto'), value: 'auto' },
@@ -2372,16 +2425,17 @@ function cronScheduleLabel(job) {
 }
 
 function onGlobalKeydown(ev) {
-  if (ev.key !== 'Escape') return
+  if (
+    ev.key !== 'Escape'
+    || ev.defaultPrevented
+    || isImeKeydown(ev)
+    || document.querySelector('.n-dialog, .n-popconfirm, .n-base-select-menu, .n-dropdown-menu, .list-dd-menu--portal, .locale-dd-menu')
+  ) {
+    return
+  }
   if (providerPickerOpen.value) {
     providerPickerOpen.value = false
-    return
   }
-  if (endpointEditorOpen.value) {
-    closeEndpointEditor()
-    return
-  }
-  if (migrateModalOpen.value && !migrateBusy.value) closeMigrateModal()
 }
 
 onMounted(() => {
@@ -3578,7 +3632,7 @@ watch(() => route.params.section, (section) => {
                 >
                   {{ t('settings.aiAuxiliaryDisabledHint') }}
                 </p>
-                <div class="auxiliary-fields">
+                <div v-if="settings.ai_auxiliary[auxKey].enabled" class="auxiliary-fields">
                   <div class="form-row">
                     <div class="form-col">
                       <label>{{ t('settings.aiEndpointName') }}</label>
@@ -4017,7 +4071,7 @@ watch(() => route.params.section, (section) => {
       <div class="settings-section-content">
         <div class="form-row"><div class="form-col-full"><label>{{ t('settings.control.speakingStyle') }}</label><NInput v-model:value="settings.user_habits.speaking_style" type="textarea" :autosize="{ minRows: 2, maxRows: 4 }" /></div></div>
         <div class="form-row"><div class="form-col-full"><label>{{ t('settings.control.taskFocus') }}</label><NInput v-model:value="settings.user_habits.task_focus" type="textarea" :autosize="{ minRows: 2, maxRows: 4 }" /></div></div>
-        <div class="form-row"><div class="form-col-full"><label>{{ t('settings.control.auditDomains') }}</label><NInput :value="(settings.user_habits.audit_domains||[]).join('\n')" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" @update:value="v => settings.user_habits.audit_domains = String(v||'').split(/[\n,]+/).map(s=>s.trim()).filter(Boolean)" /></div></div>
+        <div class="form-row"><div class="form-col-full"><label>{{ t('settings.control.auditDomains') }}</label><NInput v-model:value="auditDomainsDraft" type="textarea" :autosize="{ minRows: 2, maxRows: 5 }" @focus="auditDomainsFocused = true" @blur="commitAuditDomainsDraft" /></div></div>
         <div class="form-row"><div class="form-col"><label>{{ t('settings.control.riskPreference') }}</label><NInput v-model:value="settings.user_habits.risk_preference" /></div><div class="form-col"><label>{{ t('settings.control.outputFormat') }}</label><NInput v-model:value="settings.user_habits.output_format" /></div></div>
         <div class="form-row"><div class="form-col-full"><label>{{ t('settings.control.avoid') }}</label><NInput v-model:value="settings.user_habits.avoid" type="textarea" :autosize="{ minRows: 2, maxRows: 4 }" /></div></div>
         <div class="form-row"><div class="form-col-full"><label>{{ t('settings.control.notes') }}</label><NInput v-model:value="settings.user_habits.notes" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }" /></div></div>
@@ -4230,7 +4284,7 @@ watch(() => route.params.section, (section) => {
             <NButton size="small" @click="installPlaywrightChromium" :loading="installingBrowser" :disabled="installingBrowser">
               {{ t('settings.browserInstallChromium') }}
             </NButton>
-            <pre v-if="installLog" style="margin-top:8px;max-height:160px;overflow:auto;background:rgba(0,0,0,0.25);padding:6px;font-size:11px;border-radius:4px">{{ installLog }}</pre>
+            <pre v-if="installLog" class="mono" style="margin-top:8px;max-height:160px;overflow:auto;background:var(--bg-sunken);border:1px solid var(--border);padding:8px;font-size:11px;border-radius:6px">{{ installLog }}</pre>
           </div>
         </div>
       </section>
@@ -4543,12 +4597,12 @@ watch(() => route.params.section, (section) => {
           </div>
 
           <NAlert
-            v-if="(migratePreview?.blockers || []).length && migrateMode !== 'switch'"
+            v-if="activeMigrateBlockers.length"
             type="error"
             :bordered="false"
             style="margin-top: 10px"
           >
-            {{ migrateIssueText(migratePreview.blockers[0]) }}
+            {{ migrateIssueText(activeMigrateBlockers[0]) }}
           </NAlert>
           <NAlert
             v-else-if="(migratePreview?.warnings || []).length"
@@ -4566,7 +4620,7 @@ watch(() => route.params.section, (section) => {
         <template #footer>
           <div class="modal-actions">
           <NButton :disabled="migrateBusy" @click="closeMigrateModal">{{ t('common.cancel') }}</NButton>
-          <NButton type="primary" :loading="migrateBusy" @click="confirmDataRootMigrate">
+          <NButton type="primary" :loading="migrateBusy" :disabled="migrateBusy || activeMigrateBlockers.length > 0" @click="confirmDataRootMigrate">
             {{ t('settings.storage.migrateApply') }}
           </NButton>
           </div>
@@ -5698,7 +5752,7 @@ watch(() => route.params.section, (section) => {
   font-size: 11px; color: var(--muted);
   padding: 2px 8px; border-radius: 4px;
 }
-.logging-file-row:nth-child(odd) { background: rgba(255, 255, 255, 0.03); }
+.logging-file-row:nth-child(odd) { background: var(--panel-hover); }
 .logging-file-name { font-family: var(--mono-font, monospace); }
 .logging-file-size { white-space: nowrap; }
 .assistant-tool-actions {
@@ -5996,14 +6050,14 @@ watch(() => route.params.section, (section) => {
   opacity: 0.4;
   cursor: not-allowed;
 }
-.storage-migrate-modal .storage-migrate-paths {
+.storage-migrate-paths {
   display: flex;
   flex-direction: column;
   gap: 6px;
   margin: 10px 0 14px;
   font-size: 12px;
 }
-.storage-migrate-modal code {
+.storage-migrate-paths code {
   font-size: 11px;
   word-break: break-all;
 }
@@ -6043,7 +6097,7 @@ watch(() => route.params.section, (section) => {
   text-align: right;
   font-variant-numeric: tabular-nums;
 }
-.storage-migrate-modal .muted {
+.storage-migrate-paths .muted {
   color: var(--muted);
   margin-right: 6px;
 }

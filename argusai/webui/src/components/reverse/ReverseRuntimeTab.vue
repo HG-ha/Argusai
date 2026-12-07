@@ -115,9 +115,9 @@ watch(() => props.jobId, () => {
         </div>
         <dl>
           <dt>{{ t('reverse.runtime.targetType') }}</dt>
-          <dd><span class="rev-pill">{{ detail?.target_type || 'unknown' }}</span></dd>
+          <dd><span class="rev-pill">{{ detail?.target_type && detail.target_type !== 'unknown' ? t('reverse.targetType.' + detail.target_type, null, detail.target_type) : t('reverse.unknown') }}</span></dd>
           <dt>{{ t('reverse.runtime.platform') }}</dt>
-          <dd><span class="rev-pill">{{ detail?.platform || 'unknown' }}</span></dd>
+          <dd><span class="rev-pill">{{ detail?.platform && detail.platform !== 'unknown' ? detail.platform : t('reverse.unknown') }}</span></dd>
           <dt v-if="targetMeta.package">{{ t('reverse.runtime.package') }}</dt>
           <dd v-if="targetMeta.package"><code>{{ targetMeta.package }}</code></dd>
           <dt v-if="targetMeta.bundle_id">{{ t('reverse.runtime.bundleId') }}</dt>
@@ -150,7 +150,7 @@ watch(() => props.jobId, () => {
           </dd>
           <dt>{{ t('reverse.runtime.risk') }}</dt>
           <dd>
-            {{ risk.overall || 'unknown' }}
+            {{ risk.overall && risk.overall !== 'unknown' ? risk.overall : t('reverse.unknown') }}
             <span v-for="tag in (risk.tags || [])" :key="tag" class="rev-risk-tag">{{ tag }}</span>
           </dd>
         </dl>
@@ -295,7 +295,7 @@ watch(() => props.jobId, () => {
   font-size: 11.5px;
 }
 .rev-info-card dt { color: var(--muted, #888); }
-.rev-info-card dd { margin: 0; word-break: break-all; }
+.rev-info-card dd { margin: 0; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
 .rev-hash { font-size: 10px; }
 .rev-pill {
   display: inline-block;
