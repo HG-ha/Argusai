@@ -1263,12 +1263,17 @@ def _ensure_python_sitecustomize(root: Path) -> Path:
     thread can raise ``UnicodeDecodeError`` before the script can handle it.
     This sitecustomize keeps text-mode subprocess calls lossy-but-alive by
     defaulting missing ``errors`` to ``replace``.
+
+    It also embeds the transparent outbound-proxy socket/DNS hook (dormant
+    unless ``ARGUSAI_OUTBOUND_PROXY_HOST`` and ``ARGUSAI_OUTBOUND_PROXY_PORT``
+    are set in the child environment).
     """
+    from argusai.core.infra.shell_proxy_inject import PYTHON_PROXY_SITECUSTOMIZE_SNIPPET
+
     site_dir = root / ".python-sitecustomize"
     site_dir.mkdir(parents=True, exist_ok=True)
     patch = site_dir / "sitecustomize.py"
-    patch.write_text(
-        """\
+    base_patch = """\
 from __future__ import annotations
 
 import subprocess as _subprocess
@@ -1285,10 +1290,10 @@ def _argusai_popen_init(self, *args, **kwargs):
 
 if getattr(_subprocess.Popen.__init__, "__name__", "") != "_argusai_popen_init":
     _subprocess.Popen.__init__ = _argusai_popen_init
-""",
-        encoding="utf-8",
-        newline="\n",
-    )
+"""
+    full_patch = base_patch + "\n" + PYTHON_PROXY_SITECUSTOMIZE_SNIPPET
+    if not patch.exists() or patch.read_text(encoding="utf-8", errors="replace") != full_patch:
+        patch.write_text(full_patch, encoding="utf-8", newline="\n")
     return site_dir
 
 
@@ -1964,15 +1969,35 @@ async def _run_exec(
     output_dir = audit_root / TMP_DIR
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    # Transparent outbound proxy injection into child env + CLI shims + sitecustomize.
+    from argusai.core.infra.shell_proxy_inject import (
+        apply_shell_proxy_injection,
+        resolve_shim_python_executable,
+        wrap_argv_with_strict_net_sandbox,
+    )
+
+    py_for_shim = _vendored_python(audit_root) or resolve_shim_python_executable(audit_root)
+    injected_env, proxy_meta = apply_shell_proxy_injection(
+        env,
+        sandbox_root=audit_root,
+        python_executable=py_for_shim,
+    )
+    if proxy_meta.get("injected"):
+        child_env: dict[str, str] | None = _with_python_sitecustomize(audit_root, injected_env)
+        spawn_argv = wrap_argv_with_strict_net_sandbox(argv, proxy_meta)
+    else:
+        child_env = env
+        spawn_argv = argv
+
     if background:
         return await _run_exec_background(
-            argv,
+            spawn_argv,
             cwd,
             timeout,
             audit_root,
             event,
             meta,
-            env,
+            child_env,
             started=started,
             output_id=output_id,
             output_dir=output_dir,
@@ -1981,9 +2006,9 @@ async def _run_exec(
     stdin_fd = devnull_stdin_fd()
     try:
         proc = await asyncio.create_subprocess_exec(
-            *argv,
+            *spawn_argv,
             cwd=str(cwd),
-            env=env,
+            env=child_env,
             stdin=stdin_fd if stdin_fd is not None else asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,

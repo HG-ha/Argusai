@@ -254,6 +254,7 @@
   "Stop the installed host service.": "停止已安装的宿主服务。",
   "Tag (repeatable).": "标签（可重复）。",
   "Target URL (e.g. https://example.com).": "目标 URL，例如 https://example.com。",
+  "Target outbound proxy URL (http/https/socks5/socks5h), 'direct', or 'system'. Defaults to saved settings.": "目标测试出口代理地址（支持 http/https/socks5/socks5h、host:port:user:pass、'direct' 或 'system'），默认沿用已保存设置。",
   "Target URL.": "目标 URL。",
   "Target session id when --destination=session.": "使用 --destination=session 时的目标会话 ID。",
   "Task id under the configured tasks_dir.": "已配置的 tasks_dir 中的任务 ID。",

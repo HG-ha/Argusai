@@ -560,7 +560,9 @@ async def graphql_probe(
     if introspect:
         probes.append({"name": "introspection", "query": INTROSPECTION_QUERY})
     results = []
-    async with httpx.AsyncClient(timeout=max(1.0, min(float(timeout or 20), 60.0)), verify=False, follow_redirects=True) as client:
+    from argusai.core.infra.httpx_client import target_async_client
+
+    async with target_async_client(timeout=max(1.0, min(float(timeout or 20), 60.0)), verify=False, follow_redirects=True) as client:
         for probe in probes:
             started = time.time()
             try:
@@ -599,7 +601,9 @@ async def graphql_batch_probe(endpoint: str, *, scope: str | list[str] | None = 
         return {"ok": False, "error": f"target out of authorized scope: {endpoint}", "endpoint": endpoint}
     payload = [{"query": "query { __typename }"}, {"query": "query { __typename }"}]
     try:
-        async with httpx.AsyncClient(timeout=max(1.0, min(float(timeout or 20), 60.0)), verify=False, follow_redirects=True) as client:
+        from argusai.core.infra.httpx_client import target_async_client
+
+        async with target_async_client(timeout=max(1.0, min(float(timeout or 20), 60.0)), verify=False, follow_redirects=True) as client:
             resp = await client.post(endpoint, headers=headers or {}, json=payload)
     except Exception as exc:
         return {"ok": False, "endpoint": endpoint, "error": str(exc)}
@@ -640,7 +644,9 @@ def websocket_handshake_probe(url: str, *, scope: str | list[str] | None = None,
     raw = f"GET {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in request_headers.items()) + "\r\n"
     started = time.time()
     try:
-        sock = socket.create_connection((host, port), timeout=max(1.0, min(float(timeout or 10), 30.0)))
+        from argusai.core.infra.outbound_proxy import create_proxied_socket
+
+        sock = create_proxied_socket(host, port, timeout=max(1.0, min(float(timeout or 10), 30.0)))
         if parsed.scheme == "wss":
             ctx = ssl.create_default_context()
             sock = ctx.wrap_socket(sock, server_hostname=host)

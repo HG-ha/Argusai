@@ -26,6 +26,11 @@ from argusai.core.ai_thinking import DEFAULT_EFFORT, normalize_thinking_effort
 from argusai.core.agent_runtimes import normalize_agent_runtimes
 from argusai.core.assistant.tool_policy import DEFAULT_TOOL_ALWAYS_ALLOW, normalize_tool_always_allow
 from argusai.core.infra.logging_setup import LoggingSettings
+from argusai.core.infra.outbound_proxy import (
+    AIProxyConfig,
+    OutboundProxyConfig,
+    configure_runtime_proxies,
+)
 from argusai.core.security.mcp_provision import normalize_provenance
 from argusai.core.paths import (
     PathManager,
@@ -408,6 +413,8 @@ class AppSettings:
     # Active rewrite rules — turn the passive proxy into an active one, see
     # proxy_rewrite. Off unless the user (or a confirmed Agent action) adds one.
     proxy_rewrite_rules: list[dict[str, Any]] = field(default_factory=list)
+    outbound_proxy: OutboundProxyConfig = field(default_factory=OutboundProxyConfig)
+    ai_proxy: AIProxyConfig = field(default_factory=AIProxyConfig)
     data_root: str = field(default_factory=default_data_root)
     # How long entries linger in ``knowledge/_trash`` before the next app
     # start hard-deletes them. ``0`` = never auto-purge (keep forever).
@@ -558,6 +565,8 @@ class AppSettings:
                 "decrypt_rules": [dict(rule) for rule in self.proxy_decrypt_rules],
                 "rewrite_rules": [dict(rule) for rule in self.proxy_rewrite_rules],
             },
+            "outbound_proxy": self.outbound_proxy.to_dict(),
+            "ai_proxy": self.ai_proxy.to_dict(),
             "data_root": self.data_root,
             # Derived paths are included for inspection (e.g. the
             # frontend renders them read-only) but they are NOT a source
@@ -666,6 +675,8 @@ def _default_content() -> dict[str, Any]:
             "auxiliary": {"vision": {}, "asr": {}},
         },
         "proxy": {"host": "127.0.0.1", "port": 8866, "scope": []},
+        "outbound_proxy": OutboundProxyConfig().to_dict(),
+        "ai_proxy": AIProxyConfig().to_dict(),
         "data_root": default_data_root(),
         "kb_trash_retention_days": 30,
         "security": {
@@ -791,6 +802,8 @@ def _parse(raw: dict[str, Any]) -> AppSettings:
         proxy_use_system_proxy=bool(proxy.get("use_system_proxy", False)),
         proxy_decrypt_rules=[dict(r) for r in (proxy.get("decrypt_rules") or []) if isinstance(r, dict)],
         proxy_rewrite_rules=[dict(r) for r in (proxy.get("rewrite_rules") or []) if isinstance(r, dict)],
+        outbound_proxy=OutboundProxyConfig.from_dict(raw.get("outbound_proxy")),
+        ai_proxy=AIProxyConfig.from_dict(raw.get("ai_proxy")),
         data_root=data_root,
         kb_trash_retention_days=_clamp_int(raw.get("kb_trash_retention_days"), default=30, lo=0, hi=3650),
         oob_callback_base=str(security.get("oob_callback_base") or ""),
@@ -1166,6 +1179,18 @@ class SettingsManager:
             from argusai.core.reverse.toolchain import sync_path_overrides_from_settings
 
             sync_path_overrides_from_settings(settings)
+        except Exception:
+            pass
+        try:
+            ai_hosts = [ep.base_url for ep in (settings.ai_endpoints or []) if getattr(ep, "base_url", "")]
+            for aux in (settings.ai_auxiliary_vision, settings.ai_auxiliary_asr):
+                if aux and getattr(aux, "base_url", ""):
+                    ai_hosts.append(aux.base_url)
+            configure_runtime_proxies(
+                settings.outbound_proxy,
+                settings.ai_proxy,
+                ai_endpoint_hosts=ai_hosts,
+            )
         except Exception:
             pass
 

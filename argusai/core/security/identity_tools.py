@@ -24,7 +24,9 @@ async def cors_matrix_probe(url: str, *, scope: str | list[str] | None = None, o
     if not origin_list:
         origin_list = ["https://evil.example", "null"]
     rows = []
-    async with httpx.AsyncClient(timeout=15, verify=False, follow_redirects=False) as client:
+    from argusai.core.infra.httpx_client import target_async_client
+
+    async with target_async_client(timeout=15, verify=False, follow_redirects=False) as client:
         for origin in origin_list[:10]:
             try:
                 r = await client.get(url, headers={"Origin": origin})
@@ -121,7 +123,9 @@ async def _cors_header_probe(
     if cookie:
         request_headers.setdefault("Cookie", cookie)
     try:
-        async with httpx.AsyncClient(timeout=15, verify=False, follow_redirects=False) as client:
+        from argusai.core.infra.httpx_client import target_async_client
+
+        async with target_async_client(timeout=15, verify=False, follow_redirects=False) as client:
             r = await client.request(method, url, headers=request_headers, content=data if data else None)
     except Exception as e:
         return {"ok": False, "error": str(e), "origin": origin}

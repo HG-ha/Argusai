@@ -91,7 +91,9 @@ async def _baidu_html_search(query: str, max_results: int) -> list[dict[str, str
         ),
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
-    async with httpx.AsyncClient(timeout=12.0, follow_redirects=True, headers=headers) as client:
+    from argusai.core.infra.httpx_client import target_async_client
+
+    async with target_async_client(timeout=12.0, follow_redirects=True, headers=headers) as client:
         resp = await client.get(
             BAIDU_SEARCH_URL,
             params={"wd": query, "ie": "utf-8", "rn": str(max_results)},
@@ -299,7 +301,9 @@ async def github_search(
     url = f"https://api.github.com/search/{search_type}"
     params = {"q": query, "per_page": max_results}
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        from argusai.core.infra.httpx_client import target_async_client
+
+        async with target_async_client(timeout=timeout, follow_redirects=True) as client:
             resp = await client.get(url, headers=headers, params=params)
     except Exception as e:
         return {"ok": False, "query": query, "error": str(e), "results": []}
@@ -350,7 +354,9 @@ async def fetch_page_source(
         return {"ok": False, "error": f"target out of authorized scope: {url}", "url": url}
     started = time.time()
     try:
-        async with httpx.AsyncClient(timeout=timeout, verify=False, follow_redirects=True) as client:
+        from argusai.core.infra.httpx_client import target_async_client
+
+        async with target_async_client(timeout=timeout, verify=False, follow_redirects=True) as client:
             resp = await client.get(url)
     except Exception as e:
         return {"ok": False, "url": url, "error": str(e)}

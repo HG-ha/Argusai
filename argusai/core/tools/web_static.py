@@ -364,15 +364,15 @@ async def js_fetch_asset(
     """
     import hashlib
     import time
-    import httpx
     from argusai.core.infra.command import in_scope, normalize_scope
+    from argusai.core.infra.httpx_client import target_async_client
     from argusai.core.infra import text_io
 
     if not in_scope(url, normalize_scope(scope)):
         return {"ok": False, "error": f"target out of authorized scope: {url}", "url": url}
     started = time.time()
     try:
-        async with httpx.AsyncClient(timeout=25.0, verify=False, follow_redirects=True) as client:
+        async with target_async_client(timeout=25.0, verify=False, follow_redirects=True) as client:
             resp = await client.get(url)
     except Exception as e:
         return {"ok": False, "url": url, "error": str(e)}

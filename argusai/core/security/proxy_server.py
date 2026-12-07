@@ -149,6 +149,7 @@ class ProxyServer:
         # repeated CONNECTs to the same host don't re-load the chain from disk.
         self._host_cert_cache: dict[str, tuple[ssl.SSLContext, Path, Path]] = {}
         self._upstream_client: Any = None
+        self._upstream_proxy_gen: int = -1
         self._running = False
         from argusai.core.security.proxy_breakpoint import BreakpointEngine
         from argusai.core.security.proxy_rewrite import ProxyRewriteEngine
@@ -732,19 +733,29 @@ class ProxyServer:
 
     async def _origin_client(self) -> Any:
         """Long-lived ``httpx.AsyncClient`` reused across forwarded requests."""
-        if self._upstream_client is None:
+        from argusai.core.infra.outbound_proxy import runtime_proxy_generation
+
+        gen = runtime_proxy_generation()
+        if self._upstream_client is None or self._upstream_proxy_gen != gen:
             import httpx
 
-            from argusai.core.infra.httpx_client import direct_async_client
+            from argusai.core.infra.httpx_client import target_async_client
 
+            old_client = self._upstream_client
             limits = httpx.Limits(max_connections=128, max_keepalive_connections=32)
-            self._upstream_client = direct_async_client(
+            self._upstream_client = target_async_client(
                 verify=False,
                 follow_redirects=False,
                 timeout=httpx.Timeout(connect=10.0, read=60.0, write=60.0, pool=10.0),
                 limits=limits,
                 http2=False,
             )
+            self._upstream_proxy_gen = gen
+            if old_client is not None:
+                try:
+                    await old_client.aclose()
+                except Exception:
+                    pass
         return self._upstream_client
 
     @staticmethod
@@ -1199,8 +1210,10 @@ class ProxyServer:
             ssl_ctx = ssl.create_default_context()
             ssl_ctx.check_hostname = False
             ssl_ctx.verify_mode = ssl.CERT_NONE
-        up_reader, up_writer = await asyncio.open_connection(
-            host, port, ssl=ssl_ctx, server_hostname=host if use_ssl else None
+        from argusai.core.infra.outbound_proxy import open_proxied_connection
+
+        up_reader, up_writer = await open_proxied_connection(
+            host, port, ssl_ctx=ssl_ctx, server_hostname=host if use_ssl else None
         )
         try:
             # Forward the upgrade verbatim: Upgrade / Connection / Sec-WebSocket-*

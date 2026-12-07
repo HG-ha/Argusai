@@ -43,7 +43,9 @@ async def ssrf_probe_url_param(url: str, param: str = "", payload: str = "http:/
         param = next((k for k in keys if k.lower() in SSRF_PARAM_HINTS), keys[0] if keys else "url")
     test_url = inject_url_param(url, param, payload)
     try:
-        async with httpx.AsyncClient(timeout=15, verify=False, follow_redirects=True) as client:
+        from argusai.core.infra.httpx_client import target_async_client
+
+        async with target_async_client(timeout=15, verify=False, follow_redirects=True) as client:
             base = await client.get(url)
             r = await client.get(test_url)
     except Exception as e:

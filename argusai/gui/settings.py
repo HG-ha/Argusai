@@ -84,11 +84,46 @@ class SettingsMixin:
     """
 
     def get_settings(self) -> dict[str, Any]:
-        payload = self.settings_mgr.get().to_dict()
+        from argusai.core.infra.outbound_proxy import outbound_proxy_status_summary
+
+        settings = self.settings_mgr.get()
+        payload = settings.to_dict()
+        payload["outbound_proxy_status"] = outbound_proxy_status_summary(settings.outbound_proxy)
         metadata = getattr(self.settings_mgr, "metadata", None)
         if callable(metadata):
             payload["_settings_meta"] = metadata(consume_recovery=True)
         return payload
+
+    def get_outbound_proxy_status(self) -> dict[str, Any]:
+        """Return redacted live status of target outbound proxy."""
+        from argusai.core.infra.outbound_proxy import outbound_proxy_status_summary
+
+        settings = self.settings_mgr.get()
+        return {"ok": True, **outbound_proxy_status_summary(settings.outbound_proxy)}
+
+    def test_outbound_proxy(self, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Test connectivity and observe egress IP through the supplied (or active) outbound proxy config."""
+        import asyncio
+        import concurrent.futures
+        from argusai.core.infra.outbound_proxy import test_outbound_proxy as _test_proxy
+
+        raw_cfg = cfg if isinstance(cfg, dict) else self.settings_mgr.get().outbound_proxy.to_dict()
+
+        async def _run() -> dict[str, Any]:
+            return await _test_proxy(raw_cfg)
+
+        try:
+            asyncio.get_running_loop()
+            nested = True
+        except RuntimeError:
+            nested = False
+        try:
+            if nested:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    return pool.submit(asyncio.run, _run()).result()
+            return asyncio.run(_run())
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
 
     def _set_data_root_migration_progress(self, **updates: Any) -> None:
         lock = getattr(self, "_data_root_migration_lock", None)
@@ -340,6 +375,8 @@ class SettingsMixin:
             raw = latest.to_dict()
             for section in (
                 "proxy",
+                "outbound_proxy",
+                "ai_proxy",
                 "security",
                 "browser",
                 "toolchain",
@@ -437,10 +474,13 @@ class SettingsMixin:
                     self.start_assistant_cron_scheduler()
             except Exception:
                 pass
+        from argusai.core.infra.outbound_proxy import outbound_proxy_status_summary
+
         revision = getattr(self.settings_mgr, "revision", None)
         return {
             "ok": True,
             "settings_version": revision() if callable(revision) else "",
+            "outbound_proxy_status": outbound_proxy_status_summary(new_settings.outbound_proxy),
         }
 
     def preview_data_root_change(self, new_root: str = "") -> dict[str, Any]:

@@ -3,7 +3,7 @@ import { computed, reactive, ref, onMounted } from 'vue'
 import { api } from '../api.js'
 import { navigate } from '../router.js'
 import { t } from '../i18n.js'
-import { state, showToast } from '../state.js'
+import { state, showToast, setOutboundProxyStatus } from '../state.js'
 import { NSelect } from 'naive-ui'
 
 const props = defineProps({
@@ -22,6 +22,8 @@ const form = reactive({
   observe_xss: false,
   cdp_url: '',
   ai_endpoint: '',
+  proxy_mode: 'global',
+  proxy_url: '',
   checks: new Set(),
 })
 const submitting = ref(false)
@@ -109,6 +111,23 @@ const observeXssOptions = computed(() => [
   { label: t('newScan.observeXssOff'), value: 'off' },
   { label: t('newScan.observeXssOn'), value: 'on' },
 ])
+const proxyModeOptions = computed(() => {
+  const globalLabel = state.outboundProxy?.active && state.outboundProxy?.proxy_redacted
+    ? t('newScan.proxyGlobalActive', { proxy: state.outboundProxy.proxy_redacted })
+    : t('newScan.proxyGlobalDirect')
+  return [
+    { label: globalLabel, value: 'global' },
+    { label: t('newScan.proxyDirect'), value: 'direct' },
+    { label: t('newScan.proxyCustom'), value: 'custom' },
+  ]
+})
+const proxyRouteSummary = computed(() => {
+  if (form.proxy_mode === 'direct') return t('newScan.proxyDirect')
+  if (form.proxy_mode === 'custom') return form.proxy_url.trim() || t('newScan.proxyCustom')
+  return state.outboundProxy?.active && state.outboundProxy?.proxy_redacted
+    ? state.outboundProxy.proxy_redacted
+    : t('newScan.proxyGlobalDirect')
+})
 
 const totalChecksCount = computed(() => state.checks.length)
 const selectedChecksCount = computed(() => form.checks.size)
@@ -170,6 +189,7 @@ async function loadSettings() {
   const data = await api.getSettings()
   aiSettings.enabled = data.ai?.enabled ?? true
   aiSettings.endpoints = (data.ai?.endpoints || []).filter(ep => ep.enabled !== false)
+  if (data.outbound_proxy_status) setOutboundProxyStatus(data.outbound_proxy_status)
 }
 function toggleCheck(id) {
   if (form.checks.has(id)) form.checks.delete(id)
@@ -251,6 +271,9 @@ async function submit() {
       xss_observe_delay_ms: form.observe_xss ? 1200 : 0,
       browser_slow_mo: form.observe_xss ? 250 : 0,
       ai_endpoint: form.ai_endpoint || null,
+      proxy: form.proxy_mode === 'direct'
+        ? 'direct'
+        : (form.proxy_mode === 'custom' ? (form.proxy_url.trim() || null) : null),
       checks: Array.from(form.checks),
     }
     const r = await api.createTask(params)
@@ -359,6 +382,19 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
                     :options="aiEndpointOptions"
                   />
                 </div>
+                <div class="field">
+                  <label for="scan-proxy">{{ t('newScan.proxyLabel') }}</label>
+                  <NSelect
+                    id="scan-proxy"
+                    v-model:value="form.proxy_mode"
+                    size="medium"
+                    :options="proxyModeOptions"
+                  />
+                </div>
+              </div>
+              <div v-if="form.proxy_mode === 'custom'" class="field field-spaced">
+                <label for="scan-proxy-url">{{ t('newScan.proxyCustom') }}</label>
+                <input id="scan-proxy-url" v-model="form.proxy_url" type="text" class="mono" :placeholder="t('newScan.proxyPlaceholder')" />
               </div>
               <div v-if="browserMode === 'cdp'" class="field field-spaced">
                 <label for="scan-cdp">{{ t('newScan.cdpLabel') }}</label>
@@ -463,6 +499,7 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
               <div><span>{{ t('newScan.summaryScope') }}</span><strong class="mono">{{ scopeSummary }}</strong></div>
               <div><span>{{ t('newScan.summaryHeaders') }}</span><strong>{{ parsedHeaders.ok ? t('newScan.headerCount', { n: parsedHeaders.count }) : t('newScan.headersInvalidShort') }}</strong></div>
               <div><span>{{ t('newScan.summaryAi') }}</span><strong>{{ aiRouteSummary }}</strong></div>
+              <div><span>{{ t('newScan.summaryProxy') }}</span><strong class="mono">{{ proxyRouteSummary }}</strong></div>
             </div>
 
             <div class="launch-actions">

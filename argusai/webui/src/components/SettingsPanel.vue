@@ -5,7 +5,7 @@ import { t } from '../i18n.js'
 import { isImeKeydown } from '../ime.js'
 import { onLiveChannel } from '../livebus.js'
 import { api } from '../api.js'
-import { showToast, state } from '../state.js'
+import { showToast, state, setOutboundProxyStatus } from '../state.js'
 import { theme, setPreferred } from '../theme.js'
 import { useConfirm } from '../composables/useConfirm.js'
 import { useClientList } from '../composables/useClientList.js'
@@ -83,6 +83,23 @@ const settings = reactive({
   },
   data_root: '',
   kb_trash_retention_days: 30,
+  outbound_proxy: {
+    mode: 'direct',
+    url: '',
+    username: '',
+    password: '',
+    bypass_text: '127.0.0.1, localhost, ::1',
+    proxy_dns: true,
+    apply_to_shell: true,
+    strict_sandbox_net: false,
+  },
+  ai_proxy: {
+    mode: 'system',
+    url: '',
+    username: '',
+    password: '',
+    bypass_text: '127.0.0.1, localhost, ::1',
+  },
   security: { oob_callback_base: '', max_active_requests: 80, max_time_delay_seconds: 5, enable_protocol_tests: false },
   browser: { channel: '', executable_path: '', window_width: 1920, window_height: 1080 },
   toolchain: {
@@ -754,7 +771,11 @@ async function load() {
       extra_body: {},
       model_limits: {},
       model_capabilities: {},
+      proxy_mode: 'inherit',
+      proxy_url: '',
       ...ep,
+      proxy_mode: ep.proxy_mode || 'inherit',
+      proxy_url: ep.proxy_url || '',
       image_in: !!(ep.image_in ?? ep.modalities?.image_in),
       video_in: !!(ep.video_in ?? ep.modalities?.video_in),
       audio_in: !!(ep.audio_in ?? ep.modalities?.audio_in),
@@ -775,6 +796,28 @@ async function load() {
     settings.kb_trash_retention_days = Number.isFinite(data.kb_trash_retention_days)
       ? Math.max(0, Math.min(3650, parseInt(data.kb_trash_retention_days)))
       : 30
+    const op = data.outbound_proxy || {}
+    settings.outbound_proxy = {
+      mode: op.mode || 'direct',
+      url: op.url || '',
+      username: op.username || '',
+      password: op.password || '',
+      bypass_text: Array.isArray(op.bypass) ? op.bypass.join(', ') : (op.bypass || '127.0.0.1, localhost, ::1'),
+      proxy_dns: op.proxy_dns !== false,
+      apply_to_shell: op.apply_to_shell !== false,
+      strict_sandbox_net: !!op.strict_sandbox_net,
+    }
+    const ap = data.ai_proxy || {}
+    settings.ai_proxy = {
+      mode: ap.mode || 'system',
+      url: ap.url || '',
+      username: ap.username || '',
+      password: ap.password || '',
+      bypass_text: Array.isArray(ap.bypass) ? ap.bypass.join(', ') : (ap.bypass || '127.0.0.1, localhost, ::1'),
+    }
+    if (data.outbound_proxy_status) {
+      setOutboundProxyStatus(data.outbound_proxy_status)
+    }
     settings.security = { oob_callback_base: '', max_active_requests: 80, max_time_delay_seconds: 5, enable_protocol_tests: false, ...(data.security || {}) }
     settings.browser = { channel: '', executable_path: '', window_width: 1920, window_height: 1080, ...(data.browser || {}) }
     const paths = (data.toolchain && data.toolchain.paths) || {}
@@ -1503,6 +1546,8 @@ function normalizeEndpoint(ep) {
       : {},
     extra_headers: parseJsonObjectField(ep.extra_headers_json, 'extra_headers'),
     extra_body: parseJsonObjectField(ep.extra_body_json, 'extra_body'),
+    proxy_mode: String(ep.proxy_mode || 'inherit').trim() || 'inherit',
+    proxy_url: String(ep.proxy_url || '').trim(),
   }
   delete normalized.extra_headers_json
   delete normalized.extra_body_json
@@ -1605,6 +1650,23 @@ function buildSettingsPayload({ commitDrafts = false } = {}) {
     // Persist only the committed root; draft path changes go through migrate.
     data_root: committedDataRoot.value,
     kb_trash_retention_days: Math.max(0, Math.min(3650, parseInt(settings.kb_trash_retention_days) || 0)),
+    outbound_proxy: {
+      mode: String(settings.outbound_proxy?.mode || 'direct'),
+      url: String(settings.outbound_proxy?.url || '').trim(),
+      username: String(settings.outbound_proxy?.username || '').trim(),
+      password: String(settings.outbound_proxy?.password || ''),
+      bypass: parseProxyBypassList(settings.outbound_proxy?.bypass_text),
+      proxy_dns: settings.outbound_proxy?.proxy_dns !== false,
+      apply_to_shell: settings.outbound_proxy?.apply_to_shell !== false,
+      strict_sandbox_net: !!settings.outbound_proxy?.strict_sandbox_net,
+    },
+    ai_proxy: {
+      mode: String(settings.ai_proxy?.mode || 'system'),
+      url: String(settings.ai_proxy?.url || '').trim(),
+      username: String(settings.ai_proxy?.username || '').trim(),
+      password: String(settings.ai_proxy?.password || ''),
+      bypass: parseProxyBypassList(settings.ai_proxy?.bypass_text),
+    },
     security: settings.security,
     browser: settings.browser,
     toolchain: {
@@ -1717,6 +1779,7 @@ async function performSave({ manual = false } = {}) {
     }
     if (r?.ok) {
       settingsVersion = String(r.settings_version || settingsVersion)
+      if (r.outbound_proxy_status) setOutboundProxyStatus(r.outbound_proxy_status)
       pendingAuxiliaryKeyClears.clear()
       pendingMineruKeyClear = false
       lastSavedPayload = savedPayloadBaseline(payload)
@@ -1828,6 +1891,8 @@ function addEndpoint(baseUrl) {
     extra_body_json: '',
     model_limits: {},
     model_capabilities: {},
+    proxy_mode: 'inherit',
+    proxy_url: '',
   })
   endpointHealth.value.push(null)
   selectEndpoint(idx)
@@ -1992,6 +2057,8 @@ async function fetchModels(idx) {
       extra_headers: extraHeaders,
       provider_id: ep.provider_id || '',
       protocol: ep.protocol || 'openai',
+      proxy_mode: ep.proxy_mode || 'inherit',
+      proxy_url: ep.proxy_url || '',
     })
     if (r.ok) {
       // A curated fallback still arrives as a usable list, so keep whatever
@@ -2105,6 +2172,8 @@ function endpointTestSignature(endpoint) {
     protocol: endpoint?.protocol || '',
     timeout: endpoint?.timeout || 0,
     extra_headers_json: endpoint?.extra_headers_json || '',
+    proxy_mode: endpoint?.proxy_mode || 'inherit',
+    proxy_url: endpoint?.proxy_url || '',
   })
 }
 
@@ -2779,8 +2848,73 @@ function formatEndpointLatency(latencyMs) {
 }
 
 const settingsSearch = ref('')
-const activeSettingsSection = ref(['updates', 'macos_permissions'].includes(route.params.section) ? route.params.section : 'ai')
+const activeSettingsSection = ref(['updates', 'macos_permissions', 'network'].includes(route.params.section) ? route.params.section : 'ai')
 const settingsContentEl = ref(null)
+
+function parseProxyBypassList(text) {
+  const parts = String(text || '')
+    .split(/[\n,;]+/)
+    .map(item => item.trim())
+    .filter(Boolean)
+  return parts.length ? parts : ['127.0.0.1', 'localhost', '::1']
+}
+
+const outboundProxyModeOptions = computed(() => [
+  { label: t('settings.network.modeDirect'), value: 'direct' },
+  { label: t('settings.network.modeSystem'), value: 'system' },
+  { label: t('settings.network.modeCustom'), value: 'custom' },
+])
+const aiProxyModeOptions = computed(() => [
+  { label: t('settings.network.aiModeSystem'), value: 'system' },
+  { label: t('settings.network.aiModeDirect'), value: 'direct' },
+  { label: t('settings.network.aiModeCustom'), value: 'custom' },
+])
+const endpointProxyModeOptions = computed(() => [
+  { label: t('settings.aiEndpointProxyInherit'), value: 'inherit' },
+  { label: t('settings.aiEndpointProxySystem'), value: 'system' },
+  { label: t('settings.aiEndpointProxyDirect'), value: 'direct' },
+  { label: t('settings.aiEndpointProxyCustom'), value: 'custom' },
+])
+
+const outboundProxyTestState = reactive({
+  testing: false,
+  result: null,
+})
+
+async function runOutboundProxyTest() {
+  if (outboundProxyTestState.testing) return
+  outboundProxyTestState.testing = true
+  outboundProxyTestState.result = null
+  try {
+    const cfg = {
+      mode: String(settings.outbound_proxy?.mode || 'direct'),
+      url: String(settings.outbound_proxy?.url || '').trim(),
+      username: String(settings.outbound_proxy?.username || '').trim(),
+      password: String(settings.outbound_proxy?.password || ''),
+      bypass: parseProxyBypassList(settings.outbound_proxy?.bypass_text),
+      proxy_dns: settings.outbound_proxy?.proxy_dns !== false,
+      apply_to_shell: settings.outbound_proxy?.apply_to_shell !== false,
+      strict_sandbox_net: !!settings.outbound_proxy?.strict_sandbox_net,
+    }
+    const r = await api.testOutboundProxy(cfg)
+    outboundProxyTestState.result = r || { ok: false, error: 'empty response' }
+    if (r?.ok) {
+      const observedIp = r.exit_ip || r.egress_ip || ''
+      const msg = observedIp
+        ? t('settings.network.testOk', { ip: observedIp, ms: r.latency_ms ?? 0 })
+        : t('settings.network.testOkNoIp', { ms: r.latency_ms ?? 0 })
+      showToast(msg, 'ok')
+    } else {
+      showToast(t('settings.network.testFail', { error: r?.error || t('toast.error') }), 'error')
+    }
+  } catch (e) {
+    const errMsg = String(e?.message || e || t('toast.error'))
+    outboundProxyTestState.result = { ok: false, error: errMsg }
+    showToast(t('settings.network.testFail', { error: errMsg }), 'error')
+  } finally {
+    outboundProxyTestState.testing = false
+  }
+}
 
 const SETTINGS_CATEGORY_DEFINITIONS = [
   { id: 'macos_permissions', group: 'local', labelKey: 'macosPermissions.title', keywords: 'macos permission privacy microphone screen automation files folders network notifications 麦克风 权限 隐私 局域网 通知 自动化' },
@@ -2790,6 +2924,7 @@ const SETTINGS_CATEGORY_DEFINITIONS = [
   { id: 'assistant', group: 'workspace', labelKey: 'settings.assistantRuntimeTitle', keywords: 'assistant runtime tools policy archive allow shell rounds thinking effort reasoning 助手 工具 确认 归档 shell 轮次 思考 强度' },
   { id: 'user_habits', group: 'workspace', labelKey: 'settings.control.userHabitsTitle', keywords: 'profile habits preference style output risk 用户 习惯 偏好 风格 输出 风险' },
   { id: 'automation', group: 'operations', labelKey: 'settings.control.automationTitle', keywords: 'cron mcp schedule integrations automation mineru pdf docx document parse tray autostart 定时 计划 服务 集成 自动化 文档解析 开机 自启 托盘' },
+  { id: 'network', group: 'operations', labelKey: 'settings.control.networkTitle', keywords: 'proxy outbound socks5 socks5h http https egress ip anonymity dns shell ai proxy 代理 出口 出口代理 源ip 匿名 网络 跳板' },
   { id: 'security', group: 'operations', labelKey: 'settings.securityTitle', keywords: 'security oob active requests protocol delay 安全 回连 请求 协议 延迟' },
   { id: 'browser', group: 'local', labelKey: 'settings.browserTitle', keywords: 'browser chrome edge playwright attach cdp 浏览器 附加' },
   { id: 'runtime', group: 'local', labelKey: 'settings.runtimeTitle', keywords: 'runtime python node wabt npm mirror sandbox 运行时 镜像 沙盒' },
@@ -2832,6 +2967,15 @@ function categorySummary(id) {
       enabled: cronJobs.value.filter(job => job.enabled).length,
       total: cronJobs.value.length,
     })
+  }
+  if (id === 'network') {
+    if (settings.outbound_proxy?.mode === 'custom' && settings.outbound_proxy?.url) {
+      return t('settings.control.networkSummaryCustom')
+    }
+    if (settings.outbound_proxy?.mode === 'system') {
+      return t('settings.control.networkSummarySystem')
+    }
+    return t('settings.control.networkSummaryDirect')
   }
   if (id === 'security') {
     return t('settings.control.securitySummary', { count: settings.security.max_active_requests })
@@ -2876,6 +3020,12 @@ function categoryHealth(id) {
     if (states.includes('error')) return 'error'
     if (states.includes('testing')) return 'warning'
     if (states.includes('success')) return 'success'
+    return 'neutral'
+  }
+  if (id === 'network') {
+    if (outboundProxyTestState.testing) return 'warning'
+    if (outboundProxyTestState.result) return outboundProxyTestState.result.ok ? 'success' : 'error'
+    if (state.outboundProxy?.active) return 'success'
     return 'neutral'
   }
   if (id === 'browser') {
@@ -2953,7 +3103,7 @@ async function enableDesktopNotifications(enabled) {
 }
 
 watch(() => route.params.section, (section) => {
-  if (section === 'updates') selectSettingsSection('updates')
+  if (section === 'updates' || section === 'network') selectSettingsSection(section)
   if (section === 'macos_permissions' && state.platform === 'darwin') selectSettingsSection(section)
 })
 </script>
@@ -3585,6 +3735,23 @@ watch(() => route.params.section, (section) => {
                     <div class="hint">{{ t('settings.aiEndpointExtraHeadersHint') }}</div>
                   </div>
                 </div>
+                <div class="form-row">
+                  <div class="form-col">
+                    <label>{{ t('settings.aiEndpointProxyMode') }}</label>
+                    <NSelect
+                      v-model:value="selectedEndpoint.proxy_mode"
+                      :options="endpointProxyModeOptions"
+                    />
+                    <div class="hint">{{ t('settings.aiEndpointProxyModeHint') }}</div>
+                  </div>
+                  <div v-if="selectedEndpoint.proxy_mode === 'custom'" class="form-col">
+                    <label>{{ t('settings.aiEndpointProxyUrl') }}</label>
+                    <NInput
+                      v-model:value="selectedEndpoint.proxy_url"
+                      :placeholder="t('settings.aiEndpointProxyUrlPlaceholder')"
+                    />
+                  </div>
+                </div>
               </div>
             </details>
             </div>
@@ -4140,6 +4307,182 @@ watch(() => route.params.section, (section) => {
           <span class="logging-file-size">{{ formatBytes(file.size) }}</span>
         </div>
       </div>
+      </div>
+    </section>
+
+    <!-- Outbound Proxy & Network -->
+    <section v-show="activeSettingsSection === 'network'" class="settings-section-card settings-domain">
+      <div class="settings-section-header">
+        <div class="settings-head-text">
+          <h2 class="settings-section-title">{{ t('settings.network.title') }}</h2>
+          <p class="settings-head-desc">{{ t('settings.network.domainHint') }}</p>
+        </div>
+        <div class="settings-section-extra">
+          <NTag :type="state.outboundProxy?.active ? 'success' : 'default'" size="small">
+            {{ state.outboundProxy?.active ? t('settings.network.statusActiveTag') : t('settings.network.statusDirectTag') }}
+          </NTag>
+        </div>
+      </div>
+      <div class="settings-section-content">
+        <section class="settings-group">
+          <div class="settings-group-head">
+            <div>
+              <h3>{{ t('settings.network.targetGroupTitle') }}</h3>
+              <p>{{ t('settings.network.targetGroupHint') }}</p>
+            </div>
+            <NButton
+              size="small"
+              type="primary"
+              secondary
+              :loading="outboundProxyTestState.testing"
+              @click="runOutboundProxyTest"
+            >
+              {{ outboundProxyTestState.testing ? t('settings.network.testing') : t('settings.network.testBtn') }}
+            </NButton>
+          </div>
+
+          <NAlert
+            v-if="outboundProxyTestState.result"
+            :type="outboundProxyTestState.result.ok ? 'success' : 'error'"
+            style="margin-bottom: 14px"
+          >
+            <template v-if="outboundProxyTestState.result.ok">
+              {{ (outboundProxyTestState.result.exit_ip || outboundProxyTestState.result.egress_ip)
+                ? t('settings.network.testOk', { ip: outboundProxyTestState.result.exit_ip || outboundProxyTestState.result.egress_ip, ms: outboundProxyTestState.result.latency_ms ?? 0 })
+                : t('settings.network.testOkNoIp', { ms: outboundProxyTestState.result.latency_ms ?? 0 }) }}
+              <span v-if="outboundProxyTestState.result.proxy_redacted" class="mono" style="margin-left: 8px; opacity: 0.8">
+                ({{ outboundProxyTestState.result.proxy_redacted }})
+              </span>
+            </template>
+            <template v-else>
+              {{ t('settings.network.testFail', { error: outboundProxyTestState.result.error || '' }) }}
+            </template>
+          </NAlert>
+
+          <div class="form-row">
+            <div class="form-col-full">
+              <label>{{ t('settings.network.modeLabel') }}</label>
+              <NSelect
+                v-model:value="settings.outbound_proxy.mode"
+                :options="outboundProxyModeOptions"
+              />
+            </div>
+          </div>
+
+          <template v-if="settings.outbound_proxy.mode === 'custom'">
+            <div class="form-row">
+              <div class="form-col-full">
+                <label>{{ t('settings.network.urlLabel') }}</label>
+                <NInput
+                  v-model:value="settings.outbound_proxy.url"
+                  :placeholder="t('settings.network.urlPlaceholder')"
+                />
+                <div class="hint">{{ t('settings.network.urlHint') }}</div>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-col">
+                <label>{{ t('settings.network.usernameLabel') }}</label>
+                <NInput v-model:value="settings.outbound_proxy.username" autocomplete="off" />
+              </div>
+              <div class="form-col">
+                <label>{{ t('settings.network.passwordLabel') }}</label>
+                <NInput
+                  v-model:value="settings.outbound_proxy.password"
+                  type="password"
+                  show-password-on="click"
+                  autocomplete="off"
+                />
+              </div>
+            </div>
+          </template>
+
+          <template v-if="settings.outbound_proxy.mode !== 'direct'">
+            <div class="form-row">
+              <div class="form-col-full">
+                <label>{{ t('settings.network.bypassLabel') }}</label>
+                <NInput
+                  v-model:value="settings.outbound_proxy.bypass_text"
+                  :placeholder="t('settings.network.bypassPlaceholder')"
+                />
+                <div class="hint">{{ t('settings.network.bypassHint') }}</div>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-col">
+                <label>{{ t('settings.network.proxyDnsLabel') }}</label>
+                <NSwitch v-model:value="settings.outbound_proxy.proxy_dns" />
+                <div class="hint">{{ t('settings.network.proxyDnsHint') }}</div>
+              </div>
+              <div class="form-col">
+                <label>{{ t('settings.network.applyToShellLabel') }}</label>
+                <NSwitch v-model:value="settings.outbound_proxy.apply_to_shell" />
+                <div class="hint">{{ t('settings.network.applyToShellHint') }}</div>
+              </div>
+            </div>
+            <div v-if="state.platform === 'darwin'" class="form-row">
+              <div class="form-col-full">
+                <label>{{ t('settings.network.strictSandboxLabel') }}</label>
+                <NSwitch v-model:value="settings.outbound_proxy.strict_sandbox_net" />
+                <div class="hint">{{ t('settings.network.strictSandboxHint') }}</div>
+              </div>
+            </div>
+          </template>
+        </section>
+
+        <section class="settings-group" style="margin-top: 16px">
+          <div class="settings-group-head">
+            <div>
+              <h3>{{ t('settings.network.aiGroupTitle') }}</h3>
+              <p>{{ t('settings.network.aiGroupHint') }}</p>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-col-full">
+              <label>{{ t('settings.network.aiModeLabel') }}</label>
+              <NSelect
+                v-model:value="settings.ai_proxy.mode"
+                :options="aiProxyModeOptions"
+              />
+            </div>
+          </div>
+          <template v-if="settings.ai_proxy.mode === 'custom'">
+            <div class="form-row">
+              <div class="form-col-full">
+                <label>{{ t('settings.network.aiUrlLabel') }}</label>
+                <NInput
+                  v-model:value="settings.ai_proxy.url"
+                  :placeholder="t('settings.network.aiUrlPlaceholder')"
+                />
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-col">
+                <label>{{ t('settings.network.usernameLabel') }}</label>
+                <NInput v-model:value="settings.ai_proxy.username" autocomplete="off" />
+              </div>
+              <div class="form-col">
+                <label>{{ t('settings.network.passwordLabel') }}</label>
+                <NInput
+                  v-model:value="settings.ai_proxy.password"
+                  type="password"
+                  show-password-on="click"
+                  autocomplete="off"
+                />
+              </div>
+            </div>
+          </template>
+          <div v-if="settings.ai_proxy.mode !== 'direct'" class="form-row">
+            <div class="form-col-full">
+              <label>{{ t('settings.network.aiBypassLabel') }}</label>
+              <NInput
+                v-model:value="settings.ai_proxy.bypass_text"
+                :placeholder="t('settings.network.bypassPlaceholder')"
+              />
+              <div class="hint">{{ t('settings.network.aiBypassHint') }}</div>
+            </div>
+          </div>
+        </section>
       </div>
     </section>
 

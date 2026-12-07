@@ -71,6 +71,7 @@ class TasksMixin:
                 cdp_url=params.get("cdp_url") or None,
                 browser_slow_mo=int(params.get("browser_slow_mo") or 0),
                 xss_observe_delay_ms=int(params.get("xss_observe_delay_ms") or 0),
+                proxy=str(params.get("proxy") or "").strip() or None,
             )
             app_settings = self.settings_mgr.get()
             if app_settings.ai_enabled and app_settings.ai_endpoints:

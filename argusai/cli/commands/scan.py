@@ -36,15 +36,29 @@ def scan(
         help="Comma-separated report formats: html, md, json.",
     ),
     name: Optional[str] = typer.Option(None, "--name", help="Friendly target / run name."),
+    proxy: Optional[str] = typer.Option(
+        None,
+        "--proxy",
+        help="Target outbound proxy URL (http/https/socks5/socks5h), 'direct', or 'system'. Defaults to saved settings.",
+    ),
     json_out: bool = typer.Option(False, "--json", help="Emit machine-readable summary."),
 ) -> None:
     """Run built-in security checks against one target."""
     set_json_mode(json_out)
     import argusai.checks  # noqa: F401
+    from argusai.core.context import ContextSettings
     from argusai.core.events import EventBus
+    from argusai.core.infra.outbound_proxy import redact_proxy_url, resolve_target_upstream_url
     from argusai.core.runner import Runner
+    from argusai.core.settings import SettingsManager
     from argusai.core.target import Target
     from argusai.report import render_html, render_json, render_markdown
+
+    # Hydrate saved outbound_proxy / ai_proxy runtime policy for CLI runs.
+    try:
+        SettingsManager().get()
+    except Exception:
+        pass
 
     check_ids = [c.strip() for c in (checks or "").split(",") if c.strip()] or None
     formats = {p.strip().lower() for p in fmt.split(",") if p.strip()}
@@ -70,7 +84,9 @@ def scan(
             pass
 
     bus.subscribe(_on_event)
-    runner = Runner(bus=bus, work_dir=work_dir)
+    effective_proxy, _ = resolve_target_upstream_url(override_proxy=proxy)
+    ctx_settings = ContextSettings(proxy=proxy)
+    runner = Runner(bus=bus, work_dir=work_dir, settings=ctx_settings)
 
     with Progress(
         SpinnerColumn(style="cyan"),
@@ -101,6 +117,7 @@ def scan(
         "ok": True,
         "url": url,
         "run_dir": str(run_dir),
+        "proxy": redact_proxy_url(effective_proxy) if effective_proxy else "direct",
         "findings": len(result.findings),
         "by_severity": result.by_severity(),
         "errors": result.errors,

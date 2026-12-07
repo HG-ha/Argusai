@@ -50,7 +50,9 @@ async def idor_compare_request(url: str, *, scope: str | list[str] | None = None
     target_url = alt_url or mutate_object_id(url).get("url") or ""
     if not target_url or not in_scope(target_url, normalize_scope(scope)):
         return {"ok": False, "error": "alternate URL missing or out of scope", "url": target_url}
-    async with httpx.AsyncClient(timeout=15, verify=False, follow_redirects=True) as client:
+    from argusai.core.infra.httpx_client import target_async_client
+
+    async with target_async_client(timeout=15, verify=False, follow_redirects=True) as client:
         try:
             own = await client.get(url, headers=headers_a or None)
             other = await client.get(target_url, headers=headers_b or headers_a or None)
@@ -87,7 +89,9 @@ async def role_matrix_probe(urls: list[str] | str, *, scope: str | list[str] | N
     except Exception:
         roles = {}
     results = []
-    async with httpx.AsyncClient(timeout=15, verify=False, follow_redirects=False) as client:
+    from argusai.core.infra.httpx_client import target_async_client
+
+    async with target_async_client(timeout=15, verify=False, follow_redirects=False) as client:
         for url in url_list[:20]:
             if not in_scope(url, normalize_scope(scope)):
                 results.append({"url": url, "ok": False, "error": "out of scope"})

@@ -32,7 +32,9 @@ async def http_probe(
         return {"ok": False, "error": f"target out of authorized scope: {url}", "url": url}
     started = time.time()
     try:
-        async with httpx.AsyncClient(timeout=timeout, verify=False, follow_redirects=False) as client:
+        from argusai.core.infra.httpx_client import target_async_client
+
+        async with target_async_client(timeout=timeout, verify=False, follow_redirects=False) as client:
             resp = await client.request(method.upper(), url, headers=_headers(headers), content=body.encode() if body else None)
     except Exception as e:
         return {"ok": False, "url": url, "error": str(e)}

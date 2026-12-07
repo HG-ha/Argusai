@@ -28,8 +28,16 @@ async def raw_http_send(url: str, raw_request: str = "", *, scope: str | list[st
         raw_request = f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
     started = time.time()
     try:
+        from argusai.core.infra.outbound_proxy import open_proxied_connection
+
         ssl_ctx = ssl.create_default_context() if use_tls else None
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port, ssl=ssl_ctx, server_hostname=host if use_tls else None), timeout=timeout)
+        reader, writer = await open_proxied_connection(
+            host,
+            port,
+            ssl_ctx=ssl_ctx,
+            server_hostname=host if use_tls else None,
+            timeout=timeout,
+        )
         writer.write(raw_request.encode("iso-8859-1", errors="replace"))
         await writer.drain()
         data = await asyncio.wait_for(reader.read(12000), timeout=timeout)
@@ -76,9 +84,9 @@ async def http_desync_probe(url: str, *, scope: str | list[str] | None = None) -
 async def cache_poison_probe(url: str, header_name: str = "X-Forwarded-Host", header_value: str = "argusai.invalid", *, scope: str | list[str] | None = None) -> dict[str, Any]:
     if not in_scope(url, normalize_scope(scope)):
         return {"ok": False, "error": f"target out of authorized scope: {url}", "url": url}
-    import httpx
+    from argusai.core.infra.httpx_client import target_async_client
 
-    async with httpx.AsyncClient(timeout=10, verify=False, follow_redirects=False) as client:
+    async with target_async_client(timeout=10, verify=False, follow_redirects=False) as client:
         try:
             base = await client.get(url)
             probe = await client.get(url, headers={header_name: header_value})

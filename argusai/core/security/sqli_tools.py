@@ -47,10 +47,10 @@ def nosql_payloads() -> dict[str, Any]:
 async def sqli_probe_param(url: str, param: str, *, scope: str | list[str] | None = None, timeout: float = 15.0) -> dict[str, Any]:
     if not in_scope(url, normalize_scope(scope)):
         return {"ok": False, "error": f"target out of authorized scope: {url}", "url": url}
-    import httpx
+    from argusai.core.infra.httpx_client import target_async_client
 
     payloads = [p.value for p in PayloadLibrary.SQLI if p.detect == "sql_error"][:10]
-    async with httpx.AsyncClient(timeout=timeout, verify=False, follow_redirects=True) as client:
+    async with target_async_client(timeout=timeout, verify=False, follow_redirects=True) as client:
         try:
             base = await client.get(url)
         except Exception as e:
@@ -88,13 +88,13 @@ async def sqli_probe_param(url: str, param: str, *, scope: str | list[str] | Non
 async def sqli_boolean_diff(url: str, param: str, *, scope: str | list[str] | None = None, timeout: float = 15.0) -> dict[str, Any]:
     if not in_scope(url, normalize_scope(scope)):
         return {"ok": False, "error": f"target out of authorized scope: {url}", "url": url}
-    import httpx
+    from argusai.core.infra.httpx_client import target_async_client
 
     pairs = [
         ("' AND '1'='1", "' AND '1'='2"),
         ("' AND 1=1--", "' AND 1=2--"),
     ]
-    async with httpx.AsyncClient(timeout=timeout, verify=False, follow_redirects=True) as client:
+    async with target_async_client(timeout=timeout, verify=False, follow_redirects=True) as client:
         try:
             base = await client.get(url)
         except Exception as e:
@@ -136,11 +136,11 @@ async def sqli_boolean_diff(url: str, param: str, *, scope: str | list[str] | No
 async def sqli_time_probe(url: str, param: str, *, scope: str | list[str] | None = None, delay: int = 3, timeout: float = 12.0) -> dict[str, Any]:
     if not in_scope(url, normalize_scope(scope)):
         return {"ok": False, "error": f"target out of authorized scope: {url}", "url": url}
-    import httpx
+    from argusai.core.infra.httpx_client import target_async_client
 
     delay = max(1, min(int(delay or 3), 5))
     payloads = [p.value.replace("3", str(delay)) for p in PayloadLibrary.SQLI if "time_delay" in p.detect][:3]
-    async with httpx.AsyncClient(timeout=max(timeout, delay + 6), verify=False, follow_redirects=True) as client:
+    async with target_async_client(timeout=max(timeout, delay + 6), verify=False, follow_redirects=True) as client:
         try:
             t0 = time.perf_counter()
             await client.get(url)

@@ -148,6 +148,12 @@ def nuclei_plan_scan(
     if not check["ok"]:
         return {"ok": False, "error": "blocked nuclei options", "blocked": check["blocked"]}
     args.extend(extra)
+    if not any(a in ("-proxy", "-p") or a.startswith("-proxy=") for a in extra):
+        from argusai.core.infra.outbound_proxy import get_target_proxy_http_url
+
+        proxy_url = get_target_proxy_http_url()
+        if proxy_url:
+            args.extend(["-proxy", proxy_url])
 
     return {
         "ok": True,
@@ -288,6 +294,12 @@ def ffuf_plan_scan(
     if not check["ok"]:
         return {"ok": False, "error": "blocked ffuf options", "blocked": check["blocked"]}
     args.extend(extra)
+    if not any(a == "-x" or a.startswith("-x=") for a in extra):
+        from argusai.core.infra.outbound_proxy import get_target_proxy_http_url
+
+        proxy_url = get_target_proxy_http_url()
+        if proxy_url:
+            args.extend(["-x", proxy_url])
 
     return {
         "ok": True,

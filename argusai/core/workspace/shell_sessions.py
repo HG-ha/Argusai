@@ -158,13 +158,33 @@ class ShellSessionManager:
                 driver_path.write_bytes(b"\xef\xbb\xbf" + payload)
 
         argv = _interactive_argv(shell_name, driver_path)
+
+        from argusai.core.infra.shell_proxy_inject import (
+            apply_shell_proxy_injection,
+            resolve_shim_python_executable,
+            wrap_argv_with_strict_net_sandbox,
+        )
+        from argusai.core.workspace.session_sandbox import _with_python_sitecustomize
+
+        injected_env, proxy_meta = apply_shell_proxy_injection(
+            env,
+            sandbox_root=root,
+            python_executable=resolve_shim_python_executable(root),
+        )
+        if proxy_meta.get("injected"):
+            child_env: dict[str, str] | None = _with_python_sitecustomize(root, injected_env)
+            spawn_argv = wrap_argv_with_strict_net_sandbox(argv, proxy_meta)
+        else:
+            child_env = env
+            spawn_argv = argv
+
         ensure_valid_stdio()
         log_fh = open(log_path, "wb")  # noqa: SIM115 — kept open for child lifetime
         try:
             proc = subprocess.Popen(
-                argv,
+                spawn_argv,
                 cwd=str(root),
-                env=env,
+                env=child_env,
                 stdin=subprocess.PIPE,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,

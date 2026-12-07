@@ -121,11 +121,47 @@ class CommandRunner:
             }
 
         ensure_valid_stdio()
+        from pathlib import Path
+        import tempfile
+
+        from argusai.core.infra.shell_proxy_inject import (
+            _SHIMMED_COMMANDS,
+            apply_shell_proxy_injection,
+            resolve_shim_python_executable,
+            wrap_argv_with_strict_net_sandbox,
+        )
+
+        try:
+            from argusai.core.paths import PathManager
+
+            shim_root = PathManager().app_root / "runtime_proxy_inject"
+            shim_root.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            shim_root = Path(tempfile.gettempdir()) / "argusai-proxy-inject"
+
+        injected_env, proxy_meta = apply_shell_proxy_injection(
+            None,
+            sandbox_root=shim_root,
+            python_executable=resolve_shim_python_executable(None),
+        )
+        exec_path = check["path"]
+        child_env: dict[str, str] | None = None
+        if proxy_meta.get("injected"):
+            child_env = injected_env
+            shim_dir = proxy_meta.get("shim_dir")
+            cmd_lower = str(req.command or "").strip().lower()
+            if shim_dir and cmd_lower in _SHIMMED_COMMANDS:
+                is_win = platform.system().lower().startswith("win")
+                candidate = Path(shim_dir) / (f"{cmd_lower}.cmd" if is_win else cmd_lower)
+                if candidate.is_file():
+                    exec_path = str(candidate)
+        spawn_argv = wrap_argv_with_strict_net_sandbox([exec_path, *req.args], proxy_meta)
+
         stdin_fd = devnull_stdin_fd()
         try:
             proc = await asyncio.create_subprocess_exec(
-                check["path"],
-                *req.args,
+                *spawn_argv,
+                env=child_env,
                 stdin=stdin_fd if stdin_fd is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,

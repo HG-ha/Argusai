@@ -256,6 +256,12 @@ def sqlmap_plan_scan(
     if headers:
         argv += ["--headers", headers]
     argv += _split_extra_args(extra_args)
+    if not any(a == "--proxy" or a.startswith("--proxy=") for a in argv):
+        from argusai.core.infra.outbound_proxy import get_target_proxy_http_url
+
+        proxy_url = get_target_proxy_http_url()
+        if proxy_url:
+            argv.append(f"--proxy={proxy_url}")
 
     check = validate_sqlmap_args(argv[2:], allow_enumeration=allow_enumeration)
     return {
@@ -339,11 +345,14 @@ async def sqlmap_run_scan(
         parameter or "-",
         " ".join(plan.get("args", [])[:4]),
     )
+    from argusai.core.infra.shell_proxy_inject import apply_shell_proxy_injection
+
+    sqlmap_env, _ = apply_shell_proxy_injection({**os.environ, "PYTHONUTF8": "1"})
     proc = await asyncio.create_subprocess_exec(
         plan["command"],
         *plan["args"],
         cwd=plan.get("cwd") or None,
-        env={**os.environ, "PYTHONUTF8": "1"},
+        env=sqlmap_env,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,

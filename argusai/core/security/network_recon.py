@@ -265,6 +265,21 @@ def parse_ports(ports: str | list[int] | None, *, max_ports: int = 256) -> list[
 
 
 def resolve_host(host: str) -> list[str]:
+    from argusai.core.infra.outbound_proxy import (
+        get_runtime_outbound_config,
+        host_matches_bypass,
+        resolve_target_upstream_url,
+    )
+
+    cfg = get_runtime_outbound_config()
+    upstream, bypass = resolve_target_upstream_url(cfg=cfg)
+    if upstream and cfg.proxy_dns and not host_matches_bypass(host, bypass):
+        # Avoid local DNS leak when outbound proxy remote DNS is active.
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            return [host.strip("[]")]
+        except ValueError:
+            return []
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except OSError:
@@ -295,9 +310,11 @@ def _read_http(sock: socket.socket, host: str, port: int) -> tuple[str, dict[str
 
 
 def _probe_port_sync(host: str, port: int, timeout: float) -> PortProfile:
+    from argusai.core.infra.outbound_proxy import create_proxied_socket
+
     fp = ServiceFingerprint()
     try:
-        raw_sock = socket.create_connection((host, port), timeout=timeout)
+        raw_sock = create_proxied_socket(host, port, timeout=timeout)
     except OSError as exc:
         return PortProfile(port=port, state="closed", reason=exc.__class__.__name__, fingerprint=fp)
     with raw_sock:

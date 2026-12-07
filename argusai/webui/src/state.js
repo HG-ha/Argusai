@@ -36,7 +36,27 @@ export const state = reactive({
   titlebarInsetLeft: 0,        // macOS: left space reserved for the traffic lights
   assistantDocked: readBoolStorage(ASSISTANT_DOCKED_KEY, defaultDocked),
   assistantDockWidth: readIntStorage(ASSISTANT_DOCK_WIDTH_KEY, 440),
+  outboundProxy: {
+    active: false,
+    mode: "direct",
+    proxy_redacted: "",
+    proxy_dns: true,
+    apply_to_shell: true,
+    strict_sandbox_net: false,
+  },
 });
+
+export function setOutboundProxyStatus(status) {
+  if (!status || typeof status !== "object") return;
+  state.outboundProxy = {
+    active: !!status.active,
+    mode: String(status.mode || "direct"),
+    proxy_redacted: String(status.proxy_redacted || ""),
+    proxy_dns: status.proxy_dns !== false,
+    apply_to_shell: status.apply_to_shell !== false,
+    strict_sandbox_net: !!status.strict_sandbox_net,
+  };
+}
 
 export function isMacPlatform() {
   if (state.platform) return state.platform === "darwin";

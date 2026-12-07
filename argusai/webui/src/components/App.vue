@@ -15,7 +15,7 @@ import {
   ruRU, dateRuRU,
 } from 'naive-ui'
 import { route, navigate } from '../router.js'
-import { ASSISTANT_DOCKED_KEY, formatShortcut, toast, showToast, state } from '../state.js'
+import { ASSISTANT_DOCKED_KEY, formatShortcut, toast, showToast, state, setOutboundProxyStatus } from '../state.js'
 import { i18n, t } from '../i18n.js'
 import { isImeKeydown } from '../ime.js'
 import LocaleSelect from './LocaleSelect.vue'
@@ -737,6 +737,9 @@ onMounted(() => {
   // The native launcher starts this probe before WebView boot. Calling the
   // idempotent ensure endpoint here also covers dev/Vite and embedded hosts.
   api.ensureMcpStartupProbe().catch(() => {})
+  api.getOutboundProxyStatus().then((r) => {
+    if (r && r.ok) setOutboundProxyStatus(r)
+  }).catch(() => {})
   window.addEventListener('keydown', onAppGlobalKeydown)
   window.addEventListener('argusai:open-assistant', handleOpenAssistantEvent)
   window.addEventListener('argusai:close-assistant', handleCloseAssistantEvent)

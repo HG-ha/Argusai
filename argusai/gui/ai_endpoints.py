@@ -245,9 +245,9 @@ class AIEndpointsMixin:
             )
 
         async def _fetch() -> dict[str, Any]:
-            from argusai.core.infra.httpx_client import direct_async_client
+            from argusai.core.infra.httpx_client import ai_async_client
 
-            async with direct_async_client(timeout=timeout, verify=False) as client:
+            async with ai_async_client(endpoint=ep, timeout=timeout, verify=False) as client:
                 resp = await client.get(f"{base_url}/models", headers=_auth_headers())
                 resp.raise_for_status()
                 data = resp.json()
@@ -271,11 +271,11 @@ class AIEndpointsMixin:
                 return payload if payload["models"] else {**_curated(source="empty"), "model_capabilities": caps}
 
         async def _curated_with_probe(**extra: Any) -> dict[str, Any]:
-            from argusai.core.infra.httpx_client import direct_async_client
+            from argusai.core.infra.httpx_client import ai_async_client
 
             payload = _curated(**extra)
             try:
-                async with direct_async_client(timeout=min(float(timeout or 30), 20.0), verify=False) as client:
+                async with ai_async_client(endpoint=ep, timeout=min(float(timeout or 30), 20.0), verify=False) as client:
                     payload["model_capabilities"] = await _probe_current(client, {})
             except Exception:
                 payload.setdefault("model_capabilities", {})

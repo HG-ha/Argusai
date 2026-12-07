@@ -43,7 +43,8 @@ from argusai.core.ai_provider_catalog import (
     get_provider_preset,
     resolve_provider_id_for,
 )
-from argusai.core.infra.httpx_client import direct_async_client
+from argusai.core.infra.httpx_client import ai_async_client
+from argusai.core.infra.outbound_proxy import normalize_endpoint_proxy_mode
 
 log = logging.getLogger("argusai.ai")
 
@@ -892,6 +893,9 @@ class AIConfig:
     thinking_budget_tokens: int = 1024
     # Unified thinking intensity. Mapped per vendor in ``ai_thinking``.
     thinking_effort: str = DEFAULT_EFFORT
+    # Optional per-endpoint proxy override ("inherit" | "system" | "direct" | "custom").
+    proxy_mode: str = "inherit"
+    proxy_url: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1041,6 +1045,8 @@ class AIEndpoint:
     image_in: bool = False
     video_in: bool = False
     audio_in: bool = False
+    proxy_mode: str = "inherit"  # "inherit" | "system" | "direct" | "custom"
+    proxy_url: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1071,6 +1077,8 @@ class AIEndpoint:
             "image_in": bool(self.image_in),
             "video_in": bool(self.video_in),
             "audio_in": bool(self.audio_in),
+            "proxy_mode": normalize_endpoint_proxy_mode(self.proxy_mode),
+            "proxy_url": str(self.proxy_url or "").strip(),
         }
 
     def model_catalog(self) -> list[str]:
@@ -1105,6 +1113,8 @@ class AIEndpoint:
             video_in=bool(caps.get("video_in")),
             audio_in=bool(caps.get("audio_in")),
             capability_source=dict(caps.get("sources") or {}),
+            proxy_mode=normalize_endpoint_proxy_mode(self.proxy_mode),
+            proxy_url=str(self.proxy_url or "").strip(),
         )
 
     @classmethod
@@ -1159,6 +1169,8 @@ class AIEndpoint:
         # so the enrichment fallback never sees "video yes, images no".
         if data.get("video_in"):
             data["image_in"] = True
+        data["proxy_mode"] = normalize_endpoint_proxy_mode(raw.get("proxy_mode"))
+        data["proxy_url"] = str(raw.get("proxy_url") or "").strip()
         data["model_limits"] = normalize_model_limits(
             data.get("model_limits") or raw.get("model_limits")
         )
@@ -1298,7 +1310,8 @@ class OpenAICompatibleProvider(AIProvider):
             default_ai_client_headers(),
             config.extra_headers,
         )
-        self._client = direct_async_client(
+        self._client = ai_async_client(
+            endpoint=config,
             base_url=config.base_url.rstrip("/"),
             headers=headers,
             timeout=config.timeout,
@@ -1789,7 +1802,8 @@ class AnthropicProvider(AIProvider):
             default_ai_client_headers(),
             config.extra_headers,
         )
-        self._client = direct_async_client(
+        self._client = ai_async_client(
+            endpoint=config,
             base_url=config.base_url.rstrip("/"),
             headers=headers,
             timeout=config.timeout,

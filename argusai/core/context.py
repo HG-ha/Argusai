@@ -37,6 +37,7 @@ class ContextSettings:
     follow_redirects: bool = True
     cdp_url: str | None = None  # if set, attach to an already-running Chrome
     extra_http2: bool = False
+    proxy: str | None = None  # None = inherit global outbound_proxy, "direct" = force direct, or proxy URL
     ai_config: Any | None = None  # AIConfig from core/ai.py, optional (CLI override)
     ai_endpoints: list[Any] | None = None  # list[AIEndpoint] from settings, optional
 
@@ -61,13 +62,15 @@ class Context:
     async def __aenter__(self) -> "Context":
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self._http_sem = asyncio.Semaphore(self.settings.http_concurrency)
-        self._http = httpx.AsyncClient(
+        from argusai.core.infra.httpx_client import target_async_client
+
+        self._http = target_async_client(
+            proxy_override=self.settings.proxy,
             timeout=self.settings.timeout,
             verify=self.settings.verify_tls,
             follow_redirects=self.settings.follow_redirects,
             http2=self.settings.extra_http2,
             headers={"User-Agent": self.settings.user_agent},
-            trust_env=False,
         )
         # Lazy-init AI provider if configured (override first, then endpoints)
         if self.settings.ai_config or self.settings.ai_endpoints:
@@ -144,6 +147,9 @@ class Context:
 
             self._playwright = await async_playwright().start()
             s = self.settings
+            from argusai.core.infra.outbound_proxy import get_target_playwright_proxy
+
+            pw_proxy = get_target_playwright_proxy(override_proxy=s.proxy)
             if s.cdp_url:
                 self._browser = await self._playwright.chromium.connect_over_cdp(s.cdp_url)
                 self._browser_ctx = (
@@ -154,21 +160,27 @@ class Context:
             elif s.browser_persist:
                 profile = self.work_dir / ".profile"
                 profile.mkdir(parents=True, exist_ok=True)
-                self._browser_ctx = await self._playwright.chromium.launch_persistent_context(
-                    user_data_dir=str(profile),
-                    channel=s.browser_channel,
-                    headless=s.headless,
-                    slow_mo=s.browser_slow_mo,
-                    user_agent=s.user_agent,
-                    args=["--no-first-run", "--no-default-browser-check"],
-                )
+                launch_kwargs: dict[str, Any] = {
+                    "user_data_dir": str(profile),
+                    "channel": s.browser_channel,
+                    "headless": s.headless,
+                    "slow_mo": s.browser_slow_mo,
+                    "user_agent": s.user_agent,
+                    "args": ["--no-first-run", "--no-default-browser-check"],
+                }
+                if pw_proxy:
+                    launch_kwargs["proxy"] = pw_proxy
+                self._browser_ctx = await self._playwright.chromium.launch_persistent_context(**launch_kwargs)
                 self._browser = self._browser_ctx.browser
             else:
-                self._browser = await self._playwright.chromium.launch(
-                    channel=s.browser_channel,
-                    headless=s.headless,
-                    slow_mo=s.browser_slow_mo,
-                )
+                launch_kwargs = {
+                    "channel": s.browser_channel,
+                    "headless": s.headless,
+                    "slow_mo": s.browser_slow_mo,
+                }
+                if pw_proxy:
+                    launch_kwargs["proxy"] = pw_proxy
+                self._browser = await self._playwright.chromium.launch(**launch_kwargs)
                 self._browser_ctx = await self._browser.new_context(user_agent=s.user_agent)
             return self._browser_ctx
 

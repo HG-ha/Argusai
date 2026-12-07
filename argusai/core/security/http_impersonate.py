@@ -189,8 +189,18 @@ async def http_request_impersonate(
         "verify": bool(verify),
         "impersonate": impersonate,
     }
-    if proxy:
-        request_kwargs["proxies"] = {"http": proxy, "https": proxy}
+    effective_proxy = str(proxy or "").strip()
+    if not effective_proxy:
+        from argusai.core.infra.outbound_proxy import (
+            get_runtime_outbound_config,
+            get_target_proxy_http_url,
+            url_matches_bypass,
+        )
+
+        if not url_matches_bypass(target, get_runtime_outbound_config().bypass):
+            effective_proxy = get_target_proxy_http_url() or ""
+    if effective_proxy:
+        request_kwargs["proxies"] = {"http": effective_proxy, "https": effective_proxy}
 
     try:
         async with cc_requests.AsyncSession(impersonate=impersonate) as session:

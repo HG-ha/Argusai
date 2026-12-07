@@ -7393,6 +7393,16 @@ watch(input, (newVal) => {
             <span>{{ assistantRunStatus.label }}</span>
           </div>
           <button
+            v-if="state.outboundProxy?.active"
+            type="button"
+            class="assistant-proxy-pill"
+            :title="t('assistant.outboundProxyBadgeTitle', { proxy: state.outboundProxy.proxy_redacted || state.outboundProxy.mode })"
+            @click.stop="navigate('/settings/network')"
+          >
+            <span class="assistant-proxy-dot" aria-hidden="true"></span>
+            <span>{{ t('assistant.outboundProxyBadge') }}</span>
+          </button>
+          <button
             class="icon-btn"
             :class="{ active: sandboxBrowser.state.open && sandboxBrowser.state.sessionId === activeTab?.sessionId }"
             :title="t('assistant.sandboxWorkbench')"
@@ -9650,6 +9660,32 @@ watch(input, (newVal) => {
   background: var(--accent-2, #4f8cff);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent);
   animation: assistant-status-pulse 1.2s ease-in-out infinite;
+}
+.assistant-proxy-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--ok, #22c55e) 32%, var(--border));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ok, #22c55e) 10%, transparent);
+  color: var(--ink);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.assistant-proxy-pill:hover {
+  background: color-mix(in srgb, var(--ok, #22c55e) 18%, transparent);
+  border-color: color-mix(in srgb, var(--ok, #22c55e) 55%, var(--border));
+}
+.assistant-proxy-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: var(--ok, #22c55e);
 }
 
 /* ── Tab bar ──────────────────────────────────────────────────────────── */

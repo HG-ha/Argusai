@@ -93,6 +93,8 @@ export const api = {
   // Settings
   getSettings: () => call("get_settings"),
   saveSettings: (data) => call("save_settings", data),
+  getOutboundProxyStatus: () => call("get_outbound_proxy_status"),
+  testOutboundProxy: (cfg) => call("test_outbound_proxy", cfg || null),
   chooseDataRootDirectory: (initialDir) => call("choose_data_root_directory", initialDir || ""),
   previewDataRootChange: (newRoot) => call("preview_data_root_change", newRoot || ""),
   applyDataRootChange: (newRoot, mode) => call("apply_data_root_change", newRoot || "", mode || "copy"),

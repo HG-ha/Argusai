@@ -124,7 +124,9 @@ async def replay_request(request: dict[str, Any], *, scope: str | list[str] | No
         return {"ok": False, "error": f"target out of authorized scope: {url}", "url": url}
     started = time.time()
     try:
-        async with httpx.AsyncClient(timeout=max(1.0, min(float(timeout or 20.0), 120.0)), verify=False, follow_redirects=True) as client:
+        from argusai.core.infra.httpx_client import target_async_client
+
+        async with target_async_client(timeout=max(1.0, min(float(timeout or 20.0), 120.0)), verify=False, follow_redirects=True) as client:
             resp = await client.request(
                 str(request.get("method") or "GET").upper(),
                 url,

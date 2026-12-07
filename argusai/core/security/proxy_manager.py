@@ -226,6 +226,14 @@ class ProxyManager:
             log.warning("proxy breakpoint control failed to start", exc_info=True)
             self._control = None
 
+        from argusai.core.infra.outbound_proxy import register_active_mitm_proxy
+
+        register_active_mitm_proxy(
+            config.listen_host,
+            config.listen_port,
+            pre_snapshot=self._system_proxy_snapshot,
+        )
+
         return {
             "ok": True,
             "host": config.listen_host,
@@ -296,6 +304,9 @@ class ProxyManager:
         self._config = None
         self._ready_event = None
         self._startup_error = None
+        from argusai.core.infra.outbound_proxy import clear_active_mitm_proxy
+
+        clear_active_mitm_proxy()
         self._restore_system_proxy()
         return {"ok": True}
 

@@ -42,7 +42,9 @@ async def upload_surface_discover(url: str, *, scope: str | list[str] | None = N
     if not in_scope(url, normalize_scope(scope)):
         return {"ok": False, "error": f"target out of authorized scope: {url}", "url": url}
     try:
-        async with httpx.AsyncClient(timeout=15, verify=False, follow_redirects=True) as client:
+        from argusai.core.infra.httpx_client import target_async_client
+
+        async with target_async_client(timeout=15, verify=False, follow_redirects=True) as client:
             r = await client.get(url)
     except Exception as e:
         return {"ok": False, "error": str(e), "url": url}
@@ -70,7 +72,9 @@ async def upload_verify_access(url: str, marker: str = "argusai-upload-probe", *
     if not in_scope(url, normalize_scope(scope)):
         return {"ok": False, "error": f"target out of authorized scope: {url}", "url": url}
     try:
-        async with httpx.AsyncClient(timeout=15, verify=False, follow_redirects=True) as client:
+        from argusai.core.infra.httpx_client import target_async_client
+
+        async with target_async_client(timeout=15, verify=False, follow_redirects=True) as client:
             r = await client.get(url)
     except Exception as e:
         return {"ok": False, "error": str(e), "url": url}

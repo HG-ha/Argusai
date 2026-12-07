@@ -301,6 +301,31 @@ class BrowserHub:
                 connected = bool(self._browser and self._browser.is_connected())
             except Exception:
                 connected = False
+            from argusai.core.infra.outbound_proxy import (
+                get_target_playwright_proxy,
+                runtime_proxy_generation,
+            )
+
+            proxy_gen = runtime_proxy_generation()
+            if (
+                connected
+                and not self._attached_endpoint
+                and getattr(self, "_launched_proxy_gen", -1) != proxy_gen
+            ):
+                # Outbound proxy configuration changed since this managed browser
+                # launched; recycle it cleanly so new traffic uses the new proxy.
+                if self._context is not None:
+                    try:
+                        await self._context.close()
+                    except Exception:
+                        pass
+                    self._context = None
+                try:
+                    await self._browser.close()
+                except Exception:
+                    pass
+                self._browser = None
+                connected = False
             if not connected:
                 if self._attached_endpoint:
                     # Reuse the user's running browser instead of starting
@@ -330,10 +355,14 @@ class BrowserHub:
                     self._resolved_source = "attached_cdp"
                     self._resolved_label = self._attached_endpoint
                     self._context = None
+                    self._launched_proxy_gen = proxy_gen
                     self._launched_at = asyncio.get_event_loop().time()
                 else:
                     engine_obj = getattr(self._pw, self._engine, None) or self._pw.chromium
                     launch_kwargs: dict[str, Any] = {"headless": self._headless}
+                    pw_proxy = get_target_playwright_proxy()
+                    if pw_proxy:
+                        launch_kwargs["proxy"] = pw_proxy
                     # The automation browser must never emit audio: it may run
                     # off-screen and the user only ever sees the muted mirror, so
                     # a page that autoplays video/audio would otherwise leak
@@ -379,6 +408,7 @@ class BrowserHub:
                             ) from e
                         raise
                     self._context = None
+                    self._launched_proxy_gen = proxy_gen
                     self._launched_at = asyncio.get_event_loop().time()
             if self._context is None:
                 if self._attached_endpoint:
