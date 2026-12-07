@@ -176,6 +176,9 @@ def test_runtime_normalization_includes_cursor_codex_claude_presets() -> None:
     assert by_id["codex-acp"]["args"] == ["-y", "@agentclientprotocol/codex-acp"]
     assert by_id["claude-code-acp"]["command"] == "npx"
     assert by_id["claude-code-acp"]["args"] == ["-y", "@agentclientprotocol/claude-agent-acp"]
+    assert by_id["antigravity-acp"]["name"] == "Google Antigravity"
+    assert by_id["antigravity-acp"]["command"] == "agy"
+    assert by_id["antigravity-acp"]["args"] == ["acp"]
 
 
 def test_session_runtime_binding_persists_acp_config() -> None:

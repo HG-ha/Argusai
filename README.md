@@ -218,7 +218,7 @@ flowchart TB
     Input["桌面 / 悬浮球 / CLI<br/>手机等设备的配对通讯渠道"] --> Session["会话执行控制<br/>session_id / 运行锁 / runtime 绑定"]
     Events["间隔 / Cron<br/>Webhook / 文件变化"] --> Session
     Session --> Native["AssistantSession<br/>原生端点 / 流式 Provider<br/>工具循环 / 进展守卫"]
-    Session --> ACP["本地 Agent（ACP）<br/>Codex / Cursor<br/>Claude Code"]
+    Session --> ACP["本地 Agent（ACP）<br/>Codex / Cursor<br/>Claude Code / Antigravity"]
     Native --> Main["主 Agent / 任务编排<br/>计划、委派、工具调用<br/>状态与结果复核"]
     ACP --> Main
 
@@ -278,7 +278,7 @@ flowchart TB
 
 **旧工作可以主动找回。** Agent 根据目标生成检索词，必要时换词重查，从命中记录定位旧会话、消息与任务线索，回读原文和证据，再核验关联任务的当前状态继续工作。可检索的长期记录能够远超单次模型请求的上下文窗口，本轮只取需要的材料。检索覆盖本机当前数据环境中保存的会话；普通渠道入站消息发起的查询还受配对身份可访问会话的范围限制。用法与承接旧任务的示例见[跨会话长期记忆](wiki/Agent-and-Sessions.md#跨会话长期记忆与材料承接)。
 
-**模型端点与本地 Agent 都能驱动工作。** 可以使用自己配置的 AI 端点，也可以通过 ACP 接入已在本机安装、登录的 Codex、Cursor、Claude Code 等 Agent，让它们在 ArgusAI 内工作，并经工具桥调用工作台能力。ACP 主对话无需重复配置 ArgusAI 原生端点；原生子 Agent、小队成员及其他 AI 分析任务使用各自的运行时与模型配置。
+**模型端点与本地 Agent 都能驱动工作。** 可以使用自己配置的 AI 端点，也可以通过 ACP 接入已在本机安装、登录的 Codex、Cursor、Claude Code、Google Antigravity 等 Agent，让它们在 ArgusAI 内工作，并经工具桥调用工作台能力。ACP 主对话无需重复配置 ArgusAI 原生端点；原生子 Agent、小队成员及其他 AI 分析任务使用各自的运行时与模型配置。
 
 **一部手机，也能接续电脑与服务器上的工作。** 在 QQ、飞书、Telegram 等渠道完成配对后，手机、平板或另一台电脑都能成为任务入口，用于下达任务、查看进度、接收报告和文件。Agent 通过工作宿主上已配置的 SSH、MCP 或其他连接处理可达电脑与服务器上的任务，桌面控制操作运行工具的宿主桌面，结果可回传到当前配对渠道。接入方式见[扩展与通讯渠道](wiki/Integrations.md)。
 

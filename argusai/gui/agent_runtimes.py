@@ -255,6 +255,7 @@ class AgentRuntimesMixin:
     def choose_agent_runtime_executable(self, initial_path: str = "") -> dict[str, Any]:
         """Choose a custom ACP executable without requiring a typed path."""
         try:
+            import sys
             import webview
 
             window = getattr(self, "_window", None) or (webview.windows[0] if webview.windows else None)
@@ -267,13 +268,15 @@ class AgentRuntimesMixin:
                 initial_dir = candidate
             else:
                 initial_dir = Path.home()
-            picked = window.create_file_dialog(
-                webview.OPEN_DIALOG,
-                directory=str(initial_dir.resolve()),
-                file_types=(
+            dialog_kwargs: dict[str, Any] = {"directory": str(initial_dir.resolve())}
+            if sys.platform == "win32":
+                dialog_kwargs["file_types"] = (
                     "Executables (*.exe;*.cmd;*.bat;*.com;*.ps1)",
                     "All files (*.*)",
-                ),
+                )
+            picked = window.create_file_dialog(
+                webview.OPEN_DIALOG,
+                **dialog_kwargs,
             )
             if not picked:
                 return {"ok": False, "cancelled": True}

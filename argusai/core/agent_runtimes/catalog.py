@@ -88,6 +88,18 @@ BUILTIN_AGENT_RUNTIMES: tuple[AgentRuntimeConfig, ...] = (
         preset=True,
         notes="Requires Node.js/npm. Uses the official Claude Code ACP adapter via npx.",
     ),
+    AgentRuntimeConfig(
+        id="antigravity-acp",
+        name="Google Antigravity",
+        backend="acp",
+        command="agy",
+        args=("acp",),
+        preset=True,
+        notes=(
+            "Google Antigravity CLI ACP server (`agy acp`). Authenticate first "
+            "via `agy` or `agy acp --login`."
+        ),
+    ),
 )
 
 

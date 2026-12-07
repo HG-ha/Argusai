@@ -220,7 +220,7 @@ flowchart TB
     Input["Desktop / floating entry / CLI<br/>Paired chat on a phone or other device"] --> Session["Session execution control<br/>session_id / run lock / runtime binding"]
     Events["Interval / Cron<br/>Webhook / file changes"] --> Session
     Session --> Native["AssistantSession<br/>Native endpoints / streaming provider<br/>Tool loop / progress guards"]
-    Session --> ACP["Local Agent via ACP<br/>Codex / Cursor<br/>Claude Code"]
+    Session --> ACP["Local Agent via ACP<br/>Codex / Cursor<br/>Claude Code / Antigravity"]
     Native --> Main["Main Agent / task coordination<br/>Plan, delegate and call tools<br/>Review state and results"]
     ACP --> Main
 
@@ -280,7 +280,7 @@ See [Agent runtime and data flow](wiki/Architecture-and-Development.md#agent-运
 
 **Retrieve earlier work when it matters.** The Agent forms search queries, refines them when needed, locates previous sessions, messages and task references, then reads original text and evidence and checks the related task's current state before continuing. Searchable long-term records can extend far beyond a single model request's context window; only relevant material is brought into the current turn. Search covers saved sessions in the current local data environment; queries from ordinary incoming channel messages are also limited by the paired identity's accessible sessions. See [cross-session memory and task handoffs](wiki/Agent-and-Sessions.md#跨会话长期记忆与材料承接) for usage examples.
 
-**Use model endpoints or a local Agent.** Configure AI endpoints directly, or connect locally installed and signed-in Agents such as Codex, Cursor and Claude Code through ACP. They can work inside ArgusAI and call workbench capabilities through its tool bridge. An ACP main conversation does not require a separate native ArgusAI model endpoint; native subagents, team members and other AI analysis tasks use their own runtime and model configuration.
+**Use model endpoints or a local Agent.** Configure AI endpoints directly, or connect locally installed and signed-in Agents such as Codex, Cursor, Claude Code and Google Antigravity through ACP. They can work inside ArgusAI and call workbench capabilities through its tool bridge. An ACP main conversation does not require a separate native ArgusAI model endpoint; native subagents, team members and other AI analysis tasks use their own runtime and model configuration.
 
 **Continue work on PCs and servers from your phone.** Pair QQ, Feishu, Telegram or another supported channel to send tasks, check progress and receive reports and files from a phone, tablet or another computer. The Agent uses SSH, MCP or other connections configured on its work host to operate reachable computers and servers. Desktop control acts on the desktop hosting the tool, and results can return to the paired channel. See [integrations and messaging](wiki/Integrations.md).
 
