@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "version": "0.1.19",
+  "published_at": "2026-12-11T13:21:13Z",
+  "release_url": "https://github.com/HG-ha/Argusai/releases/tag/v0.1.19",
+  "notes": "# ArgusAI v0.1.19\n\n- 新增 `/autoapprove [on|off|status]`（别名 `/auto`），CLI 与通讯渠道均可用：让当前对话进入与原生端点相同的完全自动审批模式，Codex 等本地 Agent 自带工具的授权请求也不再询问。开启前需确认，`/allow off` 同样会退出。\n- 渠道新建对话时收到两张独立卡片：一键开启（工具放行改为全部，含高危，可改选仅普通工具）与自动审批（全部放行 / 仅普通工具）。\n- 修复飞书卡片按钮只有第一次点击有效的问题：`/agent` 列表的序号按钮现在可以连续点击。",
+  "assets": {
+    "win-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.19/ArgusAI-0.1.19-win-x64-setup.exe",
+      "sha256": "d4c201866cbb9d65bcb2d6430d96ba9ac88c31dba1889af65cc4dca7de026dfa",
+      "size": 90106287
+    },
+    "win-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.19/ArgusAI-0.1.19-win-arm64-setup.exe",
+      "sha256": "b379db9946c5b24ab87b0b318bc0339d0ec62db0bcf4a59e2d46ed4c693f182b",
+      "size": 78737242
+    },
+    "linux-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.19/ArgusAI-0.1.19-linux-x64.tar.gz",
+      "sha256": "a75a5aff7599db86bf2c22f79aee2c7dad861f3e4dc761fb880087f82371e907",
+      "size": 133574020
+    },
+    "linux-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.19/ArgusAI-0.1.19-linux-arm64.tar.gz",
+      "sha256": "f7de9e341533ede793738e8f3c8e7a1713561cf2c703d31cf1bba0627233a07c",
+      "size": 124879246
+    },
+    "macos-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.19/ArgusAI-0.1.19-macos-arm64.dmg",
+      "sha256": "356ac661638daf9594716e7e6739e1a9a6109ad0d64458f50d8d1e4651df3173",
+      "size": 122320957
+    }
+  },
+  "shell_assets": {
+    "win-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.19/ArgusAI-0.1.19-shell-win-x64.zip",
+      "sha256": "58429eabf297a7d82ceb56d4e696a15e0cafe2dc418299b17b350ce2fa017343",
+      "size": 98810625
+    },
+    "win-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.19/ArgusAI-0.1.19-shell-win-arm64.zip",
+      "sha256": "9a3321a424152d53237f4358dd891538e34b010084ff7bd42155250cac6427d2",
+      "size": 86679130
+    },
+    "linux-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.19/ArgusAI-0.1.19-shell-linux-x64.tar.gz",
+      "sha256": "dfd3e9d36e44515f87013e90de9c4da80471238def303550615d4dfcbc858288",
+      "size": 150029534
+    },
+    "linux-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.19/ArgusAI-0.1.19-shell-linux-arm64.tar.gz",
+      "sha256": "f4fd5f97ebccd7df41e86202ea1b3155d9f092a9e9376c56a34da4e5a349f72b",
+      "size": 138403477
+    },
+    "macos-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.19/ArgusAI-0.1.19-shell-macos-arm64.tar.gz",
+      "sha256": "95ac896504b2d7d8cf87534afa28a77115a7b4cb2ba8197a76e514a5876163c4",
+      "size": 96152732
+    }
+  }
+}
