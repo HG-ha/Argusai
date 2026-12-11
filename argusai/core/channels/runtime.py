@@ -287,12 +287,18 @@ class ChannelRuntimeManager:
                     reply = self.gateway.handle(event)
             with self._lock:
                 adapter = self._adapters.get(event.channel_id)
-            if adapter is not None and (
-                getattr(reply, "text", "")
-                or getattr(reply, "blocks", ())
-                or getattr(reply, "attachments", ())
-            ):
-                adapter.send(reply)
+            if adapter is not None:
+                # Follow-ups are separate messages (e.g. an independent card),
+                # sent in order after the main reply. One failing never costs
+                # the messages that already went out.
+                for message in (reply, *tuple(getattr(reply, "followups", ()) or ())):
+                    if not (
+                        getattr(message, "text", "")
+                        or getattr(message, "blocks", ())
+                        or getattr(message, "attachments", ())
+                    ):
+                        continue
+                    adapter.send(message)
         except Exception:
             log.exception("channel event handling failed channel_id=%s", event.channel_id)
 

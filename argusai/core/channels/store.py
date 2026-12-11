@@ -332,13 +332,22 @@ class ChannelStore:
         max_entries: int = 5000,
     ) -> bool:
         """Atomically claim one provider event so retries cannot repeat a turn."""
+        # A card click carries the *card's* message id on some providers
+        # (Feishu reports ``open_message_id``), so every button on one card
+        # would share a key and all clicks after the first would be swallowed
+        # as retries. The one-time action token is what identifies a click.
+        delivery_id = (
+            f"action:{event.action_token}"
+            if event.event_kind == "action" and event.action_token
+            else event.message_id
+        )
         parts = (
             event.channel_id,
             event.provider,
             event.external_user_id,
             event.external_chat_id,
             event.external_thread_id,
-            event.message_id,
+            delivery_id,
         )
         event_key = hashlib.sha256(
             "\x1f".join(str(item or "") for item in parts).encode("utf-8")

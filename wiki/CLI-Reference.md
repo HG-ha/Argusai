@@ -141,7 +141,8 @@ argusai chat --session offline-review --once --file note.txt --file request.har 
 | 思考配置 | `/think status` · `/think high` · `/thinking off` | 当前对话；还支持 on、auto、none、minimal、low、medium、xhigh、max，实际能力依端点而定 |
 | 工具与确认 | `/tools` · `/allow pending` · `/deny pending` | 查看待确认工具，按终端确认提示处理 |
 | 单个工具决定 | `/allow CALL_ID` · `/deny CALL_ID` | `CALL_ID` 取自工具确认列表 |
-| 自动允许 | `/allow all` · `/allow off` | 调整当前会话自动允许；高风险规则仍生效 |
+| 自动允许 | `/allow all` · `/allow off` | 调整当前会话自动允许；高风险规则仍生效。`/allow off` 同时退出完全自动审批 |
+| 完全自动审批 | `/autoapprove on` · `/autoapprove off` · `/auto status` | 与 ArgusAI 原生端点相同的会话级模式：全部工具（含高危）与本地 Agent（如 Codex）自带工具的授权请求都自动放行，Agent 自行在选项间做决定。开启前需终端确认；`/auto` 是别名 |
 | 批量拒绝 | `/deny all` | 拒绝当前待处理工具 |
 | 授权状态 | `/greenlight status` · `/greenlight on` · `/greenlight off` | 当前会话授权开关；开启前阅读提示 |
 | 授权后执行目标 | `/greenlight on 只读整理当前附件` | 授权并立即提交目标，会实际运行 Agent |

@@ -611,6 +611,99 @@ def test_model_switch_aborted_by_confirm() -> None:
     assert "abort" in joined.lower() or "取消" in joined
 
 
+def test_needs_tty_confirm_for_autoapprove_on_only() -> None:
+    assert needs_tty_confirm("/autoapprove on")
+    assert needs_tty_confirm("/auto on")
+    assert needs_tty_confirm("/AUTO ON")
+    assert needs_tty_confirm("/autoon")  # IME-glued
+    assert not needs_tty_confirm("/auto")
+    assert not needs_tty_confirm("/autoapprove off")
+    assert not needs_tty_confirm("/autoapprove status")
+
+
+def test_autoapprove_on_asks_then_enters_full_mode(monkeypatch) -> None:
+    api = _FakeApi()
+    prompts: list[tuple[str, bool]] = []
+
+    def _confirm(prompt: str, default: bool) -> bool:
+        prompts.append((prompt, default))
+        return True
+
+    monkeypatch.setattr(
+        "argusai.cli.shell.Confirm.ask",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("Confirm.ask must not run when a TUI confirm is provided")
+        ),
+    )
+    result = dispatch(api, "cli-default", "/autoapprove on", confirm=_confirm)
+
+    assert result.handled
+    assert len(prompts) == 1 and prompts[0][1] is False
+    assert "[amber]" not in prompts[0][0]
+    assert "high-risk" in prompts[0][0].lower() or "高危" in prompts[0][0]
+    assert api.option_calls == [("cli-default", "autoapprove", "on")]
+    joined = "\n".join(result.lines)
+    assert "auto-approve" in joined.lower() or "自动审批" in joined
+
+
+def test_autoapprove_alias_and_aborted_confirm_changes_nothing() -> None:
+    api = _FakeApi()
+    result = dispatch(
+        api, "cli-default", "/auto on", confirm=lambda _prompt, _default: False
+    )
+    assert result.handled
+    assert api.option_calls == []
+    joined = "\n".join(result.lines)
+    assert "abort" in joined.lower() or "取消" in joined
+
+
+def test_autoapprove_off_and_status_need_no_prompt(monkeypatch) -> None:
+    api = _FakeApi()
+    monkeypatch.setattr(
+        "argusai.cli.shell._prompt_confirm",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("no prompt expected")),
+    )
+
+    off = dispatch(api, "cli-default", "/autoapprove off")
+    status = dispatch(api, "cli-default", "/auto")
+
+    assert off.handled and status.handled
+    assert api.option_calls == [
+        ("cli-default", "autoapprove", "off"),
+        ("cli-default", "autoapprove", "status"),
+    ]
+
+
+def test_autoapprove_rejects_bad_argument() -> None:
+    api = _FakeApi()
+    result = dispatch(api, "cli-default", "/autoapprove maybe")
+    assert result.handled
+    assert api.option_calls == []
+    assert any("/autoapprove" in line for line in result.lines)
+
+
+def test_autoapprove_is_completable_and_listed_in_help() -> None:
+    from rich.markup import render
+
+    from argusai.cli.locale import set_locale
+    from argusai.cli.shell import CLI_COMMAND_COMPLETIONS, _help_lines
+
+    assert CLI_COMMAND_COMPLETIONS["/autoapprove"] == ("on", "off", "status")
+    assert CLI_COMMAND_COMPLETIONS["/auto"] == ("on", "off", "status")
+    set_locale("en")
+    assert "/autoapprove [on|off|status]" in str(render("\n".join(_help_lines())).plain)
+
+
+def test_status_shows_full_auto_approve_row() -> None:
+    from argusai.cli.locale import set_locale
+
+    api = _FakeApi()
+    original = api.get_assistant_session
+    api.get_assistant_session = lambda sid: {**original(sid), "auto_approve_mode": True}  # type: ignore[method-assign]
+    set_locale("en")
+    assert "Full auto-approve: on" in "\n".join(dispatch(api, "cli-default", "/status").lines)
+
+
 def test_deny_pending_uses_confirm_path() -> None:
     api = _FakeApi()
     # Inject a pending tool into status responses.

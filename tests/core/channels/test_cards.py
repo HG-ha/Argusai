@@ -319,35 +319,49 @@ def test_gateway_resumes_single_and_batch_user_decisions(tmp_path) -> None:
     assert payload["answers"] == {"q1": "A", "q2": "C"}
 
 
-def test_new_session_offers_ready_mode_button(tmp_path) -> None:
-    store, channel, identity = _paired(tmp_path)
-    settings: list[tuple[str, str, str]] = []
+def _ready_gateway(tmp_path, *, permissions=("chat", "status", "confirm", "configure"), status=None):
+    store, channel, identity = _paired(tmp_path, permissions=permissions)
+    calls: list[tuple[str, str, str]] = []
+    confirmations: list[tuple] = []
 
     def configure(session_id: str, option: str, action: str) -> dict:
-        settings.append((session_id, option, action))
+        calls.append((session_id, option, action))
+        if option == "autoapprove":
+            return {"ok": True, "enabled": action == "on"}
         return {"ok": True, "enabled": True, "message": f"{option}:{action}"}
 
     gateway = ChannelGateway(
         store,
         turn_handler=lambda _params: {"ok": True, "text": "unused"},
-        session_handler=lambda _session_id: {"ok": True},
+        session_handler=lambda _session_id: dict(status or {"ok": True}),
         cancel_handler=lambda _session_id: {"ok": True},
         new_session_handler=lambda _identity: "ready-session",
-        confirmation_handler=lambda *_args: {"ok": True},
+        confirmation_handler=lambda *args: confirmations.append(args) or {"ok": True},
         session_option_handler=configure,
     )
-    created = gateway.handle(ChannelEvent(
+    return gateway, channel, calls, confirmations
+
+
+def _command(gateway: ChannelGateway, channel, text: str, message_id: str) -> ChannelReply:
+    return gateway.handle(ChannelEvent(
         channel_id=channel.id,
         provider="webhook",
         external_user_id="user-1",
         external_chat_id="chat-1",
-        message_id="new",
-        text="/new",
+        message_id=message_id,
+        text=text,
     ))
+
+
+def test_new_session_offers_ready_mode_button(tmp_path) -> None:
+    gateway, channel, settings, _ = _ready_gateway(tmp_path)
+    created = _command(gateway, channel, "/new", "new")
     assert "ready-session" in created.text
     assert created.blocks[0]["title"] == "Quick enable"
+    # Tool scope is a choice on the card: everything, or ordinary tools only.
     assert [item["label"] for item in created.blocks[0]["actions"]] == [
         "Enable all",
+        "Ordinary tools only",
         "Not now",
     ]
     enabled = gateway.handle(_event(
@@ -356,14 +370,365 @@ def test_new_session_offers_ready_mode_button(tmp_path) -> None:
         message_id="enable",
     ))
     assert "Ready mode on" in enabled.text
-    # Ready mode includes Greenlight but keeps high-risk auto-allow behind
-    # the separate /allow all command.
+    assert "incl. high-risk" in enabled.text
+    # "Enable all" now allows high-risk tools too (the ``/allow all`` tier).
     assert settings == [
-        ("ready-session", "tools", "allow_standard"),
+        ("ready-session", "tools", "allow_all"),
         ("ready-session", "live", "on"),
         ("ready-session", "search", "on"),
         ("ready-session", "greenlight", "on"),
     ]
+    settings.clear()
+    narrowed = gateway.handle(_event(
+        channel.id,
+        token=_find_action(created.blocks[0], "Ordinary tools only"),
+        message_id="enable-standard",
+    ))
+    assert "Ready mode on" in narrowed.text
+    assert "incl. high-risk" not in narrowed.text
+    assert settings[0] == ("ready-session", "tools", "allow_standard")
+
+
+def test_ready_mode_card_issued_before_scope_existed_stays_ordinary_only(tmp_path) -> None:
+    gateway, channel, settings, _ = _ready_gateway(tmp_path)
+    _command(gateway, channel, "/new", "new")
+    legacy = gateway.store.issue_action(
+        channel_id=channel.id,
+        identity_id=gateway.store.list_identities_for_session("ready-session")[0].id,
+        session_id="ready-session",
+        payload={"kind": "session_ready_mode", "enabled": True},
+    )
+    reply = gateway.handle(_event(channel.id, token=legacy, message_id="legacy"))
+    assert "Ready mode on" in reply.text
+    assert settings[0] == ("ready-session", "tools", "allow_standard")
+
+
+def test_new_session_approval_card_is_a_separate_message(tmp_path) -> None:
+    gateway, channel, settings, _ = _ready_gateway(tmp_path)
+    created = _command(gateway, channel, "/new", "new")
+    # Never part of the quick-enable card: it renders as its own message.
+    assert len(created.blocks) == 1
+    assert len(created.followups) == 1
+    card = created.followups[0].blocks[0]
+    assert card["title"] == "Auto-approval"
+    assert [item["label"] for item in card["actions"]] == [
+        "Allow everything",
+        "Ordinary tools only",
+        "Not now",
+    ]
+    assert not any(
+        item["label"] == "Allow everything" for item in created.blocks[0]["actions"]
+    )
+    allowed = gateway.handle(_event(
+        channel.id,
+        token=_find_action(card, "Allow everything"),
+        message_id="approve-all",
+    ))
+    assert "Full auto-approve is on" in allowed.text
+    assert settings == [("ready-session", "autoapprove", "on")]
+    settings.clear()
+    narrowed = gateway.handle(_event(
+        channel.id,
+        token=_find_action(card, "Ordinary tools only"),
+        message_id="approve-standard",
+    ))
+    assert "high-risk tools still ask" in narrowed.text
+    assert settings == [("ready-session", "tools", "allow_standard")]
+    skipped = gateway.handle(_event(
+        channel.id,
+        token=_find_action(card, "Not now"),
+        message_id="approve-skip",
+    ))
+    assert skipped.text == "Cancelled." or "cancel" in skipped.text.lower()
+    assert settings == [("ready-session", "tools", "allow_standard")]
+
+
+def test_new_session_cards_hide_everything_option_without_confirm_permission(tmp_path) -> None:
+    gateway, channel, settings, _ = _ready_gateway(
+        tmp_path, permissions=("chat", "status", "configure")
+    )
+    created = _command(gateway, channel, "/new", "new")
+    assert [item["label"] for item in created.blocks[0]["actions"]] == [
+        "Ordinary tools only",
+        "Not now",
+    ]
+    card = created.followups[0].blocks[0]
+    assert [item["label"] for item in card["actions"]] == [
+        "Ordinary tools only",
+        "Not now",
+    ]
+    # A hand-forged token for the "everything" tier must be refused too.
+    identity = gateway.store.list_identities_for_session("ready-session")[0]
+    forged = gateway.store.issue_action(
+        channel_id=channel.id,
+        identity_id=identity.id,
+        session_id="ready-session",
+        payload={"kind": "session_auto_approve", "mode": "all"},
+    )
+    refused = gateway.handle(_event(channel.id, token=forged, message_id="forged"))
+    assert "confirm and configure" in refused.text
+    forged_ready = gateway.store.issue_action(
+        channel_id=channel.id,
+        identity_id=identity.id,
+        session_id="ready-session",
+        payload={"kind": "session_ready_mode", "enabled": True, "scope": "all"},
+    )
+    refused_ready = gateway.handle(_event(channel.id, token=forged_ready, message_id="forged2"))
+    assert "not allowed" in refused_ready.text
+    assert settings == []
+
+
+def test_new_session_without_configure_gets_no_cards(tmp_path) -> None:
+    gateway, channel, _settings, _ = _ready_gateway(tmp_path, permissions=("chat", "status"))
+    created = _command(gateway, channel, "/new", "new")
+    assert created.blocks == ()
+    assert created.followups == ()
+
+
+def test_autoapprove_command_asks_before_enabling(tmp_path) -> None:
+    status = {
+        "ok": True,
+        "pending_tools": [
+            {"id": "call-1", "name": "run_shell_snippet", "pending_id": "pending-1", "version": 2},
+        ],
+    }
+    gateway, channel, settings, confirmations = _ready_gateway(tmp_path, status=status)
+    gateway.store.bind_identity(
+        gateway.store.list_identities_for_session("session-1")[0].id, "ready-session"
+    )
+    prompt = _command(gateway, channel, "/autoapprove on", "ask")
+    assert settings == []  # nothing changes until the card is confirmed
+    assert prompt.blocks[0]["title"] == "Enter full auto-approve mode?"
+    enabled = gateway.handle(_event(
+        channel.id,
+        token=_find_action(prompt.blocks[0], "Full auto-approve"),
+        message_id="confirm-on",
+    ))
+    assert "Full auto-approve is on" in enabled.text
+    assert settings == [("ready-session", "autoapprove", "on")]
+    # What was already waiting is released, exactly like ``/allow all``.
+    assert confirmations[0][1]["type"] == "batch_confirmation_decision"
+    assert confirmations[0][1]["decisions"] == {"call-1": "allow"}
+
+
+def test_autoapprove_command_aliases_off_status_and_usage(tmp_path) -> None:
+    gateway, channel, settings, _ = _ready_gateway(
+        tmp_path, status={"ok": True, "auto_approve_mode": True}
+    )
+    gateway.store.bind_identity(
+        gateway.store.list_identities_for_session("session-1")[0].id, "ready-session"
+    )
+    assert "is on" in _command(gateway, channel, "/auto", "s1").text
+    assert "is on" in _command(gateway, channel, "/autoapprove status", "s2").text
+    assert "Enter full auto-approve" in _command(gateway, channel, "/auto on", "s3").blocks[0]["title"]
+    # IME-glued toggles resolve like the other commands.
+    assert "Enter full auto-approve" in _command(gateway, channel, "/autoon", "s4").blocks[0]["title"]
+    off = _command(gateway, channel, "/autoapprove off", "s5")
+    assert "is off" in off.text
+    assert settings == [("ready-session", "autoapprove", "off")]
+    assert "Usage: /autoapprove" in _command(gateway, channel, "/auto maybe", "s6").text
+
+
+def test_autoapprove_command_permissions(tmp_path) -> None:
+    gateway, channel, settings, _ = _ready_gateway(
+        tmp_path, permissions=("chat", "status", "configure")
+    )
+    gateway.store.bind_identity(
+        gateway.store.list_identities_for_session("session-1")[0].id, "ready-session"
+    )
+    assert "confirm and configure" in _command(gateway, channel, "/autoapprove on", "p1").text
+    # Turning it off only needs configure, like every other setting.
+    assert "is off" in _command(gateway, channel, "/autoapprove off", "p2").text
+    assert settings == [("ready-session", "autoapprove", "off")]
+    assert "/autoapprove [on|off|status]" in "\n".join(
+        str(card) for card in (_command(gateway, channel, "/help", "p3").blocks)
+    )
+
+
+def test_status_card_reports_full_auto_approve(tmp_path) -> None:
+    gateway, channel, _settings, _ = _ready_gateway(
+        tmp_path, status={"ok": True, "session_id": "ready-session", "auto_approve_mode": True}
+    )
+    gateway.store.bind_identity(
+        gateway.store.list_identities_for_session("session-1")[0].id, "ready-session"
+    )
+    reply = _command(gateway, channel, "/status", "st")
+    assert "Full auto-approve: on" in "\n".join(str(block) for block in reply.blocks)
+
+
+def test_every_button_on_one_card_is_handled_even_when_the_provider_reuses_the_card_id(
+    tmp_path,
+) -> None:
+    """Feishu reports the card's own message id for every click on that card.
+
+    Deduplicating on it dropped every click after the first, so a list card
+    (``/agent`` numbers, the new-conversation choices) only worked once.
+    """
+    store, channel, identity = _paired(tmp_path)
+
+    def click(token: str) -> ChannelEvent:
+        return ChannelEvent(
+            channel_id=channel.id,
+            provider="feishu",
+            external_user_id="user-1",
+            external_chat_id="chat-1",
+            message_id="om_the_card_itself",
+            text="",
+            event_kind="action",
+            action_token=token,
+        )
+
+    assert store.claim_event(click("ca_first"))
+    assert store.claim_event(click("ca_second"))  # another button, same card
+    # A provider retry of the very same click is still suppressed.
+    assert not store.claim_event(click("ca_first"))
+
+
+def test_agent_list_numbers_can_be_tapped_one_after_another(tmp_path, monkeypatch) -> None:
+    store = ChannelStore(tmp_path)
+    channel = store.upsert_channel({
+        "id": "webhook-test",
+        "provider": "webhook",
+        "name": "Webhook",
+        "enabled": True,
+    })
+    pairing = store.create_pairing(channel.id)
+    identity = store.consume_pairing(
+        channel.id,
+        pairing["code"],
+        external_user_id="user-1",
+        external_chat_id="chat-1",
+    )
+    sent: list[ChannelReply] = []
+
+    class FakeAdapter:
+        def start(self, on_event):
+            self.on_event = on_event
+
+        def send(self, reply):
+            sent.append(reply)
+
+        def stop(self):
+            return None
+
+        def status(self):
+            return {"channel_id": channel.id, "connected": True}
+
+    monkeypatch.setattr(
+        "argusai.core.channels.runtime.create_channel_adapter",
+        lambda _config, _credentials: FakeAdapter(),
+    )
+    agents = [
+        {"index": 0, "ordinal": 1, "id": "argusai-native", "name": "ArgusAI Agent",
+         "kind": "native", "available": True},
+        {"index": 1, "ordinal": 2, "id": "codex-acp", "name": "Codex",
+         "kind": "acp", "available": True},
+    ]
+
+    def agent_handler(action: str, target: dict) -> dict:
+        if action == "list":
+            return {"ok": True, "agents": agents}
+        match = next((row for row in agents if row["id"] == target.get("id")), None)
+        if match is None:
+            return {"ok": False, "code": "agent_not_found"}
+        return {"ok": True, "session_id": f"session-{match['ordinal']}", "agent": match}
+
+    gateway = ChannelGateway(
+        store,
+        turn_handler=lambda _params: {"ok": True, "text": "unused"},
+        session_handler=lambda _session_id: {"ok": True},
+        cancel_handler=lambda _session_id: {"ok": True},
+        new_session_handler=lambda _identity: "native-session",
+        confirmation_handler=lambda *_args: {"ok": True},
+        agent_runtime_handler=agent_handler,
+    )
+    runtime = ChannelRuntimeManager(store, gateway)
+    try:
+        runtime.refresh()
+
+        def event(text: str = "", token: str = "", message_id: str = "m") -> ChannelEvent:
+            return ChannelEvent(
+                channel_id=channel.id,
+                provider="webhook",
+                external_user_id="user-1",
+                external_chat_id="chat-1",
+                message_id=message_id,
+                text=text,
+                event_kind="action" if token else "message",
+                action_token=token,
+            )
+
+        runtime._handle_event(event("/agent", message_id="list"))
+        card = sent[-1].blocks[0]
+        # Both taps arrive with the id of the list card, as Feishu delivers them.
+        runtime._handle_event(event(token=_find_action(card, "1"), message_id="om_card"))
+        assert store.get_identity(identity.id).bound_session_id == "session-1"
+        runtime._handle_event(event(token=_find_action(card, "2"), message_id="om_card"))
+    finally:
+        runtime.shutdown()
+    assert store.get_identity(identity.id).bound_session_id == "session-2"
+    assert "Codex" in sent[-1].text or any("Codex" in r.text for r in sent)
+
+
+def test_runtime_sends_followup_cards_as_separate_messages(tmp_path, monkeypatch) -> None:
+    store = ChannelStore(tmp_path)
+    channel = store.upsert_channel({
+        "id": "webhook-test",
+        "provider": "webhook",
+        "name": "Webhook",
+        "enabled": True,
+    })
+    pairing = store.create_pairing(channel.id, bound_session_id="session-1")
+    store.consume_pairing(
+        channel.id,
+        pairing["code"],
+        external_user_id="user-1",
+        external_chat_id="chat-1",
+    )
+    sent: list[ChannelReply] = []
+
+    class FakeAdapter:
+        def start(self, on_event):
+            self.on_event = on_event
+
+        def send(self, reply):
+            sent.append(reply)
+
+        def stop(self):
+            return None
+
+        def status(self):
+            return {"channel_id": channel.id, "connected": True}
+
+    monkeypatch.setattr(
+        "argusai.core.channels.runtime.create_channel_adapter",
+        lambda _config, _credentials: FakeAdapter(),
+    )
+    gateway = ChannelGateway(
+        store,
+        turn_handler=lambda _params: {"ok": True, "text": "unused"},
+        session_handler=lambda _session_id: {"ok": True},
+        cancel_handler=lambda _session_id: {"ok": True},
+        new_session_handler=lambda _identity: "ready-session",
+        confirmation_handler=lambda *_args: {"ok": True},
+        session_option_handler=lambda *_args: {"ok": True},
+    )
+    runtime = ChannelRuntimeManager(store, gateway)
+    try:
+        runtime.refresh()
+        runtime._handle_event(ChannelEvent(
+            channel_id=channel.id,
+            provider="webhook",
+            external_user_id="user-1",
+            external_chat_id="chat-1",
+            message_id="new",
+            text="/new",
+        ))
+    finally:
+        runtime.shutdown()
+    assert [reply.blocks[0]["title"] for reply in sent] == ["Quick enable", "Auto-approval"]
+    assert sent[0].text and not sent[1].text
+    assert sent[1].reply_to_message_id == "new"
 
 
 def test_gateway_control_commands_are_allowlisted(tmp_path) -> None:

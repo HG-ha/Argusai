@@ -274,7 +274,12 @@ SINGLE_LOCALE_KEYS = frozenset({
     "card_selected",
     "cancel_label",
     "auto_allow_label",
+    "autoapprove_label",
+    "approval_all_label",
+    "approval_standard_label",
+    "approval_skip_label",
     "ready_mode_enable",
+    "ready_mode_enable_standard",
     "ready_mode_skip",
     "list_pick_label",
     "sessions_previous",
@@ -307,6 +312,8 @@ SINGLE_LOCALE_KEYS = frozenset({
     "status_row_live_on",
     "status_row_live_off",
     "status_row_auto_allow",
+    "status_row_autoapprove_on",
+    "status_row_autoapprove_off",
     "status_row_pending",
     "status_row_pending_none",
     "status_row_todos",
@@ -492,6 +499,10 @@ MESSAGES: dict[str, dict[str, str]] = {
     "help_greenlight": {
         "en": "toggle Greenlight Mode",
         "zh": "开关绿灯模式",
+    },
+    "help_autoapprove": {
+        "en": "full auto-approve (alias /auto)",
+        "zh": "完全自动审批（别名 /auto）",
     },
     "help_live": {
         "en": "push mid-turn replies and cards live (on by default)",
@@ -899,6 +910,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Auto-allowed tools: {count}",
         "zh": "自动允许工具：{count}",
     },
+    "status_row_autoapprove_on": {
+        "en": "Full auto-approve: on",
+        "zh": "完全自动审批：开",
+    },
+    "status_row_autoapprove_off": {
+        "en": "Full auto-approve: off",
+        "zh": "完全自动审批：关",
+    },
     "status_row_pending": {
         "en": "Pending confirmation: {names}",
         "zh": "待确认：{names}",
@@ -1028,6 +1047,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Usage: /greenlight [on|off|status]",
         "zh": "用法：/greenlight [on|off|status]",
     },
+    "usage_autoapprove": {
+        "en": "Usage: /autoapprove [on|off|status] (alias /auto)",
+        "zh": "用法：/autoapprove [on|off|status]（别名 /auto）",
+    },
     "cancel_requested": {
         "en": "Cancellation requested.",
         "zh": "已请求取消。",
@@ -1121,24 +1144,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "zh": "一键开启",
     },
     "ready_mode_body": {
-        "en": (
-            "Enable for this conversation:\n"
-            "• auto-allow ordinary tools — shells, raw HTTP, sqlmap, Frida and "
-            "desktop control still ask every time\n"
-            "• /live on — mid-turn replies and cards\n"
-            "• /search on — web search\n"
-            "• /greenlight on — Greenlight Mode\n"
-            "Not included: /allow all (high-risk tier). Send it yourself if needed."
-        ),
-        "zh": (
-            "为本会话开启：\n"
-            "• 普通工具自动放行 —— shell、原始 HTTP、sqlmap、Frida、"
-            "桌面控制仍然每次询问\n"
-            "• /live on —— 实时推送阶段性回复与卡片\n"
-            "• /search on —— 联网搜索\n"
-            "• /greenlight on —— 绿灯模式\n"
-            "不包含：/allow all（高危工具），需要时请自行发送。"
-        ),
+        "en": "Enable for this conversation:\n• all tools allowed (incl. high-risk)\n• /live on — live updates\n• /search on — web search\n• /greenlight on — Greenlight Mode",
+        "zh": "为本会话开启：\n• 全部工具自动放行（含高危）\n• /live on —— 实时推送\n• /search on —— 联网搜索\n• /greenlight on —— 绿灯模式",
     },
     "ready_mode_footer": {
         "en": "You can change any of these later with the matching /command.",
@@ -1148,16 +1155,87 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Enable all",
         "zh": "一键全部开启",
     },
+    "ready_mode_enable_standard": {
+        "en": "Ordinary tools only",
+        "zh": "仅普通工具",
+    },
     "ready_mode_skip": {
         "en": "Not now",
         "zh": "暂时不用",
     },
     "ready_mode_enabled": {
-        "en": (
-            "Ready mode on: ordinary tools auto-allowed, live updates on, web search on, "
-            "Greenlight Mode on. High-risk tools still ask."
-        ),
-        "zh": "已开启：普通工具自动放行、实时推送、联网搜索、绿灯模式。高危工具仍会询问。",
+        "en": "Ready mode on: all tools allowed (incl. high-risk), live updates, web search, Greenlight.",
+        "zh": "已开启：全部工具放行（含高危）、实时推送、联网搜索、绿灯模式。",
+    },
+    "ready_mode_enabled_standard": {
+        "en": "Ready mode on: ordinary tools allowed, live updates, web search, Greenlight.",
+        "zh": "已开启：普通工具放行、实时推送、联网搜索、绿灯模式。",
+    },
+    # Full auto-approve mode (same per-conversation mode as the desktop
+    # composer toggle) and its dedicated new-conversation card.
+    "autoapprove_not_allowed": {
+        "en": "Full auto-approve needs the confirm and configure permissions.",
+        "zh": "完全自动审批需要 confirm 与 configure 权限。",
+    },
+    "autoapprove_unavailable": {
+        "en": "Full auto-approve is unavailable.",
+        "zh": "完全自动审批当前不可用。",
+    },
+    "autoapprove_failed": {
+        "en": "Could not change full auto-approve.",
+        "zh": "切换完全自动审批失败。",
+    },
+    "autoapprove_on": {
+        "en": "Full auto-approve is on. Stop with /autoapprove off.",
+        "zh": "已开启完全自动审批。发送 /autoapprove off 关闭。",
+    },
+    "autoapprove_off": {
+        "en": "Full auto-approve is off.",
+        "zh": "已关闭完全自动审批。",
+    },
+    "autoapprove_prompt": {
+        "en": "Confirm full auto-approve.",
+        "zh": "请确认开启完全自动审批。",
+    },
+    "autoapprove_title": {
+        "en": "Enter full auto-approve mode?",
+        "zh": "开启完全自动审批？",
+    },
+    "autoapprove_body": {
+        "en": "All tools (incl. high-risk) and local agents' own tools run without asking.",
+        "zh": "全部工具（含高危）与本地 Agent 自带工具都不再询问。",
+    },
+    "autoapprove_label": {
+        "en": "Full auto-approve",
+        "zh": "完全自动审批",
+    },
+    "approval_card_title": {
+        "en": "Auto-approval",
+        "zh": "自动审批",
+    },
+    "approval_card_body": {
+        "en": "How should this conversation approve tools?\n• Allow everything — never ask, local agents included\n• Ordinary tools only — high-risk and local agents' own tools still ask",
+        "zh": "本会话如何审批工具？\n• 全部放行 —— 不再询问，含本地 Agent\n• 仅普通工具 —— 高危与本地 Agent 自带工具仍询问",
+    },
+    "approval_card_footer": {
+        "en": "Stop anytime with /allow off.",
+        "zh": "随时可发 /allow off 关闭。",
+    },
+    "approval_all_label": {
+        "en": "Allow everything",
+        "zh": "全部放行",
+    },
+    "approval_standard_label": {
+        "en": "Ordinary tools only",
+        "zh": "仅放行普通工具",
+    },
+    "approval_skip_label": {
+        "en": "Not now",
+        "zh": "暂不开启",
+    },
+    "approval_standard_enabled": {
+        "en": "Ordinary tools allowed; high-risk tools still ask. Stop with /allow off.",
+        "zh": "已放行普通工具，高危工具仍会询问。发送 /allow off 关闭。",
     },
     "ready_mode_partial": {
         "en": "Some ready-mode settings failed: {detail}",

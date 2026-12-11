@@ -74,6 +74,8 @@ CLI_COMMAND_COMPLETIONS: dict[str, tuple[str, ...] | None] = {
     "/think": ("on", "off", "status", "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
     "/thinking": ("on", "off", "status", "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
     "/greenlight": ("on", "off", "status"),
+    "/autoapprove": ("on", "off", "status"),
+    "/auto": ("on", "off", "status"),
     "/allow": ("pending", "all", "off"),
     "/deny": ("pending", "all"),
     "/lang": ("zh", "en"),
@@ -159,6 +161,10 @@ def needs_tty_confirm(text: str) -> bool:
     these commands on a worker and pass ``confirm=ops.ask_confirm``.
     """
     raw = (text or "").strip()
+    auto_match = match_slash_names(raw, ("/autoapprove", "/auto"), glue_toggle=True)
+    if auto_match is not None:
+        resolved = toggle_action(auto_match[1])
+        return bool(resolved and resolved[0] == "on")
     decision = _DECISION_RE.fullmatch(raw)
     if decision is not None:
         verdict = str(decision.group(1) or "").lower()
@@ -345,6 +351,16 @@ def dispatch(
             ),
         )
 
+    auto_match = match_slash_names(raw, ("/autoapprove", "/auto"), glue_toggle=True)
+    if auto_match is not None:
+        resolved = toggle_action(auto_match[1])
+        if resolved is None:
+            return ShellResult(handled=True, lines=[t("usage_autoapprove")])
+        return ShellResult(
+            handled=True,
+            lines=_cmd_autoapprove(api, session_id, resolved[0], confirm=confirm),
+        )
+
     lang_match = _LANG_RE.fullmatch(raw)
     if lang_match is not None:
         return ShellResult(
@@ -511,6 +527,11 @@ def _cmd_status(api: Any, session_id: str) -> list[str]:
                     ]
                 ),
                 t("status_row_auto_allow", count=len(auto_allow)),
+                t(
+                    "status_row_autoapprove_on"
+                    if bool(status.get("auto_approve_mode"))
+                    else "status_row_autoapprove_off"
+                ),
                 t("status_row_pending", names=pending_names)
                 if pending
                 else t("status_row_pending_none"),
@@ -885,6 +906,32 @@ def _cmd_option(api: Any, session_id: str, option: str, action: str) -> list[str
         return [t("greenlight_active" if enabled else "greenlight_off")]
     state = label("option_on" if enabled else "option_off")
     return [f"{option}  {state}"]
+
+
+def _cmd_autoapprove(
+    api: Any,
+    session_id: str,
+    action: str,
+    *,
+    confirm: Callable[[str, bool], bool] | None = None,
+) -> list[str]:
+    """``/autoapprove [on|off|status]`` — the native full auto-approve mode.
+
+    The same per-conversation mode as the desktop composer toggle. It works for
+    local ACP agents too, because their own permission requests are released by
+    that same session policy.
+    """
+    if action == "on" and not _prompt_confirm(
+        f"[amber]{label('auth_autoapprove')}[/]",
+        default=False,
+        confirm=confirm,
+        allow_non_tty=True,
+    ):
+        return [label("autoapprove_aborted")]
+    result = api._channel_session_option(session_id, "autoapprove", action)
+    if not result.get("ok"):
+        return [f"[fail]{result.get('error') or t('autoapprove_failed')}[/]"]
+    return [t("autoapprove_on" if result.get("enabled") else "autoapprove_off")]
 
 
 def _cmd_greenlight_with_goal(api: Any, session_id: str, goal_text: str) -> ShellResult:

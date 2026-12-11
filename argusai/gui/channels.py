@@ -647,12 +647,40 @@ class ChannelsMixin:
             daemon=True,
         ).start()
 
+    def _channel_full_auto_approve_enabled(self, session_id: str) -> bool:
+        """True while this conversation is in the full auto-approve mode."""
+        try:
+            session = self._ensure_session(self._validate_session_id(session_id))
+        except Exception:
+            return False
+        return bool(getattr(session, "user_auto_approve_mode", False))
+
     def _channel_session_option(
         self,
         session_id: str,
         option: str,
         action: str,
     ) -> dict[str, Any]:
+        if option == "autoapprove":
+            # The same per-conversation mode as the desktop composer's
+            # auto-approve toggle. It is runtime-agnostic: a local ACP agent's
+            # own permission requests (Codex, Claude Code, ...) are released by
+            # the same session policy as ArgusAI's native tools.
+            if action not in {"on", "off", "status"}:
+                return {"ok": False, "error": "unsupported auto-approve action"}
+            if action == "status":
+                result = self.get_assistant_session(session_id)
+                return {"ok": True, "enabled": bool(result.get("auto_approve_mode"))}
+            result = self.set_assistant_auto_approve_mode(session_id, action == "on")
+            if not result.get("ok"):
+                return result
+            enabled = bool(result.get("auto_approve_mode"))
+            message = (
+                "Full auto-approve mode is on for this conversation. Send /autoapprove off to stop."
+                if enabled
+                else "Full auto-approve mode is off."
+            )
+            return {**result, "enabled": enabled, "message": message}
         if option == "tools":
             if action not in {"allow_all", "allow_standard", "disable_all"}:
                 return {"ok": False, "error": "unsupported tool authorization action"}
@@ -660,6 +688,15 @@ class ChannelsMixin:
             # allow_standard leaves NO_AUTO_APPROVE_TOOLS prompting, which is what
             # a one-tap card may grant; allow_all is the explicit /allow command.
             high_risk = action == "allow_all"
+            if not high_risk and self._channel_full_auto_approve_enabled(session_id):
+                # Narrowing the grant ("/allow off", "ordinary tools only") must
+                # also leave full auto-approve mode: that mode approves every
+                # call on its own, so keeping it would make the narrower
+                # setting a lie. Leave it first — leaving clears the tool
+                # allow-list, which is set right after.
+                stopped = self.set_assistant_auto_approve_mode(session_id, False)
+                if not stopped.get("ok"):
+                    return stopped
             result = self.set_assistant_auto_allow_all(
                 session_id,
                 enabled,

@@ -392,3 +392,8 @@ class ChannelReply:
     blocks: tuple[dict[str, Any], ...] = ()
     attachments: tuple[ChannelAttachment | dict[str, Any], ...] = ()
     locale: str = "en"
+    # Further messages sent right after this one, each rendered on its own.
+    # Cards in one reply's ``blocks`` are merged into a single provider
+    # message with a shared button row; a card the user must be able to answer
+    # independently belongs here instead.
+    followups: tuple[ChannelReply, ...] = ()

@@ -477,6 +477,88 @@ def test_a_permission_request_without_a_live_binding_is_refused() -> None:
         broker.shutdown()
 
 
+def test_full_auto_approve_mode_releases_an_outside_agents_own_tools() -> None:
+    """``/autoapprove on`` must reach Codex-style agents, not only native tools.
+
+    Ordinary session-wide tool grants never cover an outside agent's ``Bash`` or
+    ``Edit``; the full auto-approve mode is the one switch that does.
+    """
+    session = AssistantSession(registry=ToolRegistry())
+    pending_seen = threading.Event()
+    broker = ArgusAIToolBroker()
+    token = broker.register_session(
+        "session-perm",
+        session,
+        ConfirmationBroker(),
+        on_pending=lambda _pending: pending_seen.set(),
+        confirmation_timeout_seconds=5,
+    )
+    handler = broker.permission_handler(token)
+    session.set_auto_approve_all(True, include_high_risk=True, include_reverse_dynamic=True)
+    verdicts: list[str] = []
+    asker = threading.Thread(
+        target=lambda: verdicts.append(handler(_permission_request("execute"))),
+        daemon=True,
+    )
+
+    try:
+        # A session-wide *tool* grant does not release the agent's own request:
+        # a card is raised and the agent stays blocked on it.
+        asker.start()
+        assert pending_seen.wait(timeout=2)
+        broker.unregister(token)  # releases the waiter as a denial
+        asker.join(timeout=2)
+        assert verdicts == ["deny"]
+        broker.shutdown()
+
+        broker = ArgusAIToolBroker()
+        pending_seen.clear()
+        session = AssistantSession(registry=ToolRegistry())
+        token = broker.register_session(
+            "session-perm",
+            session,
+            ConfirmationBroker(),
+            on_pending=lambda _pending: pending_seen.set(),
+            confirmation_timeout_seconds=5,
+        )
+        handler = broker.permission_handler(token)
+        session.apply_user_auto_approve_mode(True)
+        verdict = handler(_permission_request("execute"))
+    finally:
+        broker.unregister(token)
+        broker.shutdown()
+
+    assert verdict == "allow"
+    assert not pending_seen.is_set()  # no card was ever raised
+
+
+def test_leaving_full_auto_approve_mode_makes_the_agent_ask_again() -> None:
+    session = AssistantSession(registry=ToolRegistry())
+    pending_seen = threading.Event()
+    confirmations = ConfirmationBroker()
+    broker = ArgusAIToolBroker()
+    token = broker.register_session(
+        "session-perm",
+        session,
+        confirmations,
+        on_pending=lambda _pending: pending_seen.set(),
+        confirmation_timeout_seconds=5,
+    )
+    handler = broker.permission_handler(token)
+    try:
+        session.apply_user_auto_approve_mode(True)
+        assert handler(_permission_request("execute")) == "allow"
+        session.apply_user_auto_approve_mode(False)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(handler, _permission_request("execute"))
+            assert pending_seen.wait(timeout=2)
+            _answer(confirmations, session, "deny")
+            assert future.result(timeout=2) == "deny"
+    finally:
+        broker.unregister(token)
+        broker.shutdown()
+
+
 def test_tool_broker_lists_core_tools_not_full_catalogue() -> None:
     from argusai.core.agent_runtimes.tool_broker import INVOKE_TOOL_NAME
     from argusai.core.assistant.tools import build_tool_registry

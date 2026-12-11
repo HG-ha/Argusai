@@ -217,6 +217,14 @@ _CLI_LABELS: dict[str, dict[str, str]] = {
         "en": "Auto-allow aborted.",
         "zh": "已取消自动允许。",
     },
+    "auth_autoapprove": {
+        "en": "▸ AUTH  enter full auto-approve (all tools incl. high-risk, local agents)?",
+        "zh": "▸ AUTH  进入完全自动审批（全部工具含高危、本地 Agent）？",
+    },
+    "autoapprove_aborted": {
+        "en": "Full auto-approve aborted.",
+        "zh": "已取消完全自动审批。",
+    },
     "decision_forwarded": {
         "en": "Decision forwarded: {detail}",
         "zh": "已转发决定：{detail}",

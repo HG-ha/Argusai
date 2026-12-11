@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import threading
+from dataclasses import replace
 from typing import Any, Callable
 
 from argusai.core.token_usage_display import token_usage_status_rows
@@ -68,6 +69,7 @@ _HELP_LAYOUT: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
         ("/act <token>", "help_act"),
         ("/cancel", "help_cancel"),
         ("/greenlight [on|off|status]", "help_greenlight"),
+        ("/autoapprove [on|off|status]", "help_autoapprove"),
         ("/live [on|off|status]", "help_live"),
     )),
     ("help_group_config", (
@@ -547,6 +549,11 @@ class ChannelGateway:
                 else "status_row_live_off"
             ),
             self._t("status_row_auto_allow", count=len(auto_allow)),
+            self._t(
+                "status_row_autoapprove_on"
+                if bool(status.get("auto_approve_mode"))
+                else "status_row_autoapprove_off"
+            ),
             self._t("status_row_pending", names=pending_names)
             if pending
             else self._t("status_row_pending_none"),
@@ -980,6 +987,55 @@ class ChannelGateway:
                 event,
                 self._t("greenlight_active" if active else "greenlight_off"),
             )
+        auto_match = match_slash_names(
+            text,
+            ("/autoapprove", "/auto"),
+            glue_toggle=True,
+        )
+        if auto_match is not None:
+            resolved = toggle_action(auto_match[1])
+            if resolved is None:
+                return self._reply(event, self._t("usage_autoapprove"))
+            action, _ = resolved
+            if action == "status":
+                if not self._allowed(identity, "status"):
+                    return self._reply(event, self._t("status_not_allowed"))
+                status = self.session_handler(identity.bound_session_id)
+                return self._reply(
+                    event,
+                    self._t(
+                        "autoapprove_on"
+                        if bool(status.get("auto_approve_mode"))
+                        else "autoapprove_off"
+                    ),
+                )
+            if action == "on":
+                # It approves everything on its own, so it needs both the right
+                # to confirm tools and the right to change settings, and it
+                # always goes through an explicit confirmation card.
+                if not (
+                    self._allowed(identity, "confirm")
+                    and self._allowed(identity, "configure")
+                ):
+                    return self._reply(event, self._t("autoapprove_not_allowed"))
+                if self.session_option_handler is None:
+                    return self._reply(event, self._t("autoapprove_unavailable"))
+                return self._session_auto_approve_prompt(event, identity)
+            if not self._allowed(identity, "configure"):
+                return self._reply(event, self._t("autoapprove_not_allowed"))
+            if self.session_option_handler is None:
+                return self._reply(event, self._t("autoapprove_unavailable"))
+            result = self.session_option_handler(
+                identity.bound_session_id,
+                "autoapprove",
+                "off",
+            )
+            if not result.get("ok"):
+                return self._reply(
+                    event,
+                    str(result.get("error") or self._t("autoapprove_failed")),
+                )
+            return self._reply(event, self._t("autoapprove_off"))
         live_match = match_slash_names(text, ("/live",), glue_toggle=True)
         if live_match is not None:
             if not self._allowed(identity, "configure"):
@@ -1409,25 +1465,66 @@ class ChannelGateway:
         *,
         created_text: str,
     ) -> ChannelReply:
-        """Acknowledge a new conversation and offer one-tap ready-mode toggles."""
+        """Acknowledge a new conversation and offer one-tap approval choices.
+
+        Two cards, deliberately separate messages: the quick-enable bundle
+        (tools + live + search + greenlight) and an approval-only card for
+        users who want to choose just the approval level.
+        """
         if not (
             self._allowed(identity, "configure")
             and self.session_option_handler is not None
         ):
             return self._reply(event, created_text)
-        enable_token = self.store.issue_action(
-            channel_id=event.channel_id,
-            identity_id=identity.id,
-            session_id=identity.bound_session_id,
-            payload={"kind": "session_ready_mode", "enabled": True},
-        )
-        skip_token = self.store.issue_action(
-            channel_id=event.channel_id,
-            identity_id=identity.id,
-            session_id=identity.bound_session_id,
-            payload={"kind": "dismiss"},
-        )
-        return self._reply(
+        can_allow_all = self._allowed(identity, "confirm")
+
+        def issue(payload: dict[str, Any]) -> str:
+            return self.store.issue_action(
+                channel_id=event.channel_id,
+                identity_id=identity.id,
+                session_id=identity.bound_session_id,
+                payload=payload,
+            )
+
+        ready_actions: list[dict[str, Any]] = []
+        if can_allow_all:
+            ready_actions.append({
+                "label": self._t("ready_mode_enable"),
+                "token": issue(
+                    {"kind": "session_ready_mode", "enabled": True, "scope": "all"}
+                ),
+                "style": "danger",
+            })
+        ready_actions.append({
+            "label": self._t("ready_mode_enable_standard"),
+            "token": issue(
+                {"kind": "session_ready_mode", "enabled": True, "scope": "standard"}
+            ),
+            "style": "default",
+        })
+        ready_actions.append({
+            "label": self._t("ready_mode_skip"),
+            "token": issue({"kind": "dismiss"}),
+            "style": "default",
+        })
+        approval_actions: list[dict[str, Any]] = []
+        if can_allow_all:
+            approval_actions.append({
+                "label": self._t("approval_all_label"),
+                "token": issue({"kind": "session_auto_approve", "mode": "all"}),
+                "style": "danger",
+            })
+        approval_actions.append({
+            "label": self._t("approval_standard_label"),
+            "token": issue({"kind": "session_auto_approve", "mode": "standard"}),
+            "style": "default",
+        })
+        approval_actions.append({
+            "label": self._t("approval_skip_label"),
+            "token": issue({"kind": "dismiss"}),
+            "style": "default",
+        })
+        reply = self._reply(
             event,
             created_text,
             blocks=({
@@ -1435,20 +1532,21 @@ class ChannelGateway:
                 "title": self._card_title("ready_mode_title"),
                 "body": self._t("ready_mode_body"),
                 "footer": self._t("ready_mode_footer"),
-                "actions": [
-                    {
-                        "label": self._t("ready_mode_enable"),
-                        "token": enable_token,
-                        "style": "danger",
-                    },
-                    {
-                        "label": self._t("ready_mode_skip"),
-                        "token": skip_token,
-                        "style": "default",
-                    },
-                ],
+                "actions": ready_actions,
             },),
         )
+        approval_card = self._reply(
+            event,
+            "",
+            blocks=({
+                "type": "info",
+                "title": self._card_title("approval_card_title"),
+                "body": self._t("approval_card_body"),
+                "footer": self._t("approval_card_footer"),
+                "actions": approval_actions,
+            },),
+        )
+        return replace(reply, followups=(approval_card,))
 
     def _handler_error_text(
         self,
@@ -1604,6 +1702,86 @@ class ChannelGateway:
                     },
                 ],
             },),
+        )
+
+    def _session_auto_approve_prompt(
+        self,
+        event: ChannelEvent,
+        identity: ChannelIdentity,
+    ) -> ChannelReply:
+        """Explicit confirmation before entering full auto-approve mode."""
+        enable_token = self.store.issue_action(
+            channel_id=event.channel_id,
+            identity_id=identity.id,
+            session_id=identity.bound_session_id,
+            payload={"kind": "session_auto_approve", "mode": "all"},
+        )
+        cancel_token = self.store.issue_action(
+            channel_id=event.channel_id,
+            identity_id=identity.id,
+            session_id=identity.bound_session_id,
+            payload={"kind": "dismiss"},
+        )
+        return self._reply(
+            event,
+            self._t("autoapprove_prompt"),
+            blocks=({
+                "type": "user_decision",
+                "title": self._t("autoapprove_title"),
+                "body": self._t("autoapprove_body"),
+                "actions": [
+                    {
+                        "label": self._t("autoapprove_label"),
+                        "token": enable_token,
+                        "style": "danger",
+                    },
+                    {
+                        "label": self._t("cancel_label"),
+                        "token": cancel_token,
+                        "style": "default",
+                    },
+                ],
+            },),
+        )
+
+    def _release_pending_tools(
+        self,
+        event: ChannelEvent,
+        session_id: str,
+    ) -> ChannelReply | None:
+        """Approve what is already waiting after session-wide approval turns on.
+
+        Returns an error reply when the batch could not be resumed, else None.
+        """
+        status = self.session_handler(session_id)
+        pending = [
+            item for item in list(status.get("pending_tools") or [])
+            if isinstance(item, dict) and str(item.get("id") or "")
+        ]
+        if not pending:
+            return None
+        selected = pending[0]
+        forwarded = self.confirmation_handler(
+            session_id,
+            {
+                "type": "batch_confirmation_decision",
+                "pending_id": str(selected.get("pending_id") or ""),
+                "version": int(selected.get("version") or 0),
+                "decisions": {
+                    str(item.get("id") or ""): "allow"
+                    for item in pending
+                },
+            },
+            event.provider,
+        )
+        if forwarded.get("ok"):
+            return None
+        return self._reply(
+            event,
+            self._t(
+                "auto_allow_batch_partial",
+                error=forwarded.get("error") or Frag("confirmation_failed"),
+            ),
         )
 
     def _session_auto_allow_prompt(
@@ -2068,19 +2246,22 @@ class ChannelGateway:
                 return self._reply(event, self._t("ready_mode_not_allowed"))
             if self.session_option_handler is None:
                 return self._reply(event, self._t("ready_mode_unavailable"))
+            # Cards issued before the scope choice existed carry none: they
+            # offered ordinary tools only, so they keep meaning exactly that.
+            scope = "all" if str(action.get("scope") or "") == "all" else "standard"
+            if scope == "all" and not self._allowed(identity, "confirm"):
+                # Allowing high-risk tools is a confirmation-level decision.
+                return self._reply(event, self._t("ready_mode_not_allowed"))
             session_id = identity.bound_session_id
             errors: list[str] = []
-            # High-risk tool auto-allow remains behind its own explicit command.
-            # Greenlight is included because the ready-mode card names it
-            # explicitly and still requires a user click.
-            for option, action in (
-                ("tools", "allow_standard"),
+            for option, action_name in (
+                ("tools", "allow_all" if scope == "all" else "allow_standard"),
                 ("live", "on"),
                 ("search", "on"),
                 ("greenlight", "on"),
             ):
                 try:
-                    configured = self.session_option_handler(session_id, option, action)
+                    configured = self.session_option_handler(session_id, option, action_name)
                 except Exception as exc:
                     errors.append(f"{option}: {exc}")
                     continue
@@ -2096,7 +2277,46 @@ class ChannelGateway:
                         detail="; ".join(errors)[:400],
                     ),
                 )
-            return self._reply(event, self._t("ready_mode_enabled"))
+            return self._reply(
+                event,
+                self._t(
+                    "ready_mode_enabled" if scope == "all" else "ready_mode_enabled_standard"
+                ),
+            )
+        if kind == "session_auto_approve":
+            if str(action.get("mode") or "") == "standard":
+                if not self._allowed(identity, "configure"):
+                    return self._reply(event, self._t("ready_mode_not_allowed"))
+                if self.session_option_handler is None:
+                    return self._reply(event, self._t("session_tools_unavailable"))
+                configured = self.session_option_handler(
+                    session_id,
+                    "tools",
+                    "allow_standard",
+                )
+                if not configured.get("ok"):
+                    return self._reply(
+                        event,
+                        str(configured.get("error") or self._t("auto_allow_failed")),
+                    )
+                return self._reply(event, self._t("approval_standard_enabled"))
+            if not (
+                self._allowed(identity, "confirm")
+                and self._allowed(identity, "configure")
+            ):
+                return self._reply(event, self._t("autoapprove_not_allowed"))
+            if self.session_option_handler is None:
+                return self._reply(event, self._t("autoapprove_unavailable"))
+            configured = self.session_option_handler(session_id, "autoapprove", "on")
+            if not configured.get("ok"):
+                return self._reply(
+                    event,
+                    str(configured.get("error") or self._t("autoapprove_failed")),
+                )
+            partial = self._release_pending_tools(event, session_id)
+            if partial is not None:
+                return partial
+            return self._reply(event, self._t("autoapprove_on"))
         if kind == "session_auto_allow":
             if not (
                 self._allowed(identity, "confirm")
@@ -2115,34 +2335,9 @@ class ChannelGateway:
                     event,
                     str(configured.get("error") or self._t("auto_allow_failed")),
                 )
-            status = self.session_handler(session_id)
-            pending = [
-                item for item in list(status.get("pending_tools") or [])
-                if isinstance(item, dict) and str(item.get("id") or "")
-            ]
-            if pending:
-                selected = pending[0]
-                forwarded = self.confirmation_handler(
-                    session_id,
-                    {
-                        "type": "batch_confirmation_decision",
-                        "pending_id": str(selected.get("pending_id") or ""),
-                        "version": int(selected.get("version") or 0),
-                        "decisions": {
-                            str(item.get("id") or ""): "allow"
-                            for item in pending
-                        },
-                    },
-                    event.provider,
-                )
-                if not forwarded.get("ok"):
-                    return self._reply(
-                        event,
-                        self._t(
-                            "auto_allow_batch_partial",
-                            error=forwarded.get("error") or Frag("confirmation_failed"),
-                        ),
-                    )
+            partial = self._release_pending_tools(event, session_id)
+            if partial is not None:
+                return partial
             return self._reply(
                 event,
                 str(configured.get("message") or self._t("auto_allow_enabled")),
