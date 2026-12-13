@@ -122,17 +122,58 @@ class AssistantToolsMixin:
         enabled: bool,
         effort: str | None = None,
     ) -> dict[str, Any]:
-        """Toggle per-session model thinking / reasoning (CLI and channels)."""
+        """Toggle per-session model thinking / reasoning (GUI, CLI and channels)."""
         try:
+            from dataclasses import replace
+
+            from argusai.core.agent_runtimes.acp_config import (
+                resolve_thinking_config_patch,
+                thinking_config_option,
+            )
             from argusai.core.ai_thinking import normalize_thinking_effort
 
             session_id = self._validate_session_id(session_id)
             session = self._ensure_session(session_id)
             session.thinking_enabled = bool(enabled)
+            raw_effort = str(effort or "").strip() if effort is not None else ""
             if effort is not None:
                 normalized = normalize_thinking_effort(effort, default="")
                 if normalized:
                     session.thinking_effort = normalized
+            acp_thinking_synced = False
+            binding = getattr(session, "runtime_binding", None)
+            if binding is not None and binding.runtime_id != "argusai-native":
+                option = thinking_config_option(binding.acp_config_options)
+                patch: dict[str, str | bool] = {}
+                if option is not None:
+                    opt_id = str(option.get("id") or "").strip()
+                    if opt_id and option.get("type") == "boolean":
+                        patch = {opt_id: bool(session.thinking_enabled)}
+                    elif opt_id and raw_effort and any(
+                        isinstance(ch, dict) and str(ch.get("value") or "").strip() == raw_effort
+                        for ch in (option.get("options") or [])
+                    ):
+                        patch = {opt_id: raw_effort}
+                    else:
+                        patch = resolve_thinking_config_patch(
+                            binding.acp_config_options,
+                            thinking_enabled=bool(session.thinking_enabled),
+                            thinking_effort=str(getattr(session, "thinking_effort", "high") or "high"),
+                        )
+                if patch:
+                    next_config = {**dict(binding.acp_config or {}), **patch}
+                    next_options = []
+                    for opt in list(binding.acp_config_options):
+                        item = dict(opt)
+                        if item.get("id") in patch:
+                            item["current_value"] = patch[item["id"]]
+                        next_options.append(item)
+                    session.runtime_binding = replace(
+                        binding,
+                        acp_config=next_config,
+                        acp_config_options=tuple(next_options),
+                    )
+                    acp_thinking_synced = True
             p = self._session_path(session_id)
             name = "AI 助手"
             if p.exists():
@@ -142,12 +183,16 @@ class AssistantToolsMixin:
                 except Exception:
                     pass
             self._save_session(p, session, name)
-            return {
+            response: dict[str, Any] = {
                 "ok": True,
                 "session_id": session_id,
                 "thinking_enabled": bool(session.thinking_enabled),
                 "thinking_effort": str(getattr(session, "thinking_effort", "high") or "high"),
+                "acp_thinking_synced": acp_thinking_synced,
             }
+            if getattr(session, "runtime_binding", None) is not None:
+                response["runtime"] = session.runtime_binding.to_dict()
+            return response
         except Exception as e:
             return {"ok": False, "error": str(e)}
 

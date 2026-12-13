@@ -253,6 +253,31 @@ const isCompactConfirm = computed(() =>
   Boolean(props.block?.compact) || props.block?.name === 'desktop_observe'
 )
 
+const decisionTone = computed(() => {
+  const value = String(props.decision || '').trim().toLowerCase()
+  if (!value) return ''
+  return ['allow', 'allow_session'].includes(value) ? 'allow' : 'deny'
+})
+
+const decisionLabel = computed(() => {
+  const value = String(props.decision || '').trim().toLowerCase()
+  if (!value) return ''
+  const resolved = Boolean(props.block?.external_confirmation)
+  if (value === 'allow_session') {
+    return resolved
+      ? t('assistantCard.decision.allowedSessionResolved')
+      : t('assistantCard.decision.allowedSessionWaiting')
+  }
+  if (value === 'allow') {
+    return resolved
+      ? t('assistantCard.decision.allowedResolved')
+      : t('assistantCard.decision.allowedWaiting')
+  }
+  return resolved
+    ? t('assistantCard.decision.deniedResolved')
+    : t('assistantCard.decision.deniedWaiting')
+})
+
 const taskProgress = computed(() => {
   const status = taskSnapshot.value?.status
   if (status === 'done') return 100
@@ -276,7 +301,11 @@ const taskProgressIndeterminate = computed(() => {
   return taskSnapshot.value?.status === 'running' && taskProgress.value <= 0
 })
 
-const todoItems = computed(() => Array.isArray(props.block.todos) ? props.block.todos : [])
+const todoItems = computed(() => (
+  Array.isArray(props.block.todos)
+    ? props.block.todos
+    : (Array.isArray(props.block.items) ? props.block.items : [])
+))
 const flatTodoItems = computed(() => {
   const rows = []
   function visit(todo, parentId = '', level = 0) {
@@ -1099,7 +1128,7 @@ watch(
     </div>
 
     <div v-else-if="block.type === 'todo_list'" class="card-body">
-      <div v-if="!(block.todos || []).length" class="muted">{{ t('assistantCard.todo.empty') }}</div>
+      <div v-if="!todoItems.length" class="muted">{{ t('assistantCard.todo.empty') }}</div>
       <div v-else class="todo-summary">
         <span>{{ t('assistantCard.todo.summary.total', { count: todoStats.total }) }}</span>
         <span>{{ t('assistantCard.todo.summary.inProgress', { count: todoStats.in_progress }) }}</span>
@@ -1466,7 +1495,9 @@ watch(
 
     <div v-else-if="block.type === 'tool_trace' && expanded" class="card-body">
       <div><strong>{{ block.name }}</strong></div>
-      <pre>{{ JSON.stringify(block.result || block, null, 2) }}</pre>
+      <pre v-if="block.arguments && Object.keys(block.arguments).length">{{ JSON.stringify(block.arguments, null, 2) }}</pre>
+      <pre v-if="typeof block.result?.output === 'string' && block.result.output">{{ block.result.output }}</pre>
+      <pre v-else>{{ JSON.stringify(block.result || block, null, 2) }}</pre>
     </div>
 
     <div v-else-if="block.type === 'proxy_result' && expanded" class="card-body proxy-result-body">
@@ -1747,8 +1778,8 @@ watch(
       <pre v-if="block.arguments && !isCompactConfirm">{{ JSON.stringify(block.arguments, null, 2) }}</pre>
     </div>
 
-    <div v-if="decision" class="decision-state" :class="decision">
-      {{ decision === 'allow' ? t('assistantCard.decision.allowedWaiting') : t('assistantCard.decision.deniedWaiting') }}
+    <div v-if="decision" class="decision-state" :class="[decision, decisionTone]">
+      {{ decisionLabel }}
     </div>
 
     <div v-if="!decision && (block.confirm_value || block.cancel_value || block.actions?.length)" class="card-actions">
@@ -3134,7 +3165,8 @@ pre {
   color: var(--muted);
   background: color-mix(in srgb, var(--panel-2) 58%, transparent);
 }
-.decision-state.allow {
+.decision-state.allow,
+.decision-state.allow_session {
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
 }

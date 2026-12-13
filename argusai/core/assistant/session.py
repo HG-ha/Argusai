@@ -160,6 +160,9 @@ class AssistantSession(
         # composer ring can add system/tool overhead onto the *current*
         # transcript (Cursor-style context fill, not last-request size).
         self.last_prompt_history_bytes: int = 0
+        # ACP runtime-reported context usage (`usage_update`: used / size).
+        self.acp_context_used: int = 0
+        self.acp_context_window: int = 0
         # Cumulative + last-call cache/token usage, populated by
         # ``_record_token_usage`` right after each provider response. Powers
         # the "Token 消耗明细" panel and lets a low cache-hit ratio be
@@ -349,6 +352,16 @@ class AssistantSession(
             "last_prompt_tokens_est": int(self.last_prompt_tokens_est or 0),
             "last_prompt_bytes": int(self.last_prompt_bytes or 0),
             "last_prompt_history_bytes": int(self.last_prompt_history_bytes or 0),
+            **(
+                {"acp_context_used": int(self.acp_context_used)}
+                if int(self.acp_context_used or 0) > 0
+                else {}
+            ),
+            **(
+                {"acp_context_window": int(self.acp_context_window)}
+                if int(self.acp_context_window or 0) > 0
+                else {}
+            ),
             "prompt_tool_names": list(self._prompt_tool_names),
             "prompt_tool_core_len": int(self._prompt_tool_core_len or 0),
             "prompt_tool_flex_lru": list(self._prompt_tool_flex_lru or []),
@@ -401,6 +414,14 @@ class AssistantSession(
             s.last_prompt_history_bytes = max(0, int(d.get("last_prompt_history_bytes") or 0))
         except (TypeError, ValueError):
             s.last_prompt_history_bytes = 0
+        try:
+            s.acp_context_used = max(0, int(d.get("acp_context_used") or 0))
+        except (TypeError, ValueError):
+            s.acp_context_used = 0
+        try:
+            s.acp_context_window = max(0, int(d.get("acp_context_window") or 0))
+        except (TypeError, ValueError):
+            s.acp_context_window = 0
         s.channel_live = bool(d.get("channel_live", True))
         s.runtime_binding = normalize_session_runtime_binding(d.get("runtime"))
         eng_raw = d.get("engagement_declaration")

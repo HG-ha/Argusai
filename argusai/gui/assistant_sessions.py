@@ -894,6 +894,19 @@ class AssistantSessionsMixin:
             session.last_prompt_tokens_est = 0
             session.last_prompt_bytes = 0
             session.last_prompt_history_bytes = 0
+            session.acp_context_used = 0
+            # Rewriting the transcript must also invalidate any remote ACP
+            # session handle; otherwise a runtime with `session/load` would
+            # silently keep replaying the pre-edit conversation.
+            binding = getattr(session, "runtime_binding", None)
+            if binding is not None and (binding.acp_session_id or binding.acp_host_context):
+                from dataclasses import replace
+
+                session.runtime_binding = replace(
+                    binding,
+                    acp_session_id="",
+                    acp_host_context={},
+                )
             self._save_session(
                 path,
                 session,
@@ -1080,8 +1093,45 @@ class AssistantSessionsMixin:
         stored: dict[str, Any] | None = None,
     ) -> dict[str, int]:
         """Current context fill + active model window for the composer ring."""
+        runtime_id = ""
+        if session is not None:
+            runtime_id = str(getattr(getattr(session, "runtime_binding", None), "runtime_id", "") or "")
+        elif isinstance(stored, dict):
+            raw_rt = stored.get("runtime")
+            if isinstance(raw_rt, dict):
+                runtime_id = str(raw_rt.get("runtime_id") or "")
+        is_acp = bool(runtime_id) and runtime_id not in {"native", "argusai-native"}
+
         used = 0
         nbytes = 0
+        if is_acp:
+            acp_used = 0
+            acp_window = 0
+            if session is not None:
+                acp_used = max(0, int(getattr(session, "acp_context_used", 0) or 0))
+                acp_window = max(0, int(getattr(session, "acp_context_window", 0) or 0))
+            elif isinstance(stored, dict):
+                acp_used = max(0, int(stored.get("acp_context_used") or 0))
+                acp_window = max(0, int(stored.get("acp_context_window") or 0))
+            if acp_used > 0:
+                used = acp_used
+                nbytes = acp_used * 4
+            elif session is not None:
+                estimator = getattr(session, "estimate_current_context_size", None)
+                if callable(estimator):
+                    used, nbytes = estimator()
+            elif isinstance(stored, dict):
+                from argusai.core.assistant.session_budget import estimate_context_size_from_mapping
+
+                used, nbytes = estimate_context_size_from_mapping(stored)
+            # Do not fabricate a native endpoint's context window for an ACP
+            # runtime that never reported its own window size.
+            return {
+                "prompt_tokens": max(0, used),
+                "prompt_bytes": max(0, nbytes),
+                "context_window": max(0, acp_window),
+            }
+
         if session is not None:
             estimator = getattr(session, "estimate_current_context_size", None)
             if callable(estimator):

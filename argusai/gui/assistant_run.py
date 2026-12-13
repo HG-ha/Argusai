@@ -22,6 +22,113 @@ def _persisted_session_name(path: Path) -> tuple[bool, str]:
         return False, ""
 
 
+def _normalize_acp_plan_todos(entries: Any) -> list[dict[str, Any]]:
+    """Normalize ACP `plan` entries into ArgusAI `todo_list` `todos` rows."""
+    valid_statuses = {"pending", "in_progress", "completed", "blocked", "cancelled"}
+    todos: list[dict[str, Any]] = []
+    for index, entry in enumerate(entries if isinstance(entries, list) else [], start=1):
+        if not isinstance(entry, dict):
+            continue
+        title = str(entry.get("title") or entry.get("content") or "").strip()
+        if not title:
+            continue
+        raw_status = str(entry.get("status") or "pending").strip().lower()
+        status = raw_status if raw_status in valid_statuses else "pending"
+        row: dict[str, Any] = {
+            "id": str(entry.get("id") or f"p{index}"),
+            "title": title,
+            "content": str(entry.get("content") or title).strip(),
+            "status": status,
+        }
+        priority = str(entry.get("priority") or "").strip().lower()
+        if priority:
+            row["priority"] = priority
+        todos.append(row)
+    return todos
+
+
+def _acp_tool_content_text(content: Any, *, max_chars: int = 4000) -> str:
+    """Extract a readable text excerpt from ACP ToolCallContent blocks."""
+    if not isinstance(content, list):
+        return ""
+    parts: list[str] = []
+    for item in content:
+        if not isinstance(item, dict):
+            continue
+        ctype = str(item.get("type") or "").strip().lower()
+        if ctype == "content":
+            inner = item.get("content")
+            if isinstance(inner, dict) and inner.get("type") == "text":
+                text = str(inner.get("text") or "").strip()
+                if text:
+                    parts.append(text)
+        elif ctype == "diff":
+            path = str(item.get("path") or "").strip()
+            if path:
+                parts.append(f"[diff] {path}")
+        elif ctype == "terminal":
+            tid = str(item.get("terminalId") or item.get("terminal_id") or "").strip()
+            if tid:
+                parts.append(f"[terminal] {tid}")
+    joined = "\n".join(parts).strip()
+    return joined[:max_chars] if joined else ""
+
+
+def _build_acp_tool_trace(
+    state: dict[str, Any],
+    runtime_id: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build a standard `tool_trace` record + UI block for an ACP-native tool call."""
+    call_id = str(state.get("tool_call_id") or "").strip()
+    kind = str(state.get("kind") or "other").strip() or "other"
+    title = str(state.get("title") or "").strip() or kind or call_id or "tool"
+    status = str(state.get("status") or "completed").strip().lower()
+    raw_input = state.get("raw_input")
+    if isinstance(raw_input, dict):
+        arguments: dict[str, Any] = dict(raw_input)
+    elif raw_input not in (None, ""):
+        arguments = {"input": raw_input}
+    else:
+        arguments = {}
+    locations = state.get("locations")
+    if isinstance(locations, list) and locations and "locations" not in arguments:
+        paths = [
+            str(loc.get("path") or "").strip()
+            for loc in locations
+            if isinstance(loc, dict) and str(loc.get("path") or "").strip()
+        ]
+        if paths:
+            arguments["locations"] = paths
+    result_payload: dict[str, Any] = {"ok": status != "failed", "status": status, "kind": kind}
+    output_text = _acp_tool_content_text(state.get("content"))
+    raw_output = state.get("raw_output")
+    if output_text:
+        result_payload["output"] = output_text
+    elif raw_output not in (None, "", {}, []):
+        if isinstance(raw_output, dict):
+            result_payload.update(raw_output)
+        else:
+            result_payload["output"] = str(raw_output)[:4000]
+    if status == "failed" and not result_payload.get("error"):
+        result_payload["error"] = output_text or "tool call failed"
+    trace: dict[str, Any] = {
+        "name": title,
+        "arguments": arguments,
+        "result": result_payload,
+        "ok": status != "failed",
+        "runtime": "acp",
+        "runtime_id": runtime_id,
+        "tool_call_id": call_id,
+        "kind": kind,
+    }
+    block: dict[str, Any] = {
+        "type": "tool_trace",
+        "title": title,
+        **trace,
+    }
+    return trace, block
+
+
 class AssistantRunMixin:
     def _live_assistant_job_ids(self, session_id: str) -> set[str]:
         """Job ids still owned by an unfinished in-memory stream."""
@@ -713,11 +820,21 @@ class AssistantRunMixin:
                 session_name = normalized_saved_name
         if on_status:
             on_status(f"正在连接本地 Agent：{runtime.name}")
-        if on_segment:
-            on_segment(1)
 
         tool_updates: list[dict[str, Any]] = []
         argusai_tool_traces: list[dict[str, Any]] = []
+        segments: list[dict[str, Any]] = [{
+            "text": [],
+            "blocks": [],
+            "tool_traces": [],
+            "has_tools": False,
+        }]
+        segment_round = 0
+        acp_tools: dict[str, dict[str, Any]] = {}
+        skipped_mcp_tool_ids: set[str] = set()
+        latest_plan_block: dict[str, Any] | None = None
+        thinking_status_shown = False
+        session._turn_token_usage = {}
 
         def _commit_branch() -> None:
             nonlocal branch_committed
@@ -725,6 +842,22 @@ class AssistantRunMixin:
                 self._assistant_sessions[session_id] = session
                 branch_committed = True
 
+        def _open_next_segment_if_needed() -> None:
+            nonlocal segment_round
+            current = segments[-1]
+            if not current["has_tools"]:
+                return
+            segments.append({
+                "text": [],
+                "blocks": [],
+                "tool_traces": [],
+                "has_tools": False,
+            })
+            segment_round += 1
+            if on_segment:
+                on_segment(segment_round)
+
+        from argusai.core.agent_runtimes.acp_turn import strip_synthetic_agent_text
         from argusai.core.agent_runtimes.tool_broker import MCP_SERVER_NAME
 
         mcp_title_fingerprint = "".join(
@@ -732,6 +865,7 @@ class AssistantRunMixin:
         )
 
         def _on_update(update: dict[str, Any]) -> None:
+            nonlocal latest_plan_block, thinking_status_shown
             kind = str(update.get("sessionUpdate") or "")
             content = update.get("content")
             real_text = (
@@ -747,63 +881,126 @@ class AssistantRunMixin:
             if real_text or real_tool or real_plan:
                 _commit_branch()
             if kind == "agent_message_chunk" and isinstance(content, dict):
-                text = str(content.get("text") or "") if content.get("type") == "text" else ""
-                if text and on_delta:
-                    on_delta(text)
+                chunk_text = str(content.get("text") or "") if content.get("type") == "text" else ""
+                if chunk_text:
+                    thinking_status_shown = False
+                    _open_next_segment_if_needed()
+                    segments[-1]["text"].append(chunk_text)
+                    if on_delta:
+                        on_delta(chunk_text)
             elif kind == "agent_thought_chunk":
-                if on_status:
-                    on_status(f"{runtime.name} 正在思考...")
+                # Emit thinking status once when entering a thought phase so we
+                # do not spam status updates or split live channel cards.
+                if not thinking_status_shown and not segments[-1]["text"]:
+                    thinking_status_shown = True
+                    if on_status:
+                        on_status(f"{runtime.name} 正在思考...")
             elif kind in {"tool_call", "tool_call_update"}:
                 tool_updates.append(dict(update))
-                title = str(update.get("title") or "")
+                call_id = str(update.get("toolCallId") or "").strip()
+                title = str(update.get("title") or "").strip()
                 folded_title = "".join(
                     char for char in title.casefold() if char.isalnum()
                 )
-                if mcp_title_fingerprint in folded_title:
+                if (
+                    (folded_title and mcp_title_fingerprint in folded_title)
+                    or (call_id and call_id in skipped_mcp_tool_ids)
+                ):
+                    if call_id:
+                        skipped_mcp_tool_ids.add(call_id)
                     # This is the outer ACP view of an ArgusAI MCP call. The
                     # broker emits the native tool start/result blocks below,
                     # which carry real arguments, risk and typed result data.
                     return
-                block = {
-                    "type": "tool_activity",
-                    "runtime": "acp",
-                    "runtime_id": runtime.id,
-                    "tool_call_id": str(update.get("toolCallId") or ""),
-                    "title": title,
-                    "status": str(update.get("status") or "in_progress"),
-                    "kind": str(update.get("kind") or "other"),
-                }
-                if on_block:
-                    on_block(block)
-                if on_status and block["title"]:
-                    on_status(block["title"])
-            elif kind == "plan" and on_block:
-                on_block({
+                thinking_status_shown = False
+                segments[-1]["has_tools"] = True
+                key = call_id or f"acp-tool-{len(acp_tools) + 1}"
+                state = acp_tools.get(key)
+                if state is None:
+                    state = {
+                        "tool_call_id": key,
+                        "title": title,
+                        "kind": str(update.get("kind") or "other"),
+                        "status": str(update.get("status") or "in_progress"),
+                        "raw_input": update.get("rawInput"),
+                        "raw_output": update.get("rawOutput"),
+                        "content": update.get("content"),
+                        "locations": update.get("locations"),
+                        "segment_index": len(segments) - 1,
+                        "started_emitted": False,
+                        "done_emitted": False,
+                    }
+                    acp_tools[key] = state
+                else:
+                    if title:
+                        state["title"] = title
+                    if update.get("kind"):
+                        state["kind"] = str(update.get("kind"))
+                    if update.get("status"):
+                        state["status"] = str(update.get("status"))
+                    if update.get("rawInput") is not None:
+                        state["raw_input"] = update.get("rawInput")
+                    if update.get("rawOutput") is not None:
+                        state["raw_output"] = update.get("rawOutput")
+                    if update.get("content") is not None:
+                        state["content"] = update.get("content")
+                    if update.get("locations") is not None:
+                        state["locations"] = update.get("locations")
+                status_val = str(state.get("status") or "in_progress").strip().lower()
+                label = str(state.get("title") or state.get("kind") or key).strip()
+                if not state["started_emitted"] and status_val not in {"completed", "failed"}:
+                    state["started_emitted"] = True
+                    if on_status and label:
+                        on_status(f"正在执行工具：{label}")
+                if status_val in {"completed", "failed"} and not state["done_emitted"]:
+                    state["done_emitted"] = True
+                    trace, block = _build_acp_tool_trace(state, runtime.id)
+                    argusai_tool_traces.append(trace)
+                    seg = segments[min(int(state["segment_index"]), len(segments) - 1)]
+                    seg["tool_traces"].append(trace)
+                    seg["blocks"].append(block)
+                    if on_block:
+                        on_block(block)
+                    if on_status:
+                        on_status("工具执行完成，正在整理结果...")
+            elif kind == "plan":
+                todos = _normalize_acp_plan_todos(update.get("entries"))
+                plan_block = {
                     "type": "todo_list",
                     "runtime": "acp",
                     "runtime_id": runtime.id,
-                    "items": list(update.get("entries") or []),
-                })
+                    "todos": todos,
+                }
+                latest_plan_block = plan_block
+                if on_block:
+                    on_block(plan_block)
 
         def _on_tool_start(name: str, _arguments: dict[str, Any]) -> None:
+            nonlocal thinking_status_shown
             _commit_branch()
+            thinking_status_shown = False
+            segments[-1]["has_tools"] = True
             if on_status:
                 on_status(f"正在执行工具：{name}")
 
         def _on_tool_trace(trace: dict[str, Any]) -> None:
             item = dict(trace)
             argusai_tool_traces.append(item)
-            if on_block:
-                try:
-                    rendered = session._blocks_for_tool_trace([item])
-                except Exception:
-                    rendered = [{"type": "tool_trace", **item}]
-                for block in rendered:
-                    on_block({
-                        **block,
-                        "runtime": "acp",
-                        "runtime_id": runtime.id,
-                    })
+            segments[-1]["has_tools"] = True
+            segments[-1]["tool_traces"].append(item)
+            try:
+                rendered = session._blocks_for_tool_trace([item])
+            except Exception:
+                rendered = [{"type": "tool_trace", **item}]
+            for block in rendered:
+                tagged = {
+                    **block,
+                    "runtime": "acp",
+                    "runtime_id": runtime.id,
+                }
+                segments[-1]["blocks"].append(tagged)
+                if on_block:
+                    on_block(tagged)
             if on_status:
                 on_status("工具执行完成，正在整理结果...")
 
@@ -974,7 +1171,22 @@ class AssistantRunMixin:
 
         text = str(result.get("text") or "")
         reasoning = str(result.get("reasoning") or "")
-        if result.get("acp_session_id") or result.get("prompt_capabilities"):
+        acp_usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+        if acp_usage:
+            try:
+                session._record_token_usage(acp_usage)
+            except Exception:
+                pass
+        try:
+            ctx_used = max(0, int(result.get("context_used") or 0))
+            ctx_window = max(0, int(result.get("context_window") or 0))
+            if ctx_used > 0:
+                session.acp_context_used = ctx_used
+            if ctx_window > 0:
+                session.acp_context_window = ctx_window
+        except (TypeError, ValueError):
+            pass
+        if result.get("acp_session_id") or result.get("prompt_capabilities") or result.get("config_options"):
             options = [
                 dict(item)
                 for item in list(result.get("config_options") or [])
@@ -988,74 +1200,145 @@ class AssistantRunMixin:
                 locked=True,
                 acp_config=dict(binding.acp_config or {}),
                 acp_config_options=tuple(options) if options else binding.acp_config_options,
-                acp_prompt_capabilities={
-                    str(key): bool(value)
-                    for key, value in dict(result.get("prompt_capabilities") or {}).items()
-                    if key in {"image", "audio", "embedded_context", "system_prompt", "system_prompt_override"}
-                },
+                acp_prompt_capabilities=(
+                    {
+                        str(key): bool(value)
+                        for key, value in dict(result.get("prompt_capabilities") or {}).items()
+                        if key in {"image", "audio", "embedded_context", "system_prompt", "system_prompt_override"}
+                    }
+                    if result.get("prompt_capabilities")
+                    else dict(binding.acp_prompt_capabilities)
+                ),
                 acp_host_context=(
                     dict(result.get("host_context") or {})
                     if "host_context" in result else dict(binding.acp_host_context)
                 ),
             )
-        try:
-            blocks = session._blocks_for_tool_trace(argusai_tool_traces)
-        except Exception:
-            blocks = [{"type": "tool_trace", **item} for item in argusai_tool_traces]
-        blocks.append({
-            "type": "runtime_trace",
-            "runtime": "acp",
-            "runtime_id": runtime.id,
-            "runtime_name": runtime.name,
-            "stop_reason": str(result.get("stop_reason") or ""),
-            "continuity": (
-                "transcript_replay"
-                if result.get("session_restarted")
-                else "native_session"
-            ),
-            "status": "completed" if result.get("ok") else "failed",
-            "update_count": len(result.get("updates") or []),
-        })
-        if text or reasoning or argusai_tool_traces:
+        # Finalize any ACP-native tool calls that started without an explicit
+        # terminal tool_call_update before prompt completion.
+        for state in acp_tools.values():
+            if state.get("done_emitted"):
+                continue
+            state["done_emitted"] = True
+            if str(state.get("status") or "").strip().lower() not in {"completed", "failed"}:
+                state["status"] = "completed" if result.get("ok") else "failed"
+            trace, block = _build_acp_tool_trace(state, runtime.id)
+            argusai_tool_traces.append(trace)
+            seg_idx = min(int(state.get("segment_index") or 0), len(segments) - 1)
+            segments[seg_idx]["tool_traces"].append(trace)
+            segments[seg_idx]["blocks"].append(block)
+            if seg_idx == len(segments) - 1 and on_block:
+                on_block(block)
+
+        # Fallback for callers/tests that return text directly without streaming chunks.
+        if not any("".join(seg["text"]).strip() for seg in segments) and text:
+            segments[-1]["text"] = [text]
+
+        if latest_plan_block is not None:
+            for seg in segments[:-1]:
+                seg["blocks"] = [b for b in seg["blocks"] if b.get("type") != "todo_list"]
+            segments[-1]["blocks"] = [
+                *[b for b in segments[-1]["blocks"] if b.get("type") != "todo_list"],
+                latest_plan_block,
+            ]
+
+        persisted_segments: list[tuple[str, list[dict[str, Any]], list[dict[str, Any]]]] = []
+        for seg in segments:
+            seg_text = strip_synthetic_agent_text("".join(seg["text"]))
+            seg_blocks = list(seg["blocks"])
+            seg_traces = list(seg["tool_traces"])
+            if seg_text or seg_blocks or seg_traces:
+                persisted_segments.append((seg_text, seg_blocks, seg_traces))
+
+        turn_usage_snapshot = session._turn_token_usage_snapshot()
+        if persisted_segments:
+            base_ts = time.time()
+            last_idx = len(persisted_segments) - 1
+            for idx, (seg_text, seg_blocks, seg_traces) in enumerate(persisted_segments):
+                is_last = idx == last_idx
+                session.history.append(ChatMessage(
+                    role="assistant",
+                    content=seg_text,
+                    reasoning_content=reasoning if is_last else "",
+                    blocks=seg_blocks,
+                    tool_trace=seg_traces,
+                    timestamp=base_ts + (idx * 0.001),
+                    token_usage=turn_usage_snapshot if is_last else None,
+                ))
+        elif reasoning:
             session.history.append(ChatMessage(
                 role="assistant",
-                content=text,
+                content="",
                 reasoning_content=reasoning,
-                blocks=blocks,
-                tool_trace=argusai_tool_traces,
+                blocks=[],
+                tool_trace=[],
                 timestamp=time.time(),
+                token_usage=turn_usage_snapshot,
             ))
+
+        final_text = persisted_segments[-1][0] if persisted_segments else text
+        final_blocks = list(persisted_segments[-1][1]) if persisted_segments else []
+        # Ensure user_decision cards from earlier tool steps remain reachable on
+        # the turn result for final-only consumers (GUI finalize & channels).
+        decision_types = {"user_decision", "user_decision_batch"}
+        if not any(b.get("type") in decision_types for b in final_blocks):
+            for _seg_text, seg_blocks, _seg_traces in reversed(persisted_segments[:-1]):
+                found = [b for b in seg_blocks if b.get("type") in decision_types]
+                if found:
+                    final_blocks.extend(found)
+                    break
+
         _checkpoint()
         if preserve_session_name:
             has_saved_name, saved_name = _persisted_session_name(session_path)
             session_name = saved_name if has_saved_name else "新会话"
+        prompt_ctx_fn = getattr(self, "_session_prompt_context", None)
+        prompt_ctx = prompt_ctx_fn(session) if callable(prompt_ctx_fn) else {
+            "prompt_tokens": max(0, int(getattr(session, "acp_context_used", 0) or 0)),
+            "prompt_bytes": max(0, int(getattr(session, "acp_context_used", 0) or 0)) * 4,
+            "context_window": max(0, int(getattr(session, "acp_context_window", 0) or 0)),
+        }
+        usage_payload = {
+            "token_usage": dict(session.token_usage_total),
+            "last_token_usage": dict(session.last_token_usage) if session.last_token_usage else None,
+            "cache_hit_rate": session.cache_hit_rate(),
+            **prompt_ctx,
+        }
         if not result.get("ok"):
             return {
                 **result,
-                "blocks": blocks,
+                "text": final_text,
+                "blocks": final_blocks,
                 "tool_trace": argusai_tool_traces,
                 "status": "cancelled" if result.get("error_code") == "acp_turn_cancelled" else "ai_error",
                 "session_name": session_name,
                 "session_name_preserved": preserve_session_name,
                 "user_timestamp": now,
                 "runtime": session.runtime_binding.to_dict(),
+                **usage_payload,
             }
+        turn_status = (
+            "awaiting_user_decision"
+            if getattr(session, "_user_decision_requested", False)
+            else "done"
+        )
         return {
             "ok": True,
-            "text": text,
+            "text": final_text,
             "tool_calls": [],
             "options": [],
             "pending_tool": None,
             "pending_tools": [],
-            "blocks": blocks,
+            "blocks": final_blocks,
             "tool_trace": argusai_tool_traces,
             "plan": None,
-            "status": "done",
+            "status": turn_status,
             "session_name": session_name,
             "session_name_preserved": preserve_session_name,
             "user_timestamp": now,
             "acp_session_id": result.get("acp_session_id"),
             "runtime": session.runtime_binding.to_dict(),
+            **usage_payload,
         }
 
 

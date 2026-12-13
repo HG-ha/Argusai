@@ -308,6 +308,38 @@ const nativeModel = makeTabRef('nativeModel', '')
 const activeModelLabel = computed(() => (
   isAcpSession.value ? activeAcpModel.value : nativeModel.value
 ))
+function formatRuntimeDisplayName(runtimeId) {
+  const id = String(runtimeId || '').trim()
+  if (!id || id === 'argusai-native') return t('assistant.nativeRuntime')
+  const match = agentRuntimeInventory.value.find(item => item.id === id)
+  return String(match?.name || id)
+}
+const activeRuntimeChip = computed(() => {
+  const runtime = sessionRuntime.value || {}
+  const runtimeId = String(runtime.runtime_id || 'argusai-native').trim()
+  const acp = Boolean(runtimeId) && runtimeId !== 'argusai-native'
+  const workspaceMode = String(runtime.workspace_mode || 'sandbox')
+  const projectDir = String(runtime.project_dir || '').trim()
+  const projectName = workspaceMode === 'project' && projectDir ? pathDisplayName(projectDir) : ''
+  if (acp) {
+    const name = formatRuntimeDisplayName(runtimeId)
+    return {
+      isAcp: true,
+      label: projectName ? `${name} · ${projectName}` : name,
+      title: projectName
+        ? t('assistant.runtimeChipProjectTitle', { name, path: projectDir })
+        : t('assistant.runtimeChipTitle', { name }),
+    }
+  }
+  if (projectName) {
+    return {
+      isAcp: false,
+      label: projectName,
+      title: t('assistant.workspaceProjectChipTitle', { path: projectDir }),
+    }
+  }
+  return null
+})
 const agentThreads = makeTabRef('agentThreads', [])
 const agentPanelOpen = ref(false)
 // `/btw`: a one-shot question answered beside the conversation. It is never
@@ -1044,10 +1076,58 @@ const msgContainer = ref(null)
 const isComposingInput = ref(false)
 
 const THINKING_EFFORTS = ['auto', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const ACP_THINKING_KEYS = new Set([
+  'thought_level', 'thoughtlevel',
+  'reasoning', 'reasoning_effort', 'reasoningeffort',
+  'thinking', 'thinking_effort', 'thinkingeffort',
+])
+const ACP_THINKING_OFF_VALUES = new Set(['off', 'none', 'disabled', 'false'])
 function normalizeThinkingEffort(value) {
   const text = String(value || '').trim().toLowerCase()
   return THINKING_EFFORTS.includes(text) ? text : 'high'
 }
+function isThinkingAcpOption(option) {
+  if (!option || typeof option !== 'object') return false
+  const type = String(option.type || 'select').trim().toLowerCase()
+  if (type !== 'select' && type !== 'boolean') return false
+  const rawCategory = option.category
+  const category = String(
+    typeof rawCategory === 'object'
+      ? (rawCategory?.category || rawCategory?.id || '')
+      : (rawCategory || ''),
+  ).trim().toLowerCase()
+  const id = String(option.id || option.configId || '').trim().toLowerCase()
+  const name = String(option.name || '').trim().toLowerCase()
+  if (ACP_THINKING_KEYS.has(category) || ACP_THINKING_KEYS.has(id)) return true
+  return name.includes('thought') || name.includes('reasoning') || name.includes('thinking')
+}
+const acpThinkingOption = computed(() => {
+  if (!isAcpSession.value) return null
+  const options = sessionRuntime.value?.acp_config_options || []
+  return options.find(isThinkingAcpOption) || null
+})
+const thinkingAvailable = computed(() => !activeTab.value?.runtimePending && (
+  !isAcpSession.value || Boolean(acpThinkingOption.value)
+))
+const activeAcpThinkingValue = computed(() => {
+  const opt = acpThinkingOption.value
+  if (!opt) return ''
+  const preferred = sessionRuntime.value?.acp_config || {}
+  if (opt.type === 'boolean') {
+    const raw = Object.prototype.hasOwnProperty.call(preferred, opt.id)
+      ? preferred[opt.id]
+      : opt.current_value
+    return raw ? 'on' : 'off'
+  }
+  const raw = preferred[opt.id] ?? opt.current_value ?? opt.options?.[0]?.value ?? ''
+  return String(raw || '').trim()
+})
+const thinkingIsActive = computed(() => {
+  if (!thinkingAvailable.value) return false
+  if (!isAcpSession.value) return Boolean(thinkingEnabled.value)
+  const val = String(activeAcpThinkingValue.value || '').trim().toLowerCase()
+  return Boolean(val) && !ACP_THINKING_OFF_VALUES.has(val)
+})
 const thinkingEffortOptions = computed(() => [
   { value: 'auto', label: t('assistant.thinkingEffortAuto') },
   { value: 'none', label: t('assistant.thinkingEffortNone') },
@@ -1058,22 +1138,66 @@ const thinkingEffortOptions = computed(() => [
   { value: 'xhigh', label: t('assistant.thinkingEffortXhigh') },
   { value: 'max', label: t('assistant.thinkingEffortMax') },
 ])
-const thinkingMenuSteps = computed(() => [
-  { value: 'off', label: t('assistant.off') },
-  ...thinkingEffortOptions.value,
-])
+const thinkingMenuSteps = computed(() => {
+  const acpOpt = acpThinkingOption.value
+  if (isAcpSession.value && acpOpt) {
+    if (acpOpt.type === 'boolean') {
+      return [
+        { value: 'off', label: t('assistant.off') },
+        { value: 'on', label: t('assistant.on') },
+      ]
+    }
+    return (acpOpt.options || [])
+      .map(item => ({
+        value: String(item?.value || '').trim(),
+        label: String(item?.name || item?.value || '').trim(),
+      }))
+      .filter(item => item.value)
+  }
+  return [
+    { value: 'off', label: t('assistant.off') },
+    ...thinkingEffortOptions.value,
+  ]
+})
 const thinkingEffortLabel = computed(() => {
+  if (isAcpSession.value && acpThinkingOption.value) {
+    const active = activeAcpThinkingValue.value
+    const match = thinkingMenuSteps.value.find(item => item.value === active)
+    return match ? match.label : (active || t('assistant.off'))
+  }
   const match = thinkingEffortOptions.value.find(item => item.value === thinkingEffort.value)
   return match ? match.label : thinkingEffort.value
 })
-const thinkingControlTitle = computed(() => t('assistant.thinkingEffortTitle', {
-  effort: thinkingEnabled.value ? thinkingEffortLabel.value : t('assistant.off'),
-}))
+const thinkingControlTitle = computed(() => {
+  if (isAcpSession.value && !acpThinkingOption.value) {
+    return t('assistant.thinkingUnavailableAcp')
+  }
+  if (isAcpSession.value && acpThinkingOption.value) {
+    return t('assistant.thinkingAcpTitle', {
+      effort: thinkingEffortLabel.value || t('assistant.off'),
+    })
+  }
+  return t('assistant.thinkingEffortTitle', {
+    effort: thinkingEnabled.value ? thinkingEffortLabel.value : t('assistant.off'),
+  })
+})
 const thinkingSliderIndex = computed(() => {
+  if (isAcpSession.value && acpThinkingOption.value) {
+    const idx = thinkingMenuSteps.value.findIndex(item => item.value === activeAcpThinkingValue.value)
+    return idx >= 0 ? idx : 0
+  }
   if (!thinkingEnabled.value) return 0
   const idx = thinkingEffortOptions.value.findIndex(item => item.value === thinkingEffort.value)
   return idx >= 0 ? idx + 1 : 6
 })
+function isThinkingStepActive(stepValue) {
+  if (isAcpSession.value && acpThinkingOption.value) {
+    return activeAcpThinkingValue.value === stepValue
+  }
+  return stepValue === 'off'
+    ? !thinkingEnabled.value
+    : (thinkingEnabled.value && thinkingEffort.value === stepValue)
+}
 
 const PANEL_MARGIN = 12
 const DEFAULT_PANEL_RIGHT = 18
@@ -3788,6 +3912,9 @@ function visibleBlocks(message, absoluteIndex = -1) {
   }
   return blocks.filter((block, blockIndex) => {
     if (block?.type === 'tool_activity') return false
+    // Legacy ACP turns emitted a diagnostic `runtime_trace` block whose type
+    // collided with native HTTP trace cards (showing `请求 0 · trace 0 · 0ms`).
+    if (block?.type === 'runtime_trace' && block?.runtime === 'acp') return false
     // Old sessions and interrupted live streams may contain one projection per
     // todo mutation. Rendering only the newest one prevents plan-card floods.
     if (block?.type === 'todo_list' && blockIndex !== lastTodoIndex) return false
@@ -4269,19 +4396,47 @@ function applySessionThinking(r, tab) {
   }
 }
 
-async function persistSessionThinking(tab, enabled, effort) {
+async function persistSessionThinking(tab, enabled, effort, rawAcpValue = null) {
   if (!tab) return
   const previousEnabled = Boolean(tab.thinkingEnabled)
   const previousEffort = normalizeThinkingEffort(tab.thinkingEffort)
+  const previousRuntime = tab.runtime ? plainJson(tab.runtime) : null
+  const isTabAcp = Boolean(tab.runtime?.runtime_id) && tab.runtime.runtime_id !== 'argusai-native'
+  const acpOpt = isTabAcp
+    ? (tab.runtime?.acp_config_options || []).find(isThinkingAcpOption) || null
+    : null
+  const nextAcpValue = acpOpt
+    ? (acpOpt.type === 'boolean' ? Boolean(enabled) : String(rawAcpValue ?? effort ?? '').trim())
+    : null
   tab.thinkingEnabled = Boolean(enabled)
   tab.thinkingEffort = normalizeThinkingEffort(effort)
+  if (acpOpt && nextAcpValue !== null && nextAcpValue !== '') {
+    const nextRuntime = { ...(tab.runtime || {}) }
+    nextRuntime.acp_config = { ...(nextRuntime.acp_config || {}), [acpOpt.id]: nextAcpValue }
+    nextRuntime.acp_config_options = (nextRuntime.acp_config_options || []).map(option => (
+      option.id === acpOpt.id ? { ...option, current_value: nextAcpValue } : option
+    ))
+    tab.runtime = nextRuntime
+    persistTabs()
+  }
   try {
-    const r = await api.setAssistantThinking(tab.sessionId, tab.thinkingEnabled, tab.thinkingEffort)
+    const effortArg = (acpOpt && acpOpt.type !== 'boolean' && nextAcpValue)
+      ? String(nextAcpValue)
+      : tab.thinkingEffort
+    const r = await api.setAssistantThinking(tab.sessionId, tab.thinkingEnabled, effortArg)
     if (!r?.ok) throw new Error(r?.error || 'Failed to update thinking')
     applySessionThinking(r, tab)
+    if (acpOpt && r.runtime && typeof r.runtime === 'object' && r.runtime.runtime_id === tab.runtime?.runtime_id) {
+      tab.runtime = { ...r.runtime }
+      persistTabs()
+    }
   } catch (e) {
     tab.thinkingEnabled = previousEnabled
     tab.thinkingEffort = previousEffort
+    if (acpOpt) {
+      tab.runtime = previousRuntime
+      persistTabs()
+    }
     showToast(t('toast.error', { msg: e.message || e }), 'error')
   }
 }
@@ -4289,6 +4444,17 @@ async function persistSessionThinking(tab, enabled, effort) {
 function applyThinkingStep(step) {
   const tab = activeTab.value
   if (!tab || tab.sending) return
+  if (isAcpSession.value && acpThinkingOption.value) {
+    if (acpThinkingOption.value.type === 'boolean') {
+      void persistSessionThinking(tab, step !== 'off', tab.thinkingEffort)
+      return
+    }
+    const raw = String(step || '').trim()
+    if (!raw) return
+    const enabled = !ACP_THINKING_OFF_VALUES.has(raw.toLowerCase())
+    void persistSessionThinking(tab, enabled, normalizeThinkingEffort(raw), raw)
+    return
+  }
   if (step === 'off') {
     void persistSessionThinking(tab, false, tab.thinkingEffort)
     return
@@ -4297,6 +4463,10 @@ function applyThinkingStep(step) {
 }
 
 function toggleThinkingMenu() {
+  if (!thinkingAvailable.value) {
+    showThinkingMenu.value = false
+    return
+  }
   showThinkingMenu.value = !showThinkingMenu.value
   if (showThinkingMenu.value) {
     showToolList.value = false
@@ -4554,7 +4724,10 @@ function estimateStreamingExtraTokens(tab) {
 
 const contextUsage = computed(() => {
   const tab = activeTab.value
-  const windowSize = Number(tab?.contextWindow || 0) || DEFAULT_CONTEXT_WINDOW
+  const acp = isAcpSession.value
+  const rawWindow = Number(tab?.contextWindow || 0)
+  const windowSize = rawWindow > 0 ? rawWindow : (acp ? 0 : DEFAULT_CONTEXT_WINDOW)
+  const unknownWindow = windowSize <= 0
   const backendUsed = Number(tab?.promptTokens || 0)
   const used = backendUsed + estimateStreamingExtraTokens(tab)
   const backendBytes = Number(tab?.promptBytes || 0)
@@ -4562,14 +4735,15 @@ const contextUsage = computed(() => {
   return {
     used,
     window: windowSize,
+    unknownWindow,
     bytes: Math.max(backendBytes, used * 4),
     percent,
     circ: CONTEXT_RING_C,
     offset: CONTEXT_RING_C * (1 - percent / 100),
     tone: percent >= 90 ? 'danger' : percent >= 70 ? 'warn' : 'ok',
-    percentLabel: `${Math.round(percent)}%`,
+    percentLabel: unknownWindow ? '—' : `${Math.round(percent)}%`,
     usedLabel: formatTokenCount(used),
-    windowLabel: formatTokenCount(windowSize),
+    windowLabel: unknownWindow ? '—' : formatTokenCount(windowSize),
   }
 })
 
@@ -4584,6 +4758,10 @@ function buildTokenUsageView(u) {
   const write = Number(u.cache_write_tokens || 0)
   const reasoning = Number(u.reasoning_tokens || 0)
   const reply = Number(u.reply_tokens || Math.max(0, output - reasoning))
+  const calls = Number(u.calls || 0)
+  if (calls <= 0 && input <= 0 && output <= 0 && hit <= 0 && miss <= 0 && write <= 0 && reasoning <= 0) {
+    return null
+  }
   const denom = hit + miss || 1
   return {
     total: input + output,
@@ -4594,7 +4772,7 @@ function buildTokenUsageView(u) {
     write,
     reasoning,
     reply,
-    calls: Number(u.calls || 0),
+    calls,
     hitPct: Math.round((hit / denom) * 1000) / 10,
     missPct: Math.round((miss / denom) * 1000) / 10,
     writePct: Math.round((write / denom) * 1000) / 10,
@@ -6110,7 +6288,7 @@ function onSandboxReferenceFile(payload) {
   )
 }
 
-async function loadAgentRuntimeInventory() {
+async function loadAgentRuntimeInventory({ silent = false } = {}) {
   agentRuntimesLoading.value = true
   try {
     const result = await api.listAgentRuntimes()
@@ -6120,11 +6298,22 @@ async function loadAgentRuntimeInventory() {
       newSessionForm.runtime_id = agentRuntimeInventory.value.find(item => item.probe?.available)?.id || 'argusai-native'
     }
   } catch (error) {
-    showToast(String(error?.message || error), 'error')
+    if (!silent) showToast(String(error?.message || error), 'error')
   } finally {
     agentRuntimesLoading.value = false
   }
 }
+
+let agentRuntimeInventoryPrefetched = false
+async function ensureAgentRuntimeInventory() {
+  if (agentRuntimeInventory.value.length || agentRuntimesLoading.value || agentRuntimeInventoryPrefetched) return
+  agentRuntimeInventoryPrefetched = true
+  await loadAgentRuntimeInventory({ silent: true })
+}
+
+watch([isAcpSession, showSessionList], ([acp, listOpen]) => {
+  if (acp || listOpen) void ensureAgentRuntimeInventory()
+}, { immediate: true })
 
 async function chooseAgentProjectDirectory() {
   const result = await api.chooseAgentProjectDirectory(newSessionForm.project_dir || '')
@@ -7377,6 +7566,14 @@ watch(input, (newVal) => {
         <div class="assistant-title">
           <span class="assistant-title-logo"><img :src="argusIcon" alt="" /></span>
           <span>AI</span>
+          <span
+            v-if="activeRuntimeChip"
+            class="assistant-runtime-chip"
+            :class="{ 'is-acp': activeRuntimeChip.isAcp }"
+            :title="activeRuntimeChip.title"
+          >
+            {{ activeRuntimeChip.label }}
+          </span>
           <span v-if="reverseJobId" class="assistant-reverse-job-chip" :title="reverseJobId">
             {{ reverseJobId }}
           </span>
@@ -7629,12 +7826,13 @@ watch(input, (newVal) => {
         <div class="tools-popover-head">
           <div>
             <span>{{ t('assistant.thinkingEffort') }}</span>
-            <small>{{ t('assistant.thinkingMenuHint') }}</small>
+            <small>{{ isAcpSession ? t('assistant.thinkingAcpMenuHint') : t('assistant.thinkingMenuHint') }}</small>
           </div>
           <button class="ghost" @click="showThinkingMenu = false" :aria-label="t('assistant.close')">×</button>
         </div>
         <div class="thinking-menu-body">
           <input
+            v-if="thinkingMenuSteps.length > 1"
             class="thinking-slider"
             type="range"
             min="0"
@@ -7650,7 +7848,7 @@ watch(input, (newVal) => {
               :key="step.value"
               type="button"
               class="thinking-step"
-              :class="{ active: step.value === 'off' ? !thinkingEnabled : thinkingEnabled && thinkingEffort === step.value }"
+              :class="{ active: isThinkingStepActive(step.value) }"
               :disabled="sending"
               @click="applyThinkingStep(step.value)"
             >{{ step.label }}</button>
@@ -7681,6 +7879,7 @@ watch(input, (newVal) => {
         <TokenUsageDetail
           :usage="tokenUsageView"
           :context="contextUsage"
+          :empty-text="isAcpSession ? t('assistant.tokenUsageEmptyAcp') : ''"
         />
       </div>
 
@@ -7724,7 +7923,7 @@ watch(input, (newVal) => {
           >
             <div class="session-main">
               <span class="session-name" :title="s.name || s.id">{{ s.name || s.id.slice(0,8) }}</span>
-              <span class="session-meta">{{ formatSessionTime(s) }} · {{ t('assistant.sessionMsgCount', { n: s.msg_count || 0 }) }}</span>
+              <span class="session-meta">{{ formatSessionTime(s) }} · {{ t('assistant.sessionMsgCount', { n: s.msg_count || 0 }) }}<template v-if="s.runtime_id && s.runtime_id !== 'argusai-native'"> · {{ formatRuntimeDisplayName(s.runtime_id) }}</template></span>
               <span v-if="s.note" class="session-note" :title="s.note">{{ s.note }}</span>
             </div>
           </div>
@@ -8612,12 +8811,12 @@ watch(input, (newVal) => {
                 <button
                   type="button"
                   class="composer-control"
-                  :class="{ active: thinkingEnabled || showThinkingMenu }"
-                  :aria-pressed="thinkingEnabled"
+                  :class="{ active: thinkingIsActive || showThinkingMenu }"
+                  :aria-pressed="thinkingIsActive"
                   aria-haspopup="dialog"
                   aria-controls="assistant-thinking-popover"
                   :aria-expanded="showThinkingMenu"
-                  :disabled="sending || activeTab?.runtimePending"
+                  :disabled="sending || !thinkingAvailable"
                   :title="thinkingControlTitle"
                   @click.stop="toggleThinkingMenu"
                 >
@@ -8719,19 +8918,23 @@ watch(input, (newVal) => {
                   class="composer-control composer-context"
                   :class="{ active: showTokenUsage }"
                   :aria-pressed="showTokenUsage"
-                  :aria-label="t('assistant.contextUsageTitle', {
-                    percent: contextUsage.percentLabel,
-                    used: contextUsage.usedLabel,
-                    window: contextUsage.windowLabel,
-                  })"
+                  :aria-label="contextUsage.unknownWindow
+                    ? t('assistant.contextUsageAcpUnknown')
+                    : t('assistant.contextUsageTitle', {
+                      percent: contextUsage.percentLabel,
+                      used: contextUsage.usedLabel,
+                      window: contextUsage.windowLabel,
+                    })"
                   aria-haspopup="dialog"
                   aria-controls="assistant-token-usage-popover"
                   :aria-expanded="showTokenUsage"
-                  :title="t('assistant.contextUsageTitle', {
-                    percent: contextUsage.percentLabel,
-                    used: contextUsage.usedLabel,
-                    window: contextUsage.windowLabel,
-                  })"
+                  :title="contextUsage.unknownWindow
+                    ? t('assistant.contextUsageAcpUnknown')
+                    : t('assistant.contextUsageTitle', {
+                      percent: contextUsage.percentLabel,
+                      used: contextUsage.usedLabel,
+                      window: contextUsage.windowLabel,
+                    })"
                   @click.stop="toggleTokenUsage"
                 >
                   <span class="context-ring" :class="`tone-${contextUsage.tone}`" aria-hidden="true">
@@ -9569,6 +9772,26 @@ watch(input, (newVal) => {
   font-weight: 750;
   letter-spacing: -0.01em;
   pointer-events: none;
+}
+.assistant-runtime-chip {
+  max-width: 170px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  pointer-events: auto;
+}
+.assistant-runtime-chip.is-acp {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+  color: var(--accent);
 }
 .assistant-reverse-job-chip {
   max-width: 140px;

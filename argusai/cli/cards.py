@@ -362,7 +362,10 @@ def _render_structured_card(block: dict[str, Any]) -> Group:
 
 
 def _render_todo_list(block: dict[str, Any]) -> Group:
-    todos = [entry for entry in list(block.get("todos") or []) if isinstance(entry, dict)]
+    raw_todos = block.get("todos")
+    if not isinstance(raw_todos, list):
+        raw_todos = block.get("items")
+    todos = [entry for entry in list(raw_todos or []) if isinstance(entry, dict)]
     if not todos:
         return Group(Text(label("ops_todo_empty"), style=OPS_MUTED))
     marks = {"completed": "[x]", "in_progress": "[~]", "blocked": "[!]", "cancelled": "[-]"}

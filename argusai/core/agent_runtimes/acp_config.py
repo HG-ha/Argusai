@@ -109,3 +109,91 @@ def model_config_options(options: list[dict[str, Any]] | tuple[dict[str, Any], .
     if models:
         return models
     return [item for item in rows if item.get("type") == "select"]
+
+
+def is_thinking_config_option(option: dict[str, Any]) -> bool:
+    """True when an ACP configOption controls thinking / reasoning effort."""
+    if not isinstance(option, dict):
+        return False
+    opt_type = _text(option.get("type"), max_length=32).lower()
+    if opt_type not in {"select", "boolean"}:
+        return False
+    category = _category(option.get("category"))
+    option_id = _text(option.get("id"), max_length=120).lower()
+    name = _text(option.get("name"), max_length=160).lower()
+    thinking_keys = {
+        "thought_level",
+        "thoughtlevel",
+        "reasoning",
+        "reasoning_effort",
+        "reasoningeffort",
+        "thinking",
+        "thinking_effort",
+        "thinkingeffort",
+    }
+    if category in thinking_keys or option_id in thinking_keys:
+        return True
+    return any(tok in name for tok in ("thought", "reasoning", "thinking"))
+
+
+def thinking_config_option(
+    options: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+) -> dict[str, Any] | None:
+    """Return the first ACP configOption that controls reasoning/thinking, if any."""
+    for item in options:
+        if isinstance(item, dict) and is_thinking_config_option(item):
+            return dict(item)
+    return None
+
+
+def resolve_thinking_config_patch(
+    options: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    thinking_enabled: bool,
+    thinking_effort: str = "high",
+) -> dict[str, str | bool]:
+    """Map ArgusAI's thinking toggle/effort onto an ACP thinking configOption.
+
+    Returns an empty dict when the runtime advertises no thinking option or no
+    compatible choice value.
+    """
+    option = thinking_config_option(options)
+    if option is None:
+        return {}
+    option_id = _text(option.get("id"), max_length=120)
+    if not option_id:
+        return {}
+    if option.get("type") == "boolean":
+        return {option_id: bool(thinking_enabled)}
+    choices = option.get("options") if isinstance(option.get("options"), list) else []
+    if not choices:
+        return {}
+    desired = str(thinking_effort or "high").strip().lower() if thinking_enabled else "off"
+    candidates_by_key = {
+        "off": ("off", "none", "disabled", "false", "minimal", "low"),
+        "none": ("none", "off", "disabled", "false", "minimal", "low"),
+        "minimal": ("minimal", "min", "low", "none", "off"),
+        "low": ("low", "minimal", "medium"),
+        "medium": ("medium", "med", "default", "normal", "auto", "balanced"),
+        "high": ("high", "max", "xhigh", "medium"),
+        "xhigh": ("xhigh", "extra_high", "extra-high", "very_high", "max", "high"),
+        "max": ("max", "xhigh", "extra_high", "high"),
+        "auto": ("auto", "default", "medium", "balanced", "high"),
+    }
+    preferred_tokens = [desired, *candidates_by_key.get(desired, ())]
+    normalized_choices = [
+        (
+            str(choice.get("value") or "").strip(),
+            str(choice.get("value") or "").strip().lower(),
+            str(choice.get("name") or "").strip().lower(),
+        )
+        for choice in choices
+        if isinstance(choice, dict) and str(choice.get("value") or "").strip()
+    ]
+    for token in preferred_tokens:
+        if not token:
+            continue
+        for raw_val, val_low, name_low in normalized_choices:
+            if val_low == token or name_low == token:
+                return {option_id: raw_val}
+    return {}

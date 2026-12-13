@@ -72,6 +72,9 @@ class ACPTurnResult:
     config_options: list[dict[str, Any]] = field(default_factory=list)
     session_restarted: bool = False
     host_context: dict[str, str] = field(default_factory=dict)
+    usage: dict[str, int] = field(default_factory=dict)
+    context_used: int = 0
+    context_window: int = 0
     error_code: str = ""
     error: str = ""
 
@@ -89,9 +92,42 @@ class ACPTurnResult:
             "config_options": list(self.config_options),
             "session_restarted": self.session_restarted,
             "host_context": dict(self.host_context),
+            "usage": dict(self.usage),
+            "context_used": int(self.context_used or 0),
+            "context_window": int(self.context_window or 0),
             "error_code": self.error_code,
             "error": self.error,
         }
+
+
+def _normalize_acp_usage(raw: Any) -> dict[str, int]:
+    """Convert ACP PromptResponse.usage into ArgusAI's canonical usage shape."""
+    if not isinstance(raw, dict):
+        return {}
+    try:
+        input_tokens = max(0, int(raw.get("inputTokens") or raw.get("input_tokens") or 0))
+        output_tokens = max(0, int(raw.get("outputTokens") or raw.get("output_tokens") or 0))
+        cache_hit = max(0, int(raw.get("cachedReadTokens") or raw.get("cached_read_tokens") or 0))
+        cache_write = max(0, int(raw.get("cachedWriteTokens") or raw.get("cached_write_tokens") or 0))
+        reasoning = max(0, int(raw.get("thoughtTokens") or raw.get("thought_tokens") or 0))
+        total_tokens = max(0, int(raw.get("totalTokens") or raw.get("total_tokens") or 0))
+    except (TypeError, ValueError):
+        return {}
+    if not any((input_tokens, output_tokens, cache_hit, cache_write, reasoning, total_tokens)):
+        return {}
+    if input_tokens == 0 and total_tokens > output_tokens:
+        input_tokens = total_tokens - output_tokens
+    cache_miss = max(0, input_tokens - cache_hit - cache_write)
+    reply_tokens = max(0, output_tokens - reasoning)
+    return {
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "cache_hit_tokens": cache_hit,
+        "cache_write_tokens": cache_write,
+        "cache_miss_tokens": cache_miss,
+        "reasoning_tokens": reasoning,
+        "reply_tokens": reply_tokens,
+    }
 
 
 class ActiveACPTurn:
@@ -447,6 +483,8 @@ async def run_acp_turn(
     config_options: list[dict[str, Any]] = list(binding.acp_config_options)
     capabilities: dict[str, Any] = {}
     prompt_capabilities: dict[str, bool] = dict(binding.acp_prompt_capabilities)
+    turn_usage: dict[str, int] = {}
+    context_usage: dict[str, int] = {"used": 0, "size": 0}
     replaying = False
     system_prompt_method = ""
 
@@ -461,6 +499,22 @@ async def run_acp_turn(
             # above the new one and prepend it to this turn's text.
             return
         kind = str(update.get("sessionUpdate") or "")
+        if kind == "usage_update":
+            try:
+                used = max(0, int(update.get("used") or 0))
+                size = max(0, int(update.get("size") or 0))
+                if used:
+                    context_usage["used"] = used
+                if size:
+                    context_usage["size"] = size
+            except (TypeError, ValueError):
+                pass
+        elif kind == "config_option_update":
+            refreshed = normalize_config_options(
+                update.get("configOptions") or update.get("config_options")
+            )
+            if refreshed:
+                config_options[:] = refreshed
         content = update.get("content")
         if (
             kind in {"agent_message_chunk", "agent_thought_chunk"}
@@ -638,9 +692,14 @@ async def run_acp_turn(
                 timeout=max(0.001, deadline - time.monotonic()),
             )
             await asyncio.sleep(0.05)
+            step_payload = _model_dict(response)
+            step_usage = _normalize_acp_usage(step_payload.get("usage"))
+            if step_usage:
+                for key, val in step_usage.items():
+                    turn_usage[key] = turn_usage.get(key, 0) + val
             if active.cancel_requested or time.monotonic() >= deadline:
                 break
-            if str(_model_dict(response).get("stopReason") or "") != "end_turn":
+            if str(step_payload.get("stopReason") or "") != "end_turn":
                 break
             followup = acp_native_continuation(continuation_session, "".join(text_parts[offset:]))
             if not followup:
@@ -665,6 +724,9 @@ async def run_acp_turn(
             config_options=config_options,
             session_restarted=session_restarted,
             host_context=host_context,
+            usage=turn_usage,
+            context_used=context_usage["used"],
+            context_window=context_usage["size"],
             error_code="acp_progress_stalled" if stalled else "",
             error="ACP 任务仍有未完成 Todo，但没有新的进展；已停止自动续跑，请检查任务状态。" if stalled else "",
         )
@@ -679,6 +741,9 @@ async def run_acp_turn(
             agent_capabilities=capabilities,
             prompt_capabilities=prompt_capabilities,
             config_options=config_options,
+            usage=turn_usage,
+            context_used=context_usage["used"],
+            context_window=context_usage["size"],
             error_code="acp_turn_timeout",
             error=(f"ACP {system_prompt_method} with systemPrompt.{binding.acp_system_prompt_mode} timed out"
                    if system_prompt_method else f"ACP turn timed out after {timeout_seconds:g} seconds"),
@@ -695,6 +760,9 @@ async def run_acp_turn(
             agent_capabilities=capabilities,
             prompt_capabilities=prompt_capabilities,
             config_options=config_options,
+            usage=turn_usage,
+            context_used=context_usage["used"],
+            context_window=context_usage["size"],
             error_code="acp_turn_cancelled" if cancelled else "acp_turn_failed",
             error=("ACP turn cancelled" if cancelled else (
                 f"ACP {system_prompt_method} with systemPrompt.{binding.acp_system_prompt_mode} failed: {type(exc).__name__}: {exc}"
