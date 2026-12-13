@@ -3494,8 +3494,8 @@ def _build_system_prompt(
         "## Agent Loop",
         "- For open-ended directives such as analysis, audit, solve, continue, or complete-this-task, keep working through the full chain in the same turn until the task is done, blocked, or needs a human decision.",
         "- Difficulty, workload, unfamiliar code, many files, and long reasoning are not blockers and are never reasons "
-        "to ask whether to continue. Decompose with todos, delegate independent branches, choose safe reversible defaults, "
-        "and keep working.",
+        "to ask whether to continue. Break down the work (using todos when helpful), delegate independent branches, "
+        "choose safe reversible defaults, and keep working.",
         "- Before asking the user, inspect available UI, task, case, memory, sandbox, file, and tool state. Do not ask for "
         "facts you can discover or implementation details you can safely infer. State a low-risk assumption briefly and "
         "proceed when it does not materially change the requested outcome.",
@@ -3508,8 +3508,8 @@ def _build_system_prompt(
         "- If an important old result was archived, use `artifact_read` via its artifact reference rather than rerunning the probe.",
         "",
         "## Long-running work",
-        "- Keep finite work in this turn, however long; do independent work before waiting. Use todos/checkpoints "
-        "and shell sessions for processes.",
+        "- Keep finite work in this turn, however long; do independent work before waiting. Use checkpoints/todos "
+        "when helpful, and shell sessions for processes.",
         "- Scans: `wait_for_task`; children: `wait_for_agents`; receipts: `background_job_status`. Timeout is not "
         "cancellation. `job_ref` is session memory, not restart-persistent.",
         "- `wait_for_duration` (0–300s): startup, cooldown/backoff or propagation, then continue. Never busy-poll "
@@ -3623,14 +3623,15 @@ def _external_workbench_prompt(parts: list[str]) -> list[str]:
             continue
         if part.startswith("## Todos and progress"):
             result.extend([
-                "## Todos and progress (use for multi-step work)",
-                "For multi-phase work or 3+ tool steps, discover set_todos/list_todos and record "
-                "observable phases before execution. On resumption read existing todos and update "
-                "them with update_todo/complete_todo_with_refs instead of replacing approved plans. "
-                "Respect pending plan decisions returned by the host; do not assume your external "
-                "runtime automatically pauses or ends a turn. Finish, block or cancel outstanding "
+                "## Todos and progress (optional)",
+                "Todos are optional — decide for yourself whether a task benefits from an explicit plan, "
+                "even for long or multi-step work. When you choose to track work with ArgusAI todos, "
+                "discover set_todos/list_todos, and on resumption read existing todos and update them with "
+                "update_todo/complete_todo_with_refs instead of replacing approved plans. Respect pending "
+                "plan decisions returned by the host; do not assume your external runtime automatically "
+                "pauses or ends a turn. If you have active todos, finish, block or cancel outstanding "
                 "items accurately. Pair durable security evidence with a case and artifact references. "
-                "Read the agent-todo skill for the full workflow.",
+                "Read the agent-todo skill when you need the full workflow.",
             ])
             continue
         if "system-injected continuation prompts" in part:
@@ -3660,39 +3661,32 @@ def _external_workbench_prompt(parts: list[str]) -> list[str]:
 
 
 def _todos_section(skill_docs_text: str) -> str:
-    """Always-on Todos section — set_todos before multi-step work, keep state accurate."""
+    """Always-on Todos section — optional planning tool; keep state accurate if used."""
     has_agent_todo_skill = (
         "agent-todo" in skill_docs_text.lower() or "## Agent Todo" in skill_docs_text
     )
     if has_agent_todo_skill:
         detail_hint = (
-            "Status: `agent-todo` matched this task — `skill_read(name=\"agent-todo\")` for the full playbook, "
-            "and call `list_todos` each turn you continue a multi-step task."
+            "Status: `agent-todo` matched — `skill_read(name=\"agent-todo\")` if you use todos, "
+            "and `list_todos` when resuming an active list."
         )
     else:
         detail_hint = (
-            "Status: use `skill_read(name=\"agent-todo\", line_limit=120)` if you need the full todo playbook "
-            "(hierarchical items, case pairing, validation todos)."
+            "Status: `skill_read(name=\"agent-todo\", line_limit=120)` for the full todo playbook if needed."
         )
     return "\n".join([
-        "## Todos and progress (use for multi-step work)",
+        "## Todos and progress (optional)",
         detail_hint,
-        "- **When required**: any task with **3+ tool steps**, multiple phases (recon → probe → validate → report), "
-        "pentest/audit/reverse/sandbox flows, or when the user says continue / 继续 / 全面测试 / 调查.",
-        "- **Before the first execution tool** on such tasks: call `set_todos` with concrete, observable items "
-        "(or `add_todos` if extending an existing list). The runtime **pauses for user confirmation** before any "
-        "execution tools run — the user may approve, cancel, or ask to add/remove/subdivide todos first.",
-        "- **While working**: after each meaningful step, `update_todo` / `complete_todo_with_refs` so status matches reality. "
-        "Do **not** call `set_todos` again after the user confirmed (`开始执行`) unless they asked to modify the plan — "
-        "rewriting the list re-opens the confirmation card. "
-        "Use parent + `children` for phases (recon, mapping, probing, validation, reporting).",
-        "- **Each turn you resume**: call `list_todos` first — pending or in-progress todos are a **stop signal** for auto-continue "
-        "only after the user has confirmed the plan (`开始执行`); finish, block, cancel, or `clear_todos` before the final summary.",
-        "- Pair security/reverse work with a **case** when evidence must survive compaction (`case_create` early; "
-        "todos = control flow, case/artifact = durable proof).",
-        "- Tools: `set_todos`, `list_todos`, `add_todos`, `update_todo`, `complete_todo_with_refs`, "
-        "`clear_todos` are always loaded. `create_validation_todo` / `assessment_plan_snapshot` "
-        "are catalogue tools — `invoke_catalogue_tool(name=..., arguments={...})`.",
+        "- **Optional**: creating todos is **not required**, even for long or multi-step tasks. "
+        "Decide whether an explicit plan helps; otherwise proceed directly with tools.",
+        "- **If you call `set_todos`** (or `add_todos` on an empty list): call it before execution tools in the same response. "
+        "The runtime **pauses for user confirmation** (except in auto-approve, cron, or subagent mode).",
+        "- **If a list is active**: update status via `update_todo` / `complete_todo_with_refs`; "
+        "do **not** call `set_todos` again after confirmation (`开始执行`) unless asked to edit the plan. "
+        "On resumption call `list_todos` first — unfinished items trigger auto-continue until completed, blocked, cancelled, or cleared.",
+        "- Pair security/reverse work with a **case** for durable proof (`case_create`; todos = optional control flow, case/artifact = proof).",
+        "- Tools: `set_todos`, `list_todos`, `add_todos`, `update_todo`, `complete_todo_with_refs`, `clear_todos` (always loaded); "
+        "`create_validation_todo` / `assessment_plan_snapshot` via `invoke_catalogue_tool`.",
     ])
 
 
@@ -3727,8 +3721,7 @@ def _skills_playbook_section(skill_docs_text: str) -> str:
         "- Project runbooks live in Skills (`skill_list` / `skill_search` / `skill_read`). "
         "Most tasks have a dedicated workflow skill (pentest, SQLi, JS reverse, sandbox, OOB, proxy, etc.); "
         "the full catalogue is below.",
-        "- If the chosen workflow has multiple phases, `set_todos` **before** the first execution tool "
-        "(see **Todos and progress** above), then call execution tools.",
+        "- Todos are optional (see **Todos and progress**): only call `set_todos` when an explicit plan helps.",
         "- Do not skip skill discovery because you \"already know\" the workflow — re-check when scope or domain changes.",
         "- Vague requests (`look at this`, `check`, `看下`) still need `skill_search` if you are about to run a multi-step security workflow.",
     ])

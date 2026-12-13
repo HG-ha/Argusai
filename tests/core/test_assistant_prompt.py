@@ -115,3 +115,19 @@ def test_system_prompt_injects_skill_shortlist_as_pointers_not_bodies() -> None:
     assert "skill_read" in prompt
     assert "list_todos" in prompt
     assert "agent-todo" in prompt.lower()
+
+
+def test_system_prompt_treats_todos_as_optional_even_for_long_tasks() -> None:
+    native = _build_system_prompt("- `tool_search(query)`: Search tools.", "")
+    external = _build_system_prompt(
+        "- `tool_search(query)`: Search tools.",
+        "",
+        external_agent=True,
+    )
+
+    for prompt in (native, external):
+        assert "## Todos and progress (optional)" in prompt
+        assert "When required" not in prompt
+        assert "3+ tool steps" not in prompt
+    assert "creating todos is **not required**" in native
+    assert "Todos are optional" in external

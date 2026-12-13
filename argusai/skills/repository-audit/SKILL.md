@@ -13,7 +13,7 @@ White-box testing in ArgusAI is model-led. Tools provide scoped code access, can
 2. Create or reuse a case with `case_create(target_type='repository', domain='common')`.
 3. Call `codebase_scope_set(root=..., case_id=..., audit_goal=...)`. Do not read arbitrary absolute paths after this; use the scoped codebase tools.
 4. Build an initial map with `codebase_tree` and `codebase_entrypoints`.
-5. Create layered todos with `set_todos` / `add_todos`: architecture map, entrypoints, auth/session, data flow, dangerous sinks, configuration/secrets, business flows, and dynamic verification candidates.
+5. Optionally create layered todos with `set_todos` / `add_todos` when structured tracking helps: architecture map, entrypoints, auth/session, data flow, dangerous sinks, configuration/secrets, business flows, and dynamic verification candidates.
 
 ### Operating Rules
 

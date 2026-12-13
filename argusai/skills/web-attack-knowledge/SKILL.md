@@ -184,7 +184,7 @@ When the target gives no in-band feedback (blind SSRF, blind SQLi, blind XXE, bl
 
 - API risks: mass assignment, excessive data exposure, broken object-level authorization, broken function-level authorization, rate-limit bypass, and inconsistent validation between client/server.
 - Business logic risks: price/quantity tampering, coupon reuse, workflow skip, race conditions, negative values, inventory bypass, and privilege transitions.
-- Use `business_surface_extract` on inventory/traffic/HTML to structure candidate assets, operations, risks, and missing evidence. The Agent must review candidates against UI/API context and then create baseline, business-specific, and system/network todos with `set_todos` / `add_todos`.
+- Use `business_surface_extract` on inventory/traffic/HTML to structure candidate assets, operations, risks, and missing evidence. Review candidates against UI/API context to cover baseline, business-specific, and system/network checks (optionally tracking them with `set_todos` / `add_todos` when helpful).
 - If the business model is weak, do not stop testing. Keep baseline coverage and add a todo to collect more logged-in traffic, role-specific traffic, JS endpoints, proxy flows, or HAR samples.
 - Evidence should show a violated business invariant or unauthorized effect.
 - Fix with server-side state machines, invariant checks, idempotency controls, rate limits, and authorization at object/function level.

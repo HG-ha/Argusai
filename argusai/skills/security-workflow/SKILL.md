@@ -28,7 +28,7 @@ If the user provides a local repository or asks for white-box/source-code audit,
 4. Save important scan summaries or raw snippets with `artifact_add`; do not paste large output into chat.
 5. Actively collect business evidence with the available tools: `browser_trace` / proxy or HAR traffic / `js_api_extract` / `api_inventory_build`. Prefer authenticated and role-specific traffic when authorized.
 6. Call `business_surface_extract` only to structure candidate signals and evidence gaps. The tool output is not a final classification.
-7. The Agent must create its own layered todos with `set_todos` / `add_todos`: generic baseline, evidence-backed business-specific tests, and system/network tests. Include evidence ids, URLs, artifact refs, or blocked reasons.
+7. Organize your own layered coverage across generic baseline, evidence-backed business-specific tests, and system/network tests (optionally recording them with `set_todos` / `add_todos` when structured tracking helps). Include evidence ids, URLs, artifact refs, or blocked reasons.
 8. Focus on: sensitive paths, missing headers, hardcoded credentials, high-value business operations, and trust-boundary crossings.
 
 ### Phase 2: Deep Analysis

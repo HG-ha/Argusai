@@ -1,6 +1,6 @@
 ---
 name: agent-todo
-description: Manage structured todos for multi-step agent work. Use when the user asks to execute, investigate, scan, fix, analyze, or continue a task with multiple steps.
+description: Manage optional structured todos when the agent chooses to plan or track multi-step work. Use only when explicit task tracking or upfront plan confirmation is helpful.
 inject-priority: 10
 trigger-keywords:
   - "\\b(pentest|penetration test|multi[- ]?step|continue|investigate)\\b"
@@ -10,7 +10,7 @@ trigger-keywords:
 
 ## Agent Todo
 
-1. For multi-step work, call `set_todos` before the first action. The runtime will **stop and show a confirmation card** — do not call execution tools in the same response.
+1. Creating todos is **optional** — decide for yourself whether an explicit plan helps, even on long tasks. If you choose to call `set_todos`, do it before calling execution tools in the same response: the runtime will **stop and show a confirmation card** (unless auto-approve, cron, or subagent mode is active).
 2. Wait for the user to confirm (`开始执行`), request changes (`修改计划` or free-text edits), or cancel. After edits, call `set_todos` / `add_todos` again and stop; never auto-start probes/scans before confirmation. After `开始执行`, do **not** call `set_todos` again — use `update_todo` / `complete_todo_with_refs` / `add_todos`.
 3. For security analysis or reverse engineering, prefer hierarchical todos:
    - parent todos = phases or subtask groups (`recon`, `mapping`, `probing`, `validation`, `reporting`)
