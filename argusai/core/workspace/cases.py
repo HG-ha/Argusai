@@ -179,6 +179,10 @@ class CaseStore:
             "target": tgt.to_dict(),
             "tags": [str(t).strip() for t in (tags or []) if str(t).strip()][:32],
             "note": str(note or "")[:2000],
+            "assets": [],
+            "codecs": [],
+            "session_ids": [],
+            "task_ids": [],
             "artifacts": [],
             "evidence": [],
             "links": [],
@@ -211,6 +215,7 @@ class CaseStore:
                 "domain": data.get("domain"),
                 "target": data.get("target"),
                 "tags": data.get("tags") or [],
+                "asset_count": len(data.get("assets") or []),
                 "artifact_count": len(data.get("artifacts") or []),
                 "evidence_count": len(data.get("evidence") or []),
                 "updated_at": data.get("updated_at"),
@@ -353,6 +358,14 @@ class CaseStore:
             }
 
         derived_edges: list[dict[str, Any]] = []
+        for asset in data.get("assets") or []:
+            if isinstance(asset, dict) and asset.get("id"):
+                add_node(
+                    str(asset["id"]),
+                    str(asset.get("kind") or "asset"),
+                    str(asset.get("label") or asset["id"]),
+                    asset,
+                )
         for artifact in data.get("artifacts") or []:
             add_node(f"artifact:{artifact.get('id')}", "artifact", artifact.get("title") or artifact.get("id"), artifact)
         for evidence in data.get("evidence") or []:
@@ -382,13 +395,103 @@ class CaseStore:
                 })
         edges = [*list(data.get("links") or []), *derived_edges]
         for edge in edges:
-            add_node(edge.get("source_ref"), "ref")
-            add_node(edge.get("target_ref"), "ref")
+            src_key = str(edge.get("source_ref") or "").strip()
+            dst_key = str(edge.get("target_ref") or "").strip()
+            if src_key and src_key not in nodes:
+                add_node(src_key, "ref")
+            if dst_key and dst_key not in nodes:
+                add_node(dst_key, "ref")
         return {
             "case_id": data.get("id") or case_id,
             "nodes": list(nodes.values()),
             "edges": edges,
         }
+
+    def upsert_target_map(
+        self,
+        case_id: str,
+        *,
+        nodes: list[dict[str, Any]] | None = None,
+        relations: list[dict[str, Any]] | None = None,
+        remove_node_ids: list[str] | None = None,
+        session_id: str = "",
+        task_id: str = "",
+        target: str = "",
+        title: str = "",
+        note: str = "",
+        explicit: bool = True,
+    ) -> tuple[dict[str, Any], dict[str, int]]:
+        """Persist idempotent asset & relation updates onto ``case.json``."""
+        from .target_map import upsert_target_map_data
+
+        case_dir, data = self._load(case_id)
+        counts = upsert_target_map_data(
+            data,
+            nodes=nodes,
+            relations=relations,
+            remove_node_ids=remove_node_ids,
+            session_id=session_id,
+            task_id=task_id,
+            target=target,
+            title=title,
+            note=note,
+            explicit=explicit,
+        )
+        self._write(case_dir, data)
+        if any(counts.values()):
+            self._event(case_dir, "target_map_updated", counts)
+        return data, counts
+
+    def register_codec(
+        self,
+        case_id: str,
+        *,
+        name: str,
+        script: str,
+        description: str = "",
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        """Persist a reusable Python request/response codec under the Case directory."""
+        case_dir, data = self._load(case_id)
+        clean_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name or "default").strip())[:64] or "default"
+        rel = f"codecs/{clean_name}.py"
+        path = (case_dir / rel).resolve()
+        if not str(path).startswith(str(case_dir.resolve())):
+            raise ValueError("invalid codec name")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(script or ""), encoding="utf-8")
+        entry = {
+            "name": clean_name,
+            "path": rel,
+            "description": str(description or "").strip()[:400],
+            "enabled": bool(enabled),
+            "sha256": _sha256_bytes(str(script or "").encode("utf-8")),
+            "updated_at": now_iso(),
+        }
+        codecs = [
+            c for c in (data.get("codecs") or [])
+            if isinstance(c, dict) and str(c.get("name") or "") != clean_name
+        ]
+        codecs.append(entry)
+        data["codecs"] = codecs
+        # Also reflect the signer/codec as an asset node on the Target Map!
+        from .target_map import upsert_target_map_data
+
+        upsert_target_map_data(
+            data,
+            nodes=[{
+                "id": f"crypto_signer:{clean_name}",
+                "kind": "crypto_signer",
+                "value": clean_name,
+                "label": f"Codec: {clean_name}",
+                "status": "clean" if enabled else "blocked",
+                "summary": entry["description"] or "Active request/response codec",
+            }],
+            explicit=True,
+        )
+        self._write(case_dir, data)
+        self._event(case_dir, "codec_registered", {"name": clean_name, "enabled": bool(enabled)})
+        return entry
 
     def events(self, case_id: str, *, tail: int = 200) -> list[dict[str, Any]]:
         case_dir, _data = self._load(case_id)

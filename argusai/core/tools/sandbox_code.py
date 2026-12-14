@@ -1944,6 +1944,153 @@ def codebase_read(
     return result
 
 
+def _extract_python_ast_routes_and_symbols(
+    root: Any,
+    rel_path: str,
+    source: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    import ast
+
+    routes: list[dict[str, Any]] = []
+    symbols: list[dict[str, Any]] = []
+    try:
+        tree = ast.parse(source)
+    except Exception:
+        return routes, symbols
+
+    auth_tokens = ("auth", "login", "perm", "role", "admin", "jwt", "token", "guard", "depend", "require")
+    http_verbs = {"get", "post", "put", "delete", "patch", "route", "api_view", "websocket"}
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            kind = "class" if isinstance(node, ast.ClassDef) else "function"
+            calls: list[str] = []
+            if not isinstance(node, ast.ClassDef):
+                for child in ast.walk(node):
+                    if isinstance(child, ast.Call):
+                        fn = child.func
+                        cname = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                        if cname and cname not in calls and len(calls) < 12:
+                            calls.append(cname)
+            symbols.append({
+                "file": rel_path,
+                "line": getattr(node, "lineno", 1),
+                "kind": kind,
+                "name": node.name,
+                "calls": calls,
+            })
+
+            if not isinstance(node, ast.ClassDef):
+                route_path = ""
+                route_method = ""
+                auth_guards: list[str] = []
+                for dec in node.decorator_list:
+                    dec_src = ast.unparse(dec) if hasattr(ast, "unparse") else ""
+                    low = dec_src.lower()
+                    if any(tok in low for tok in auth_tokens):
+                        auth_guards.append(dec_src[:80])
+                    if isinstance(dec, ast.Call):
+                        fn = dec.func
+                        attr = fn.attr.lower() if isinstance(fn, ast.Attribute) else (fn.id.lower() if isinstance(fn, ast.Name) else "")
+                        if attr in http_verbs:
+                            route_method = attr.upper() if attr not in {"route", "api_view"} else "ANY"
+                            if dec.args and isinstance(dec.args[0], ast.Constant) and isinstance(dec.args[0].value, str):
+                                route_path = dec.args[0].value
+                            else:
+                                route_path = f"<{node.name}>"
+                for arg in node.args.args:
+                    ann_src = (ast.unparse(arg.annotation) if getattr(arg, "annotation", None) and hasattr(ast, "unparse") else "")
+                    if any(tok in (arg.arg + " " + ann_src).lower() for tok in auth_tokens):
+                        auth_guards.append(f"param:{arg.arg}")
+                for d_val in node.args.defaults:
+                    d_src = ast.unparse(d_val) if hasattr(ast, "unparse") else ""
+                    if any(tok in d_src.lower() for tok in auth_tokens):
+                        auth_guards.append(d_src[:80])
+                if route_path:
+                    routes.append({
+                        "file": rel_path,
+                        "line": getattr(node, "lineno", 1),
+                        "method": route_method or "ANY",
+                        "route": route_path,
+                        "handler": node.name,
+                        "auth": auth_guards,
+                        "calls": calls[:8],
+                    })
+    return routes, symbols
+
+
+def _scan_semantic_routes_and_symbols(root: Any, start: Any, *, max_files: int = 400) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    import re
+    from pathlib import Path
+
+    root_p = Path(root)
+    start_p = Path(start)
+    routes: list[dict[str, Any]] = []
+    symbols: list[dict[str, Any]] = []
+    skip_dirs = {".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__", "vendor", "target"}
+    js_route_re = re.compile(r"\b(?:app|router)\.(get|post|put|delete|patch|all|use)\s*\(\s*['\"`]([^'\"`]+)['\"`]([^\n]*)", re.I)
+    spring_route_re = re.compile(r"@(GetMapping|PostMapping|PutMapping|DeleteMapping|PatchMapping|RequestMapping)\s*(?:\(\s*(?:value\s*=\s*)?\"([^\"]+)\")?", re.I)
+    auth_hint_re = re.compile(r"(auth|login|perm|role|admin|jwt|guard|authorize|preauthorize|middleware)", re.I)
+
+    files_seen = 0
+    candidates = [start_p] if start_p.is_file() else start_p.rglob("*")
+    for fp in candidates:
+        if files_seen >= max_files:
+            break
+        try:
+            if not fp.is_file():
+                continue
+            rel_parts = fp.relative_to(root_p).parts
+            if any(part in skip_dirs for part in rel_parts):
+                continue
+            ext = fp.suffix.lower()
+            if ext not in {".py", ".js", ".ts", ".mjs", ".go", ".java", ".kt"}:
+                continue
+            if fp.stat().st_size > 512_000:
+                continue
+            text = fp.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+        files_seen += 1
+        rel = str(fp.relative_to(root_p)).replace("\\", "/")
+        if ext == ".py":
+            py_routes, py_syms = _extract_python_ast_routes_and_symbols(root_p, rel, text)
+            routes.extend(py_routes)
+            symbols.extend(py_syms[:40])
+        elif ext in {".js", ".ts", ".mjs"}:
+            for idx, line in enumerate(text.splitlines(), 1):
+                m = js_route_re.search(line)
+                if m:
+                    tail = m.group(3) or ""
+                    guards = [g for g in auth_hint_re.findall(tail)]
+                    routes.append({
+                        "file": rel,
+                        "line": idx,
+                        "method": m.group(1).upper(),
+                        "route": m.group(2),
+                        "handler": tail.strip(" ,){")[:60],
+                        "auth": guards,
+                    })
+        elif ext in {".java", ".kt"}:
+            lines = text.splitlines()
+            for idx, line in enumerate(lines, 1):
+                m = spring_route_re.search(line)
+                if m:
+                    window = "\n".join(lines[max(0, idx - 4): min(len(lines), idx + 4)])
+                    guards = list(dict.fromkeys(auth_hint_re.findall(window)))
+                    routes.append({
+                        "file": rel,
+                        "line": idx,
+                        "method": m.group(1).replace("Mapping", "").upper() or "ANY",
+                        "route": m.group(2) or "/",
+                        "handler": f"line:{idx}",
+                        "auth": guards,
+                    })
+        if len(routes) >= 120 and len(symbols) >= 200:
+            break
+    return routes[:120], symbols[:200]
+
+
 def codebase_entrypoints(
     api: Any,
     path: str = ".",
@@ -1951,8 +2098,9 @@ def codebase_entrypoints(
     max_files: int = 3000,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Extract language-agnostic entrypoint and risk candidate signals."""
+    """Extract language-agnostic entrypoint signals plus AST/structural route-auth mappings and symbol call hints."""
     from collections import defaultdict
+    from pathlib import Path
 
     cap = _safe_int(max_per_kind, 25, 1, 100)
     file_cap = _safe_int(max_files, 3000, 10, 5000)
@@ -1986,13 +2134,26 @@ def codebase_entrypoints(
         for e in config.get("entries", [])
         if e.get("type") == "file" and e.get("kind") == "config"
     ][:cap]
+    route_auth_map: list[dict[str, Any]] = []
+    symbols_sample: list[dict[str, Any]] = []
+    try:
+        state = _codebase_scope(api, kwargs)
+        root = Path(state["root"]).resolve()
+        start = _resolve_codebase_path(api, kwargs, path)
+        route_auth_map, symbols_sample = _scan_semantic_routes_and_symbols(root, start, max_files=min(file_cap, 400))
+    except Exception:
+        pass
+    unauthenticated_routes = [r for r in route_auth_map if not r.get("auth")]
     return {
         "ok": True,
         "path": path,
         "signals": dict(signals),
+        "route_auth_map": route_auth_map[:cap * 2],
+        "unauthenticated_route_candidates": unauthenticated_routes[:cap],
+        "symbols_sample": symbols_sample[:cap * 2],
         "config_files": config_files,
         "files_scanned_hint": searched,
-        "note": "These are candidate signals for model review, not vulnerability conclusions.",
+        "note": "These are candidate signals and AST route-auth mappings for model review, not vulnerability conclusions.",
     }
 
 

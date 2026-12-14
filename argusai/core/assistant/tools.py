@@ -313,7 +313,7 @@ def _tool_risk(name: str) -> str:
                 # MCP: high-risk operations (config changes, calls into untrusted external servers,
                 # reading arbitrary resources). server_call_tool / server_read_resource defaults
                 # to high because the per-tool override happens at runtime via policy.
-                "mcp_server_add",
+                "mcp_server_add", "case_codec_register",
                 "mcp_server_call_tool", "mcp_server_read_resource",
                 "mcp_stdio_call_tool",
                 "prowler_cloud_scan", "kubectl_readonly_run", "ad_certipy_find_run",

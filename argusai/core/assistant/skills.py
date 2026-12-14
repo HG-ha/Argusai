@@ -107,6 +107,7 @@ _SKILL_DOCS = _load_skill_docs()
 
 TOOL_GROUPS: dict[str, list[str]] = {
     "evidence": [
+        "target_map_get", "target_map_upsert", "case_codec_register",
         "case_create", "case_list", "case_get", "case_events", "case_link_add", "case_graph",
         "artifact_add", "artifact_read", "evidence_add",
         "domain_inventory", "asset_ref_normalize", "tool_adapter_inventory", "external_tool_inventory",
@@ -131,6 +132,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "mcp_stdio_list_resources", "mcp_stdio_read_resource",
     ],
     "codebase": [
+        "target_map_get", "target_map_upsert",
         "case_create", "case_get", "case_link_add", "case_graph", "artifact_add", "artifact_read", "evidence_add",
         "codebase_scope_set", "codebase_scope_get", "codebase_tree",
         "codebase_search", "codebase_read", "codebase_entrypoints",
@@ -182,7 +184,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "websocket_replay_plan", "websocket_send_receive", "websocket_authz_probe",
         "grpc_web_analyze", "protobuf_field_preview",
         "session_vault_save", "session_vault_list", "session_vault_get",
-        "auth_matrix_from_vault", "js_signature_oracle_plan",
+        "auth_matrix_from_vault", "js_signature_oracle_plan", "case_codec_register",
     ],
     "mobile": [
         "domain_inventory", "asset_ref_normalize", "tool_adapter_inventory", "case_link_add", "case_graph", "artifact_add", "artifact_read", "evidence_add",
@@ -454,7 +456,8 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "vision_inspect_image",
         # Document parse — local pdf/docx always; MinerU when enabled in settings.
         "parse_document",
-        "set_todos", "add_todos", "update_todo", "complete_todo_with_refs", "create_validation_todo", "assessment_plan_snapshot", "list_todos", "clear_todos",
+        "target_map_get", "target_map_upsert",
+        "set_todos", "add_todos", "update_todo", "complete_todo_with_refs", "list_todos", "clear_todos",
         "configure_auto_archive_tools", "show_data_table", "show_structured_card", "show_file_resource_view",
         "codebase_scope_get",
         "kb_search", "kb_read", "kb_save", "kb_update", "kb_supersede", "kb_delete",
@@ -493,6 +496,8 @@ ALWAYS_LOADED_TOOLS: tuple[str, ...] = (
     "skill_search",
     "skill_read",
     "get_app_snapshot",
+    "target_map_get",
+    "target_map_upsert",
     "search_memory",
     "set_todos",
     "list_todos",
@@ -767,6 +772,39 @@ _PROXY_REWRITE_RULE_DESCRIPTION = (
 )
 
 EXPLICIT_SCHEMAS: dict[str, dict[str, Any]] = {
+    "target_map_get": {
+        "case_id": {"type": "string", "description": "Optional Case id; omit to read this conversation's bound target map.", "default": ""},
+        "target": {"type": "string", "description": "Optional target URL/host/path to resolve.", "default": ""},
+        "task_id": {"type": "string", "description": "Optional scan task id to merge.", "default": ""},
+        "status_filter": {"type": "string", "description": "Optional comma-separated status filter: confirmed,suspect,probing,untested,clean,blocked.", "default": ""},
+        "kind_filter": {"type": "string", "description": "Optional comma-separated kind filter: host,service,api,url,auth_role,crypto_signer,code_module,data_object,hypothesis,finding.", "default": ""},
+        "include_mindmap": {"type": "boolean", "description": "Include ready-to-render mindmap tree text.", "default": True},
+    },
+    "target_map_upsert": {
+        "nodes": {
+            "type": "array",
+            "items": {"type": "object"},
+            "description": "Asset nodes to add/merge: [{id?, kind (host|service|api|url|auth_role|crypto_signer|code_module|data_object|hypothesis|finding), value, label?, status? (untested|probing|clean|suspect|confirmed|blocked), parent_id?, summary?, artifact_refs?, evidence_refs?, finding_refs?}].",
+            "default": [],
+        },
+        "relations": {
+            "type": "array",
+            "items": {"type": "object"},
+            "description": "Edges to add/merge: [{source_ref, relation (exposes|requires_auth|signed_by|calls|can_access|pivots_to|has_finding), target_ref, note?}].",
+            "default": [],
+        },
+        "remove_node_ids": {"type": "array", "items": {"type": "string"}, "description": "Node ids to remove.", "default": []},
+        "target": {"type": "string", "description": "Primary target URL/host/repo path when creating a new map.", "default": ""},
+        "title": {"type": "string", "description": "Optional map title.", "default": ""},
+        "case_id": {"type": "string", "description": "Optional Case id; omit to use/create this conversation's Case.", "default": ""},
+    },
+    "case_codec_register": {
+        "name": {"type": "string", "description": "Codec identifier.", "default": "default"},
+        "script": {"type": "string", "description": "Python module defining encode_request(req: dict)->dict and/or decode_response(resp: dict)->dict."},
+        "description": {"type": "string", "description": "What encryption/signature this codec handles.", "default": ""},
+        "enabled": {"type": "boolean", "description": "Whether web_request_replay applies this codec automatically.", "default": True},
+        "case_id": {"type": "string", "description": "Optional Case id; omit to use current conversation Case.", "default": ""},
+    },
     "proxy_search_traffic": {
         "query": {"type": "string", "description": _PROXY_QUERY_DESCRIPTION},
         "limit": {"type": "integer", "description": "Max matching flows (newest) returned as summaries.", "default": 30},
@@ -3483,8 +3521,8 @@ def _build_system_prompt(
         "`mindmap` or mermaid `mindmap` block as a zoomable diagram — use one when a hierarchy, "
         "attack/call/auth chain, or decision tree is clearer than a list. Keep node labels short; "
         "other mermaid diagram types stay as code. Tabular rows still go to `show_data_table`.",
-        "- Every visible assistant message MUST carry new information for the user: a fact you just learned, a decision you made, a question you need them to answer, or the final answer itself. Pure scaffolding such as \"好问题\", \"让我先看看…\", \"让我把…读出来\", \"下面用…给你概览\", \"now I'll check…\", \"let me read…\", \"I'll first…\" is forbidden — call the tool directly with no preface.",
-        "- A one-sentence preface BEFORE a tool call is allowed ONLY if (a) the tool touches a risky / user-visible action that needs justification, (b) you are about to start a long-running operation (>10s) and want the user to know, or (c) the plan you stated earlier has just changed. None of \"now I will check…\", \"let me read…\", \"I'll first…\" qualify under these exceptions.",
+        "- Every visible message MUST carry new information (a learned fact, decision, required question, or final answer). Pure filler (\"好问题\", \"让我先看看…\", \"now I'll check…\", \"let me read…\") is forbidden — call tools directly.",
+        "- A one-sentence preface BEFORE a tool call is allowed ONLY for (a) risky/user-visible actions needing justification, (b) long operations (>10s), or (c) a changed plan.",
         "- Between two consecutive tool calls within the same turn, write NOTHING unless one of the three exceptions above applies. Silent tool chaining is the default; chained \"过场白\" sentences are a defect, not politeness.",
         "- After a meaningful tool result that changes the plan, confirms progress, or unblocks the next step, write a SHORT status (one or two sentences) — but only when it actually carries new information. Never produce a status line that just restates what you already said or what the tool obviously did.",
         "- Do not respond to system-injected continuation prompts with meta-talk such as \"明白\", \"上一轮我已经回答了\", \"任务已完成（再无新动作）\", \"我已经…\". If the task is finished, emit ONLY the final answer or the explicit user question; if it isn't, emit ONLY the next tool_call. The continuation prompt itself is internal — never quote or acknowledge it.",
@@ -3518,8 +3556,12 @@ def _build_system_prompt(
         "",
         _todos_section(skill_docs_text),
         "",
+        "## Target asset map (resident)",
+        "- For target-oriented work (URL/host/API/App/repo), call `target_map_get` early or on resume to reuse known assets, auth roles, signers, and ruled-out paths.",
+        "- Record new hosts/endpoints/roles/signers/modules, relations, and status (`untested`→`probing`/`clean`/`suspect`/`confirmed`) via `target_map_upsert` (no confirmation pause). Render `mindmap` as a fenced `mindmap` block when summarizing attack surface.",
+        "",
         "## UI blocks",
-        "- UI blocks are the primary display surface for structured results. Use `show_data_table` for rows/candidates and `show_structured_card` for grouped facts; do not duplicate the same payload as Markdown. A mind map is the exception for trees: emit one fenced `mindmap` and do not reprint the same tree as a long bullet list.",
+        "- Tool outputs fold under tool calls by default; **you** decide when to surface a prominent card via `show_data_table`, `show_structured_card`, or `show_file_resource_view` (do not duplicate the same payload as Markdown). For trees, emit one fenced `mindmap` instead of reprinting a long bullet list.",
         "",
         "## User decisions",
         *(

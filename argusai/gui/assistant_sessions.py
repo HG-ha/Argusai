@@ -545,6 +545,7 @@ class AssistantSessionsMixin:
                             "workspace_mode": binding.workspace_mode,
                             "acp_system_prompt_mode": binding.acp_system_prompt_mode,
                             "project_dir": binding.project_dir,
+                            "current_case_id": str(data.get("current_case_id") or ""),
                             "origin": origin,
                             "session_type": session_type,
                         }
@@ -1323,8 +1324,40 @@ class AssistantSessionsMixin:
             "token_usage": token_usage_total,
             "last_token_usage": last_token_usage,
             "cache_hit_rate": cache_hit_rate,
+            "current_case_id": str(
+                getattr(session, "current_case_id", "")
+                if session is not None
+                else (hist.get("current_case_id") or "")
+            ),
             **self._session_prompt_context(session),
             **pending_projection,
         }
+
+    def get_target_map(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Resolve the target asset & relation map for a conversation, scan task, or Case."""
+        p = params if isinstance(params, dict) else {}
+        session_id = str(p.get("session_id") or "").strip()
+        task_id = str(p.get("task_id") or "").strip()
+        case_id = str(p.get("case_id") or "").strip()
+        target = str(p.get("target") or "").strip()
+        status_filter = str(p.get("status_filter") or "").strip()
+        kind_filter = str(p.get("kind_filter") or "").strip()
+        try:
+            from argusai.core.tools.case_mcp import _resolve_case_store, target_map_get
+
+            result = target_map_get(
+                self,
+                case_id=case_id,
+                target=target,
+                task_id=task_id,
+                status_filter=status_filter,
+                kind_filter=kind_filter,
+                include_mindmap=True,
+                _session_id=session_id,
+            )
+            cases = _resolve_case_store(self).list_cases(limit=30)
+            return {**result, "cases": cases}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "has_map": False, "nodes": [], "edges": [], "cases": []}
 
 

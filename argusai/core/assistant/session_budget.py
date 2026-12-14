@@ -426,6 +426,24 @@ class SessionBudgetMixin:
                         elif v not in (None, "", []):
                             refs[f"{k}={str(v)[:80]}"] = None
 
+    def _target_map_compaction_snippet(self) -> str:
+        cid = str(getattr(self, "current_case_id", "") or "").strip()
+        reg = getattr(self, "registry", None)
+        api = getattr(reg, "api", None) if reg is not None else None
+        if not (cid and api):
+            return ""
+        try:
+            from argusai.core.tools.case_mcp import _resolve_case_store
+            from argusai.core.workspace.target_map import build_target_map_view
+
+            case_data = _resolve_case_store(api).get_case(cid)
+            view = build_target_map_view(case_data, include_mindmap=False)
+            if view.get("has_map") and view.get("digest"):
+                return f"{view['digest']}\n(可用 target_map_get 查看完整目标脑图与关系)"
+        except Exception:
+            pass
+        return ""
+
     def _format_context_digest(
         self,
         goals: list[str],
@@ -434,12 +452,16 @@ class SessionBudgetMixin:
         *,
         cap: int = 3500,
     ) -> str:
-        if not (goals or conclusions or refs):
+        map_snippet = self._target_map_compaction_snippet()
+        if not (goals or conclusions or refs or map_snippet):
             return ""
         lines = [self._DIGEST_BEGIN]
         if goals:
             lines.append("目标:")
             lines.extend(f"- {g}" for g in goals)
+        if map_snippet:
+            lines.append("目标资产与关系图:")
+            lines.append(map_snippet)
         if conclusions:
             lines.append("进展/结论:")
             lines.extend(f"- {c}" for c in conclusions[-6:])

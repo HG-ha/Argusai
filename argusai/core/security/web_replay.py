@@ -117,42 +117,162 @@ def mutate_request(request: dict[str, Any], *, location: str, name: str, value: 
     return {"ok": True, "request": req, "mutation": {"location": loc, "name": name, "value": value}}
 
 
-async def replay_request(request: dict[str, Any], *, scope: str | list[str] | None = None, timeout: float = 20.0) -> dict[str, Any]:
-    """Replay a canonical request with scope enforcement."""
-    url = str(request.get("url") or "")
+_VOLATILE_JSON_KEYS = frozenset({
+    "timestamp", "ts", "time", "created_at", "updated_at", "server_time",
+    "nonce", "trace_id", "traceid", "request_id", "requestid", "span_id",
+    "correlation_id", "_t", "csrf", "csrf_token", "xsrf_token",
+})
+
+
+def _strip_volatile_json(value: Any, *, depth: int = 0) -> Any:
+    if depth > 12:
+        return value
+    if isinstance(value, dict):
+        return {
+            str(k): _strip_volatile_json(v, depth=depth + 1)
+            for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+            if str(k).lower() not in _VOLATILE_JSON_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_volatile_json(item, depth=depth + 1) for item in value[:200]]
+    return value
+
+
+def _merge_vault_session(headers: dict[str, str], vault_entry: dict[str, Any] | None) -> dict[str, str]:
+    if not isinstance(vault_entry, dict):
+        return headers
+    merged = dict(vault_entry.get("headers") or {})
+    merged.update(headers)
+    cookies = vault_entry.get("cookies")
+    if isinstance(cookies, dict) and cookies:
+        cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items() if k)
+        existing_cookie = merged.get("Cookie") or merged.get("cookie") or ""
+        if cookie_str:
+            merged["Cookie"] = f"{existing_cookie}; {cookie_str}".strip("; ") if existing_cookie else cookie_str
+            merged.pop("cookie", None)
+    return merged
+
+
+async def replay_request(
+    request: dict[str, Any],
+    *,
+    scope: str | list[str] | None = None,
+    timeout: float = 20.0,
+    follow_redirects: bool = True,
+    vault_entry: dict[str, Any] | None = None,
+    case_dir: Any = None,
+    case_data: dict[str, Any] | None = None,
+    apply_codec: bool = True,
+    codec_name: str = "",
+) -> dict[str, Any]:
+    """Replay a canonical request with scope enforcement, optional vault credentials, and Case codec hooks."""
+    working_req = {
+        "url": str(request.get("url") or ""),
+        "method": str(request.get("method") or "GET").upper(),
+        "headers": _merge_vault_session(_parse_headers(request.get("headers")), vault_entry),
+        "body": request.get("body") if request.get("body") is not None else "",
+    }
+    codec_meta: dict[str, Any] = {}
+    if apply_codec and case_dir is not None and isinstance(case_data, dict) and case_data.get("codecs"):
+        from pathlib import Path
+        from argusai.core.workspace.target_map import run_case_codec_hook
+
+        enc = run_case_codec_hook(
+            Path(case_dir),
+            case_data,
+            fn_name="encode_request",
+            payload=working_req,
+            codec_name=codec_name,
+        )
+        if enc.get("applied") and isinstance(enc.get("data"), dict):
+            working_req.update(enc["data"])
+            codec_meta["request_codec"] = enc.get("codec") or "default"
+        elif not enc.get("ok"):
+            codec_meta["request_codec_error"] = enc.get("error")
+
+    url = str(working_req.get("url") or "")
     if not in_scope(url, normalize_scope(scope)):
         return {"ok": False, "error": f"target out of authorized scope: {url}", "url": url}
+
+    method = str(working_req.get("method") or "GET").upper()
+    headers = _parse_headers(working_req.get("headers"))
+    body_val = working_req.get("body")
+    files_spec = request.get("files") if isinstance(request.get("files"), list) else None
+
     started = time.time()
     try:
         from argusai.core.infra.httpx_client import target_async_client
 
-        async with target_async_client(timeout=max(1.0, min(float(timeout or 20.0), 120.0)), verify=False, follow_redirects=True) as client:
-            resp = await client.request(
-                str(request.get("method") or "GET").upper(),
-                url,
-                headers=dict(request.get("headers") or {}),
-                content=str(request.get("body") or "").encode("utf-8") if request.get("body") else None,
-            )
+        async with target_async_client(
+            timeout=max(1.0, min(float(timeout or 20.0), 120.0)),
+            verify=False,
+            follow_redirects=bool(follow_redirects),
+        ) as client:
+            if files_spec:
+                httpx_files = []
+                form_data: dict[str, str] = {}
+                if isinstance(body_val, dict):
+                    form_data = {str(k): str(v) for k, v in body_val.items()}
+                for f_item in files_spec[:10]:
+                    if not isinstance(f_item, dict):
+                        continue
+                    field_name = str(f_item.get("field") or "file")
+                    filename = str(f_item.get("filename") or "upload.txt")
+                    content_bytes = str(f_item.get("content") or "").encode("utf-8")
+                    ctype = str(f_item.get("content_type") or "application/octet-stream")
+                    httpx_files.append((field_name, (filename, content_bytes, ctype)))
+                clean_headers = {k: v for k, v in headers.items() if k.lower() != "content-type"}
+                resp = await client.request(method, url, headers=clean_headers, data=form_data or None, files=httpx_files)
+            else:
+                if isinstance(body_val, (dict, list)):
+                    raw_bytes = json.dumps(body_val, ensure_ascii=False).encode("utf-8")
+                    headers.setdefault("Content-Type", "application/json")
+                elif body_val:
+                    raw_bytes = str(body_val).encode("utf-8")
+                else:
+                    raw_bytes = None
+                resp = await client.request(method, url, headers=headers, content=raw_bytes)
     except Exception as exc:
         return {"ok": False, "error": str(exc), "url": url}
     elapsed = time.time() - started
-    return {
+    resp_dict: dict[str, Any] = {
+        "status_code": resp.status_code,
+        "url": str(resp.url),
+        "headers": dict(resp.headers),
+        "body": resp.text[:20000],
+        "body_len": len(resp.text),
+        "elapsed_ms": round(elapsed * 1000, 2),
+    }
+    if apply_codec and case_dir is not None and isinstance(case_data, dict) and case_data.get("codecs"):
+        from pathlib import Path
+        from argusai.core.workspace.target_map import run_case_codec_hook
+
+        dec = run_case_codec_hook(
+            Path(case_dir),
+            case_data,
+            fn_name="decode_response",
+            payload=resp_dict,
+            codec_name=codec_name,
+        )
+        if dec.get("applied") and isinstance(dec.get("data"), dict):
+            resp_dict.update(dec["data"])
+            codec_meta["response_codec"] = dec.get("codec") or "default"
+        elif not dec.get("ok"):
+            codec_meta["response_codec_error"] = dec.get("error")
+
+    out: dict[str, Any] = {
         "ok": True,
         "request": {
             "url": url,
-            "method": str(request.get("method") or "GET").upper(),
-            "headers": dict(request.get("headers") or {}),
-            "body_len": len(str(request.get("body") or "")),
+            "method": method,
+            "headers": headers,
+            "body_len": len(str(body_val or "")),
         },
-        "response": {
-            "status_code": resp.status_code,
-            "url": str(resp.url),
-            "headers": dict(resp.headers),
-            "body": resp.text[:20000],
-            "body_len": len(resp.text),
-            "elapsed_ms": round(elapsed * 1000, 2),
-        },
+        "response": resp_dict,
     }
+    if codec_meta:
+        out["codec"] = codec_meta
+    return out
 
 
 def diff_responses(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
@@ -174,11 +294,37 @@ def diff_responses(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     signals = []
     if status_a != status_b:
         signals.append("status_changed")
-    if ratio > 0.2:
-        signals.append("length_delta_gt_20pct")
-    if body_a and body_b and common_prefix < min(len(body_a), len(body_b), 200):
-        signals.append("early_body_difference")
-    return {
+    json_diff: dict[str, Any] | None = None
+    try:
+        ja = json.loads(body_a) if body_a.lstrip().startswith(("{", "[")) else None
+        jb = json.loads(body_b) if body_b.lstrip().startswith(("{", "[")) else None
+    except Exception:
+        ja, jb = None, None
+    if ja is not None and jb is not None:
+        ca_norm = _strip_volatile_json(ja)
+        cb_norm = _strip_volatile_json(jb)
+        same_denoised = ca_norm == cb_norm
+        code_a = ja.get("code") if isinstance(ja, dict) else None
+        code_b = jb.get("code") if isinstance(jb, dict) else None
+        keys_a = set(ca_norm.keys()) if isinstance(ca_norm, dict) else set()
+        keys_b = set(cb_norm.keys()) if isinstance(cb_norm, dict) else set()
+        json_diff = {
+            "same_after_denoise": same_denoised,
+            "business_code_a": code_a,
+            "business_code_b": code_b,
+            "added_keys": sorted(keys_b - keys_a)[:20],
+            "removed_keys": sorted(keys_a - keys_b)[:20],
+        }
+        if not same_denoised:
+            signals.append("json_semantic_diff")
+        if code_a != code_b:
+            signals.append("business_code_changed")
+    else:
+        if ratio > 0.2:
+            signals.append("length_delta_gt_20pct")
+        if body_a and body_b and common_prefix < min(len(body_a), len(body_b), 200):
+            signals.append("early_body_difference")
+    out = {
         "ok": True,
         "status_a": status_a,
         "status_b": status_b,
@@ -190,6 +336,9 @@ def diff_responses(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         "signals": signals,
         "interesting": bool(signals),
     }
+    if json_diff is not None:
+        out["json_diff"] = json_diff
+    return out
 
 
 def request_to_curl(request: dict[str, Any]) -> dict[str, Any]:

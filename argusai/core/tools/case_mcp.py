@@ -238,6 +238,17 @@ def evidence_add(
             summary=summary,
             metadata=metadata,
         )
+        try:
+            from argusai.core.workspace.target_map import notify_target_map_updated
+
+            notify_target_map_updated(
+                case_id=str(case_id or ""),
+                session_id=str(kwargs.get("_session_id") or ""),
+                changes={"added_nodes": 1},
+                source="evidence_add",
+            )
+        except Exception:
+            pass
         return {"ok": True, "case_id": case_id, "evidence": evidence, "evidence_ref": evidence["id"]}
     except FileNotFoundError as e:
         return {"ok": False, "error": str(e)}
@@ -1572,16 +1583,64 @@ def web_request_mutate(api: Any, request_json: str = "{}", location: str = "quer
     return mutate_request(request, location=location, name=name, value=value)
 
 
-async def web_request_replay(api: Any, request_json: str = "{}", scope: str = "", timeout_seconds: int = 20, **kwargs: Any) -> dict[str, Any]:
-    """Replay a canonical Web request with scope enforcement."""
+async def web_request_replay(
+    api: Any,
+    request_json: str = "{}",
+    scope: str = "",
+    timeout_seconds: int = 20,
+    session_role: str = "",
+    case_id: str = "",
+    apply_codec: bool = True,
+    follow_redirects: bool = True,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Replay a canonical Web request with scope enforcement, optional SessionVault role, and Case codec hooks."""
     import json
     from argusai.core.security.web_replay import replay_request
+    from argusai.core.workspace.target_map import resolve_case_for_context
 
     try:
-        request = json.loads(request_json or "{}")
+        request = json.loads(request_json or "{}") if isinstance(request_json, str) else dict(request_json or {})
     except Exception as e:
         return {"ok": False, "error": f"invalid request_json: {e}"}
-    return await replay_request(request, scope=scope, timeout=_safe_int(timeout_seconds, 20, 1, 120))
+
+    vault_entry = None
+    role_name = str(session_role or request.get("session_role") or "").strip()
+    if role_name:
+        try:
+            vault_entry = _resolve_session_vault(api).get(role_name)
+        except Exception:
+            vault_entry = None
+
+    case_dir = None
+    case_data = None
+    if apply_codec:
+        try:
+            store = _resolve_case_store(api)
+            session_id = str(kwargs.get("_session_id") or "").strip()
+            case_data, _t, _tgt, _ttl = resolve_case_for_context(
+                store,
+                api=api,
+                case_id=case_id,
+                session_id=session_id,
+                target=str(request.get("url") or ""),
+            )
+            if isinstance(case_data, dict) and case_data.get("id"):
+                case_dir = store._case_dir(str(case_data["id"]))
+        except Exception:
+            case_dir = None
+            case_data = None
+
+    return await replay_request(
+        request,
+        scope=scope,
+        timeout=_safe_int(timeout_seconds, 20, 1, 120),
+        follow_redirects=bool(follow_redirects),
+        vault_entry=vault_entry,
+        case_dir=case_dir,
+        case_data=case_data,
+        apply_codec=bool(apply_codec),
+    )
 
 
 def web_response_diff(api: Any, response_a_json: str = "{}", response_b_json: str = "{}", **kwargs: Any) -> dict[str, Any]:
@@ -1918,6 +1977,255 @@ def protobuf_field_preview(api: Any, data: str = "", input_format: str = "base64
     from argusai.core.security.web_protocol_tools import protobuf_field_preview as _tool
 
     return _tool(data=data, input_format=input_format)
+
+
+def target_map_get(
+    api: Any,
+    case_id: str = "",
+    target: str = "",
+    task_id: str = "",
+    status_filter: str = "",
+    kind_filter: str = "",
+    include_mindmap: bool = True,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Read this conversation/target's asset & relation map and mindmap."""
+    from argusai.core.workspace.target_map import (
+        build_target_map_view,
+        resolve_case_for_context,
+        synthesize_task_nodes_and_edges,
+    )
+
+    session_id = str(kwargs.get("_session_id") or "").strip()
+    store = _resolve_case_store(api)
+    case_data, task_obj, resolved_target, resolved_title = resolve_case_for_context(
+        store,
+        api=api,
+        case_id=case_id,
+        session_id=session_id,
+        task_id=task_id,
+        target=target,
+    )
+    extra_nodes: list[dict[str, Any]] = []
+    extra_edges: list[dict[str, Any]] = []
+    if task_obj is not None:
+        t_url, t_name, extra_nodes, extra_edges = synthesize_task_nodes_and_edges(task_obj)
+        resolved_target = resolved_target or t_url
+        resolved_title = resolved_title or t_name
+    elif case_data is not None and hasattr(api, "tasks"):
+        for linked_tid in (case_data.get("task_ids") or [])[:5]:
+            t_obj = api.tasks.get(str(linked_tid))
+            if t_obj is not None:
+                _u, _n, tn, te = synthesize_task_nodes_and_edges(t_obj)
+                extra_nodes.extend(tn)
+                extra_edges.extend(te)
+
+    return build_target_map_view(
+        case_data,
+        extra_nodes=extra_nodes,
+        extra_edges=extra_edges,
+        fallback_title=resolved_title,
+        fallback_target=resolved_target,
+        status_filter=status_filter,
+        kind_filter=kind_filter,
+        include_mindmap=bool(include_mindmap),
+    )
+
+
+def _coerce_list_arg(raw: Any) -> list[dict[str, Any]]:
+    import json
+
+    if isinstance(raw, list):
+        return [x for x in raw if isinstance(x, dict)]
+    if isinstance(raw, dict):
+        return [raw]
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, list):
+                return [x for x in parsed if isinstance(x, dict)]
+            if isinstance(parsed, dict):
+                return [parsed]
+        except Exception:
+            return []
+    return []
+
+
+def _coerce_str_list_arg(raw: Any) -> list[str]:
+    import json
+
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    if isinstance(raw, str) and raw.strip():
+        s = raw.strip()
+        if s.startswith("["):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except Exception:
+                pass
+        return [x.strip() for x in s.split(",") if x.strip()]
+    return []
+
+
+def target_map_upsert(
+    api: Any,
+    nodes: list[dict[str, Any]] | str | None = None,
+    relations: list[dict[str, Any]] | str | None = None,
+    remove_node_ids: list[str] | str | None = None,
+    case_id: str = "",
+    target: str = "",
+    task_id: str = "",
+    title: str = "",
+    note: str = "",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Upsert target assets, statuses, and relation edges on the active Case."""
+    from argusai.core.workspace.target_map import (
+        _extract_host,
+        bind_session_to_case,
+        build_target_map_view,
+        notify_target_map_updated,
+        resolve_case_for_context,
+    )
+
+    session_id = str(kwargs.get("_session_id") or "").strip()
+    store = _resolve_case_store(api)
+    node_list = _coerce_list_arg(nodes)
+    rel_list = _coerce_list_arg(relations)
+    rm_list = _coerce_str_list_arg(remove_node_ids)
+
+    case_data, _task_obj, resolved_target, resolved_title = resolve_case_for_context(
+        store,
+        api=api,
+        case_id=case_id,
+        session_id=session_id,
+        task_id=task_id,
+        target=target,
+    )
+    eff_target = str(target or resolved_target or "").strip()
+    if not eff_target and node_list:
+        first_val = str(node_list[0].get("value") or node_list[0].get("url") or node_list[0].get("label") or "").strip()
+        if "://" in first_val or _extract_host(first_val):
+            eff_target = first_val
+
+    if case_data is None:
+        is_local = eff_target.startswith(("/", "\\")) or (len(eff_target) > 2 and eff_target[1] == ":")
+        t_type = "url" if "://" in eff_target else ("repository" if is_local else ("host" if _extract_host(eff_target) else "other"))
+        case_data = store.create_case(
+            title=str(title or resolved_title or (f"Target: {eff_target[:80]}" if eff_target else f"Session target ({session_id or 'default'})")),
+            target={"type": t_type, "value": eff_target, "name": str(title or ""), "scope": []},
+            domain="web" if t_type in {"url", "host"} else "common",
+            tags=["target-map"],
+            note=note,
+        )
+
+    cid = str(case_data.get("id") or "")
+    updated_data, counts = store.upsert_target_map(
+        cid,
+        nodes=node_list,
+        relations=rel_list,
+        remove_node_ids=rm_list,
+        session_id=session_id,
+        task_id=task_id,
+        target=eff_target,
+        title=title,
+        note=note,
+        explicit=True,
+    )
+    if session_id:
+        bind_session_to_case(api, session_id, cid)
+    notify_target_map_updated(
+        case_id=cid,
+        session_id=session_id,
+        task_id=task_id,
+        changes=counts,
+        total_nodes=len(updated_data.get("assets") or []),
+        total_edges=len(updated_data.get("links") or []),
+        source="target_map_upsert",
+    )
+
+    view = build_target_map_view(updated_data, include_mindmap=False)
+    return {
+        "ok": True,
+        "case_id": cid,
+        "changes": counts,
+        "stats": view["stats"],
+        "digest": view["digest"],
+    }
+
+
+def case_codec_register(
+    api: Any,
+    name: str = "default",
+    script: str = "",
+    description: str = "",
+    enabled: bool = True,
+    case_id: str = "",
+    target: str = "",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Register a Python request/response codec (defining encode_request(req)->dict and/or decode_response(resp)->dict) on the active Case for automatic signing/encryption during web_request_replay."""
+    if not str(script or "").strip():
+        return {"ok": False, "error": "script is required (define encode_request(req) and/or decode_response(resp))"}
+    from argusai.core.workspace.target_map import (
+        bind_session_to_case,
+        notify_target_map_updated,
+        resolve_case_for_context,
+    )
+
+    session_id = str(kwargs.get("_session_id") or "").strip()
+    store = _resolve_case_store(api)
+    case_data, _task_obj, resolved_target, resolved_title = resolve_case_for_context(
+        store,
+        api=api,
+        case_id=case_id,
+        session_id=session_id,
+        target=target,
+    )
+    eff_target = str(target or resolved_target or "").strip()
+    if case_data is None:
+        case_data = store.create_case(
+            title=resolved_title or f"Target ({eff_target or session_id or 'default'})",
+            target={"type": "url" if "://" in eff_target else "other", "value": eff_target, "name": "", "scope": []},
+            domain="web",
+            tags=["target-map", "codec"],
+        )
+    cid = str(case_data["id"])
+    entry = store.register_codec(
+        cid,
+        name=name,
+        script=script,
+        description=description,
+        enabled=enabled,
+    )
+    codec_name = str(entry.get("name") or name or "default")
+    updated_case, counts = store.upsert_target_map(
+        cid,
+        nodes=[{
+            "id": f"crypto_signer:{codec_name}",
+            "kind": "crypto_signer",
+            "value": codec_name,
+            "label": f"Codec: {codec_name}",
+            "status": "probing" if enabled else "clean",
+            "summary": str(description or "Case 级请求/响应编解码钩子")[:240],
+        }],
+        session_id=session_id,
+        target=eff_target,
+        explicit=False,
+    )
+    if session_id:
+        bind_session_to_case(api, session_id, cid)
+    notify_target_map_updated(
+        case_id=cid,
+        session_id=session_id,
+        changes=counts,
+        total_nodes=len(updated_case.get("assets") or []),
+        total_edges=len(updated_case.get("links") or []),
+        source="case_codec_register",
+    )
+    return {"ok": True, "case_id": cid, "codec": entry}
 
 
 def js_signature_oracle_plan(

@@ -20,7 +20,14 @@ def _target(url: str) -> tuple[str, int, bool, str]:
     return u.hostname, port, u.scheme == "https", path
 
 
-async def raw_http_send(url: str, raw_request: str = "", *, scope: str | list[str] | None = None, timeout: float = 8.0) -> dict[str, Any]:
+async def raw_http_send(
+    url: str,
+    raw_request: str = "",
+    *,
+    scope: str | list[str] | None = None,
+    timeout: float = 8.0,
+    verify: bool = False,
+) -> dict[str, Any]:
     if not in_scope(url, normalize_scope(scope)):
         return {"ok": False, "error": f"target out of authorized scope: {url}", "url": url}
     host, port, use_tls, path = _target(url)
@@ -30,7 +37,9 @@ async def raw_http_send(url: str, raw_request: str = "", *, scope: str | list[st
     try:
         from argusai.core.infra.outbound_proxy import open_proxied_connection
 
-        ssl_ctx = ssl.create_default_context() if use_tls else None
+        ssl_ctx = None
+        if use_tls:
+            ssl_ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
         reader, writer = await open_proxied_connection(
             host,
             port,
@@ -40,12 +49,27 @@ async def raw_http_send(url: str, raw_request: str = "", *, scope: str | list[st
         )
         writer.write(raw_request.encode("iso-8859-1", errors="replace"))
         await writer.drain()
-        data = await asyncio.wait_for(reader.read(12000), timeout=timeout)
+        chunks: list[bytes] = []
+        total = 0
+        deadline = time.time() + max(0.5, float(timeout or 8.0))
+        while total < 32768:
+            rem = deadline - time.time()
+            if rem <= 0:
+                break
+            try:
+                part = await asyncio.wait_for(reader.read(8192), timeout=min(rem, 2.5))
+            except asyncio.TimeoutError:
+                break
+            if not part:
+                break
+            chunks.append(part)
+            total += len(part)
+        data = b"".join(chunks)
         writer.close()
         await writer.wait_closed()
     except Exception as e:
         return {"ok": False, "url": url, "error": str(e)}
-    return {"ok": True, "url": url, "elapsed_ms": int((time.time() - started) * 1000), "response_excerpt": data.decode("iso-8859-1", errors="replace")[:12000]}
+    return {"ok": True, "url": url, "elapsed_ms": int((time.time() - started) * 1000), "response_excerpt": data.decode("iso-8859-1", errors="replace")[:24000]}
 
 
 def _desync_templates(host: str, path: str) -> dict[str, str]:

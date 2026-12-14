@@ -1444,18 +1444,67 @@ def auth_session_inventory(api: Any, headers_a: dict[str, str] | None = None, he
     return _tool(headers_a=headers_a, headers_b=headers_b)
 
 
-async def idor_compare_request(api: Any, url: str = "", scope: str = "", headers_a: dict[str, str] | None = None, headers_b: dict[str, str] | None = None, alt_url: str = "", **kwargs: Any) -> dict[str, Any]:
-    """Compare object access across adjacent URLs or roles for IDOR signals."""
+async def idor_compare_request(
+    api: Any,
+    url: str = "",
+    scope: str = "",
+    headers_a: dict[str, str] | None = None,
+    headers_b: dict[str, str] | None = None,
+    alt_url: str = "",
+    method: str = "GET",
+    body: str = "",
+    role_a: str = "",
+    role_b: str = "",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Compare object access across adjacent URLs or roles (supports GET/POST/PUT/DELETE and SessionVault roles)."""
     from argusai.core.security.auth_flow import idor_compare_request as _tool
+    from argusai.core.security.web_replay import _merge_vault_session
+    from argusai.core.tools.case_mcp import _resolve_session_vault
 
-    return await _tool(url, scope=scope, headers_a=headers_a, headers_b=headers_b, alt_url=alt_url)
+    ha = dict(headers_a or {})
+    hb = dict(headers_b or {})
+    if role_a or role_b:
+        try:
+            vault = _resolve_session_vault(api)
+            if role_a:
+                ha = _merge_vault_session(ha, vault.get(role_a))
+            if role_b:
+                hb = _merge_vault_session(hb, vault.get(role_b))
+        except Exception:
+            pass
+    return await _tool(url, scope=scope, headers_a=ha or None, headers_b=hb or None, alt_url=alt_url, method=method, body=body)
 
 
-async def role_matrix_probe(api: Any, urls: list[str] | str = "", scope: str = "", roles_json: str = "{}", **kwargs: Any) -> dict[str, Any]:
-    """Probe URLs with multiple role header sets and compare access matrix."""
+async def role_matrix_probe(
+    api: Any,
+    urls: list[str] | str = "",
+    scope: str = "",
+    roles_json: str = "{}",
+    method: str = "GET",
+    body: str = "",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Probe URLs with multiple role header sets (or SessionVault role names when roles_json is empty) and compare access matrix."""
+    import json
     from argusai.core.security.auth_flow import role_matrix_probe as _tool
+    from argusai.core.security.web_replay import _merge_vault_session
+    from argusai.core.tools.case_mcp import _resolve_session_vault
 
-    return await _tool(urls, scope=scope, roles_json=roles_json)
+    eff_roles_json = roles_json
+    if not str(roles_json or "").strip() or str(roles_json).strip() == "{}":
+        try:
+            vault = _resolve_session_vault(api)
+            loaded: dict[str, dict[str, str]] = {"anonymous": {}}
+            for item in vault.list()[:8]:
+                rname = str(item.get("name") or "")
+                if rname:
+                    loaded[rname] = _merge_vault_session({}, vault.get(rname))
+            if len(loaded) > 1:
+                eff_roles_json = json.dumps(loaded, ensure_ascii=False)
+        except Exception:
+            pass
+    return await _tool(urls, scope=scope, roles_json=eff_roles_json, method=method, body=body)
 
 
 def business_state_probe(api: Any, steps_json: str = "[]", **kwargs: Any) -> dict[str, Any]:

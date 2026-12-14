@@ -852,7 +852,7 @@ _WRITE_TOOLS = {
     "write_text_file", "patch_text_file",
     "sandbox_delete_file", "sandbox_reset_files", "sqlmap_install_update",
     "browser_install_engine", "reverse_toolchain_install",
-    "mcp_server_add", "mcp_server_delete",
+    "mcp_server_add", "mcp_server_delete", "case_codec_register",
     # call_tool / read_resource can write/delete on the remote server.
     # They go through per-server policy + the existing confirmation flow.
     "mcp_server_call_tool", "mcp_server_read_resource",
@@ -978,7 +978,7 @@ _CONFIRM_TOOLS = _WRITE_TOOLS | {
     # Per-server MCP discovery is read-only and bounded by saved server
     # configuration, so it must not block autonomous capability discovery.
     # Keep config mutations and actual remote calls/resources confirmed.
-    "mcp_server_add", "mcp_server_delete",
+    "mcp_server_add", "mcp_server_delete", "case_codec_register",
     "mcp_server_call_tool", "mcp_server_read_resource",
     "mcp_stdio_health", "mcp_stdio_list_tools", "mcp_stdio_call_tool", "mcp_stdio_list_resources", "mcp_stdio_read_resource",
 }
@@ -1123,7 +1123,7 @@ _NO_AUTO_APPROVE_TOOLS = {
     # mcp_server_delete: persistently removes saved server (still confirmable,
     #   but no silent auto-allow even after one click).
     # mcp_stdio_call_tool: bypasses any saved per-server policy.
-    "mcp_server_add", "mcp_server_delete", "mcp_stdio_call_tool",
+    "mcp_server_add", "mcp_server_delete", "case_codec_register", "mcp_stdio_call_tool",
     "prowler_cloud_scan", "kubectl_readonly_run", "ad_certipy_find_run",
     # Desktop input: never bypass confirmation even with global auto-allow.
     # desktop_observe is extension-tier; default always-allow comes from settings.
@@ -1225,6 +1225,7 @@ _PRESENTATION_TOOLS = frozenset({
 # to react to — they drive the loop itself, so loop guards must not treat a
 # round of them as "work" or as a repetition to break.
 _CONTROL_TOOLS = frozenset({
+    "target_map_get", "target_map_upsert",
     "set_todos", "add_todos", "update_todo", "complete_todo_with_refs",
     "create_validation_todo", "list_todos", "clear_todos", "assessment_plan_snapshot",
     "stop_for_user_decision", "stop_for_user_decision_batch",

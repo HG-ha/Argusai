@@ -786,12 +786,17 @@ class AssistantRunMixin:
             if len(transcript_rows) >= 24:
                 break
         transcript_rows.reverse()
-        stateless_message = "\n\n".join([
+        acp_map_getter = getattr(session, "_target_map_compaction_snippet", None)
+        acp_map_snippet = str(acp_map_getter() or "").strip() if callable(acp_map_getter) else ""
+        stateless_parts = [
             "The ACP runtime cannot reload its previous process session. "
             "Continue the same conversation from this ArgusAI transcript.",
-            *transcript_rows,
-            f"USER: {prompt_message}",
-        ])
+        ]
+        if acp_map_snippet:
+            stateless_parts.append(f"[Active Target Map]\n{acp_map_snippet}")
+        stateless_parts.extend(transcript_rows)
+        stateless_parts.append(f"USER: {prompt_message}")
+        stateless_message = "\n\n".join(stateless_parts)
         if edited_user is not None:
             # One new remote conversation receives context, not replayed tool
             # calls or a series of executable historical user turns.

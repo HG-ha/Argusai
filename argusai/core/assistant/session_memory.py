@@ -304,6 +304,11 @@ class SessionMemoryMixin:
         parts: list[str] = []
         if self.memory_summary:
             parts.append("## Long-term Conversation Summary\n" + self.memory_summary[:6000])
+        map_getter = getattr(self, "_target_map_compaction_snippet", None)
+        if callable(map_getter):
+            map_snippet = str(map_getter() or "").strip()
+            if map_snippet:
+                parts.append("## Active Target Map\n" + map_snippet[:900])
         if hits:
             lines = ["## Relevant Past Context"]
             for h in hits:
@@ -610,6 +615,18 @@ class SessionMemoryMixin:
         if recorder is not None:
             recorder(fn_name, args, tool_result)
         self._remember_case_from_tool_result(fn_name, tool_result)
+        try:
+            from argusai.core.workspace.target_map import passive_feed_target_map_from_tool
+
+            passive_feed_target_map_from_tool(
+                getattr(self.registry, "api", None),
+                str(getattr(self.registry, "session_id", "") or ""),
+                fn_name,
+                args if isinstance(args, dict) else {},
+                tool_result,
+            )
+        except Exception:
+            log.debug("Passive target_map feed failed for %s", fn_name, exc_info=True)
         if fn_name not in self._auto_archive_tool_names() or not isinstance(tool_result, dict):
             return tool_result
         if tool_result.get("skipped") or tool_result.get("reason") == "duplicate_tool_call_skipped":
