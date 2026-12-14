@@ -7,6 +7,7 @@ import { useAssistantTabs } from '../composables/useAssistantTabs.js'
 import { useClientList } from '../composables/useClientList.js'
 import { useConfirm } from '../composables/useConfirm.js'
 import { useSandboxBrowser } from '../composables/useSandboxBrowser.js'
+import { useTargetMap } from '../composables/useTargetMap.js'
 import ListBatchBar from './list/ListBatchBar.vue'
 import ListPager from './list/ListPager.vue'
 import ListRow from './list/ListRow.vue'
@@ -35,6 +36,17 @@ let detailRequest = 0
 const confirmDialog = useConfirm()
 const { tabs, openTab, closeTab, setActiveTab } = useAssistantTabs()
 const sandboxBrowser = useSandboxBrowser()
+const { openTargetMap } = useTargetMap()
+
+function openSessionTargetMap(session = selectedSession.value) {
+  if (!session?.id) return
+  openTargetMap({
+    sessionId: session.id,
+    caseId: session.current_case_id || details.value?.current_case_id || '',
+    target: session.project_dir || '',
+    title: session.name || session.id,
+  })
+}
 
 function liveTab(id) {
   return tabs.find(tab => tab.sessionId === id) || null
@@ -441,6 +453,7 @@ onUnmounted(() => {
             </button>
             <template #actions>
               <span class="pill assistant-session-state" :class="statePill(session)">{{ stateLabel(session) }}</span>
+              <button type="button" class="ghost sm" :title="t('targetMap.openFromChat')" @click.stop="openSessionTargetMap(session)">{{ t('targetMap.button') }}</button>
               <button type="button" class="ghost sm" @click="openConversation(session.id)">{{ t('assistantCenter.enterConversation') }}</button>
             </template>
           </ListRow>
@@ -476,6 +489,7 @@ onUnmounted(() => {
             <div class="assistant-detail-head-actions">
               <span class="pill" :class="statePill(selectedSession)">{{ stateLabel(selectedSession) }}</span>
               <button type="button" class="primary sm" @click="openConversation()">{{ t('assistantCenter.enterConversation') }}</button>
+              <button type="button" class="ghost sm" :title="t('targetMap.openFromChat')" @click="openSessionTargetMap()">{{ t('targetMap.button') }}</button>
               <button type="button" class="ghost sm" @click="browseSandbox()">{{ t('assistantCenter.browseSandbox') }}</button>
             </div>
           </div>

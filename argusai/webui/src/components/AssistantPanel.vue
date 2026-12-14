@@ -12,6 +12,7 @@ import { useMediaPreview } from '../composables/useMediaPreview.js'
 import { useAssistantVoiceInput } from '../composables/useAssistantVoiceInput.js'
 import { useSandboxBrowser, SANDBOX_MUTATING_TOOLS } from '../composables/useSandboxBrowser.js'
 import { useSandboxExplain } from '../composables/useSandboxExplain.js'
+import { useTargetMap } from '../composables/useTargetMap.js'
 import { useLiveChannel } from '../composables/useLiveChannel.js'
 import AssistantCard from './assistant/cards/AssistantCard.vue'
 import SubAgentGroupCard from './assistant/SubAgentGroupCard.vue'
@@ -112,6 +113,7 @@ const voiceMaxSeconds = voiceInput.maxSeconds
 const voiceRecordingTime = computed(() => voiceInput.formatVoiceDuration(voiceElapsedSec.value))
 const voiceRecordingMaxLabel = computed(() => voiceInput.formatVoiceDuration(voiceMaxSeconds))
 const sandboxBrowser = useSandboxBrowser()
+const targetMap = useTargetMap()
 const { openAsk: openSelectionAsk } = useSandboxExplain()
 
 const props = defineProps({ visible: Boolean, page: String, context: Object, avoidTitlebar: Boolean, paired: Boolean })
@@ -3363,8 +3365,10 @@ function userDecisionBlockKey(block) {
 function singletonBlockId(block) {
   if (!block || typeof block !== 'object') return ''
   if (!SINGLETON_BLOCK_TYPES.has(block.type)) return ''
-  if (block.type === 'todo_list') return 'todo_list'
-  if (block.type === 'task_progress') return `task_progress:${block.task_id || ''}`
+  // Only a pending-approval todo plan acts as a session-wide singleton gate;
+  // regular todo_list tool snapshots stay folded inside the tool calls of the
+  // step where they ran instead of being teleported below the model's answer.
+  if (block.type === 'todo_list') return block.plan_pending === true ? 'todo_list_pending' : ''
   return ''
 }
 
@@ -3528,11 +3532,17 @@ function finalizeAssistantMessage(index, result, extra = {}, tab = activeTab.val
   if (!tab) return
   const prev = tab.messages[index] || {}
   const authoritativeText = String(result?.text || '')
+  const prevText = String(prev.text || '')
+  const resolvedText = (
+    prev.splitAfterCard && prevText && authoritativeText && authoritativeText.endsWith(prevText)
+      ? prevText
+      : (authoritativeText || prevText)
+  )
   updateMsg(index, {
     // The final response is assembled by the backend in protocol order. Use
     // it whenever present so delayed/dropped stream chunks cannot leave a
     // partial answer or reverse neighboring paragraphs.
-    text: authoritativeText || prev.text || '',
+    text: resolvedText,
     status: '',
     toolCalls: result.tool_calls || [],
     options: result.options || [],
@@ -3547,13 +3557,22 @@ function finalizeAssistantMessage(index, result, extra = {}, tab = activeTab.val
 function appendStreamText(index, text, tab = activeTab.value) {
   if (!tab || !text) return index
   if (index < 0 || index >= tab.messages.length) {
-    if (index >= 0 && index < tab.messages.length) {
-      const prev = tab.messages[index]
-      if (prev && prev.status) {
-        tab.messages[index] = { ...prev, status: '', startedAt: null }
-      }
-    }
     index = addMsg('assistant', '', null, null, null, null, null, tab)
+  } else {
+    // Never trap newly streamed model prose above a card that was already
+    // rendered below text in this bubble — open a fresh continuation bubble
+    // right underneath so the model's output always flows chronologically.
+    const cur = tab.messages[index]
+    const hasTrailingCard = Array.isArray(cur?.blocks) && cur.blocks.some(b => (
+      b && (isInteractiveGateBlock(b) || (isModelAuthoredBlock(b) && b._afterText))
+    ))
+    if (hasTrailingCard) {
+      if (cur.status) updateMsg(index, { status: '', startedAt: null }, tab)
+      index = addMsg('assistant', '', null, null, null, null, null, tab, {
+        agentStep: true,
+        splitAfterCard: true,
+      })
+    }
   }
   appendMsgText(index, text, tab)
   return index
@@ -3562,16 +3581,17 @@ function appendStreamText(index, text, tab = activeTab.value) {
 function appendStreamBlock(index, block, tab = activeTab.value) {
   if (!tab || !block) return index
   if (index < 0 || index >= tab.messages.length) {
-    if (index >= 0 && index < tab.messages.length) {
-      const prev = tab.messages[index]
-      if (prev && prev.status) {
-        tab.messages[index] = { ...prev, status: '', startedAt: null }
-      }
-    }
     index = addMsg('assistant', '', null, null, null, null, null, tab)
   }
   hydrateExternalPendingBlock(block, tab)
-  appendMsgBlock(index, block, tab)
+  // If the model already streamed intro prose in this bubble and then emits a
+  // model-authored presentation card, keep the card below that intro prose.
+  let nextBlock = block
+  const cur = tab.messages[index]
+  if (cur && visibleMessageText(cur) && isModelAuthoredBlock(block)) {
+    nextBlock = { ...block, _afterText: true }
+  }
+  appendMsgBlock(index, nextBlock, tab)
   return index
 }
 
@@ -3821,42 +3841,60 @@ function fileResourceSignature(block) {
   return items.map(item => String(item?.relative_path || item?.path || item?.name || '')).filter(Boolean).sort().join('|')
 }
 
-const TOOL_RESULT_BLOCK_TYPES = new Set([
-  'probe_result',
-  'command_result',
-  'channel_delivery',
-  'tool_trace',
-  'tool_skipped',
-  'reverse_result',
-  'runtime_trace',
-  'sandbox_file',
-  'sandbox_run',
-  'sandbox_env',
-  'vulnerability_evidence',
-  'attack_chain',
-  'request_replay',
-  'oob_event',
-  'structured_card',
-  'desktop_observe',
+const INTERACTIVE_GATE_BLOCK_TYPES = new Set([
+  'confirm',
+  'tool_confirm',
+  'user_decision',
+  'user_decision_batch',
+  'desktop_control',
 ])
+
+function isInteractiveGateBlock(block) {
+  if (!block) return false
+  if (INTERACTIVE_GATE_BLOCK_TYPES.has(block.type)) return true
+  if (block.type === 'todo_list' && block.plan_pending === true) return true
+  return false
+}
+
+function isModelAuthoredBlock(block) {
+  if (!block) return false
+  // Explicit tool-authored blocks (e.g. sandbox_list_files) NEVER hijack the
+  // main conversation area; the model decides via show_* presentation tools.
+  if (block.render_policy === 'tool_authored') return false
+  if (block.render_policy === 'model_authored') return true
+  // Legacy persisted sessions (before render_policy existed):
+  if (block.type === 'data_table') return true
+  if (block.type === 'file_resource_view') return block.source_tool === 'show_file_resource_view'
+  if (block.type === 'structured_card') {
+    return block.source_tool === 'show_structured_card' || block.source === 'model'
+  }
+  return false
+}
 
 function isToolResultBlock(block) {
   if (!block) return false
-  // A model-authored card (e.g. show_structured_card) is the assistant's own
-  // presentation, not a tool dump. The backend persists it in the same final
-  // assistant message as the turn's tool_trace blocks, so if we classified it
-  // as a tool result it would get folded into the collapsed "工具调用" panel on
-  // session reload — even though it renders prominently live (where it sits
-  // alone in the final bubble). Keep it primary so it survives a restart.
-  if (block.render_policy === 'model_authored' || block.source === 'model') return false
-  return TOOL_RESULT_BLOCK_TYPES.has(block.type)
+  if (isInteractiveGateBlock(block)) return false
+  if (isModelAuthoredBlock(block)) return false
+  // Every other system/tool-generated card (task_progress, findings_summary,
+  // scan_plan, case_evidence, api_inventory, security_card, proxy_result,
+  // kb_updated, non-pending todo_list, sandbox_list_files, probe_result, etc.)
+  // belongs folded under tool calls so it never pins itself below prose.
+  return true
 }
 
 const _msgBlockGroupCache = new WeakMap()
 
 function messageBlockGroups(message, absoluteIndex = -1) {
   if (!message || typeof message !== 'object') {
-    return { primary: [], toolResults: [], hasAny: false, foldTools: false }
+    return {
+      primary: [],
+      presentationBefore: [],
+      presentationAfter: [],
+      gates: [],
+      toolResults: [],
+      hasAny: false,
+      foldTools: false,
+    }
   }
   const rawBlocks = Array.isArray(message.blocks) ? message.blocks : []
   const hasText = Boolean(visibleMessageText(message))
@@ -3872,18 +3910,32 @@ function messageBlockGroups(message, absoluteIndex = -1) {
     return cached.value
   }
   const blocks = visibleBlocks(message, absoluteIndex)
-  const primary = []
+  const presentationBefore = []
+  const presentationAfter = []
+  const gates = []
   const toolResults = []
   for (const block of blocks) {
-    if (isToolResultBlock(block)) toolResults.push(block)
-    else primary.push(block)
+    if (isToolResultBlock(block)) {
+      toolResults.push(block)
+    } else if (isInteractiveGateBlock(block)) {
+      gates.push(block)
+    } else if (block._afterText) {
+      presentationAfter.push(block)
+    } else {
+      presentationBefore.push(block)
+    }
   }
-  const toolOnly = primary.length === 0 && toolResults.length > 0
+  const primary = [...presentationBefore, ...presentationAfter, ...gates]
   const value = {
     primary,
+    presentationBefore,
+    presentationAfter,
+    gates,
     toolResults,
     hasAny: primary.length + toolResults.length > 0,
-    foldTools: toolOnly ? toolResults.length >= 1 : toolResults.length >= 2,
+    // Always fold system/tool cards behind the compact tool-calls panel on
+    // non-timeline bubbles so they never clutter or push model output away.
+    foldTools: toolResults.length >= 1,
   }
   _msgBlockGroupCache.set(message, {
     blocksRef: rawBlocks,
@@ -4219,6 +4271,16 @@ function attachExternalStream(tab, projection) {
   })
 }
 
+const isDockResizing = ref(false)
+
+function resetDockWidth() {
+  if (!isDocked.value) return
+  state.assistantDockWidth = clampDockWidth(DEFAULT_PANEL_WIDTH)
+  try {
+    localStorage.setItem(ASSISTANT_DOCK_WIDTH_KEY, String(state.assistantDockWidth))
+  } catch (_) {}
+}
+
 function startPanelResize(edge, e) {
   e.preventDefault()
   if (isDocked.value) {
@@ -4227,6 +4289,7 @@ function startPanelResize(edge, e) {
     const startDockW = clampDockWidth(state.assistantDockWidth)
     let rafId = 0
     let latestEv = null
+    isDockResizing.value = true
     document.body.classList.add('panel-dragging')
     const applyDock = () => {
       rafId = 0
@@ -4246,6 +4309,7 @@ function startPanelResize(edge, e) {
         cancelAnimationFrame(rafId)
         applyDock()
       }
+      isDockResizing.value = false
       document.body.classList.remove('panel-dragging')
       try {
         localStorage.setItem(ASSISTANT_DOCK_WIDTH_KEY, String(state.assistantDockWidth))
@@ -6181,6 +6245,29 @@ function toggleSandboxBrowser() {
   }
 }
 
+const sessionTargetMapBadge = computed(() => {
+  const tab = activeTab.value
+  const activeTaskId = props.page === 'task' && props.context?.task_id ? String(props.context.task_id) : ''
+  return targetMap.getLiveBadge({
+    sessionId: tab?.sessionId || '',
+    taskId: activeTaskId,
+    caseId: tab?.currentCaseId || '',
+  })
+})
+
+function toggleSessionTargetMap() {
+  const tab = activeTab.value
+  if (!tab?.sessionId) return
+  const activeTaskId = props.page === 'task' && props.context?.task_id ? String(props.context.task_id) : ''
+  const projectTarget = tab.runtime?.workspace_mode === 'project' ? String(tab.runtime?.project_dir || '') : ''
+  targetMap.toggleTargetMap({
+    sessionId: tab.sessionId,
+    taskId: activeTaskId,
+    target: projectTarget,
+    title: tab.name || '',
+  })
+}
+
 // Cards (notably ``file_resource_view``) dispatch this when the user clicks
 // "在沙盒中浏览". We open the panel, jump to the file, and flash-highlight it.
 async function onOpenSandboxPanelEvent(e) {
@@ -7552,7 +7639,20 @@ watch(input, (newVal) => {
       <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle north" @pointerdown="startPanelResize('n', $event)"></div>
       <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle northwest" @pointerdown="startPanelResize('nw', $event)"></div>
       <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle northeast" @pointerdown="startPanelResize('ne', $event)"></div>
-      <div v-if="!isMaximized && !paired" class="assistant-resize-handle west" @pointerdown="startPanelResize('w', $event)"></div>
+      <div
+        v-if="!isMaximized && !paired"
+        class="assistant-resize-handle west"
+        :class="{ 'is-resizing': isDockResizing }"
+        role="separator"
+        aria-orientation="vertical"
+        :title="isDocked ? t('assistant.resizeDockHint') : ''"
+        @pointerdown="startPanelResize('w', $event)"
+        @dblclick.stop="resetDockWidth"
+      >
+        <span v-if="isDocked" class="dock-resize-grip" aria-hidden="true">
+          <i></i><i></i><i></i>
+        </span>
+      </div>
       <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle east" @pointerdown="startPanelResize('e', $event)"></div>
       <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle south" @pointerdown="startPanelResize('s', $event)"></div>
       <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle southwest" @pointerdown="startPanelResize('ws', $event)"></div>
@@ -7598,6 +7698,21 @@ watch(input, (newVal) => {
           >
             <span class="assistant-proxy-dot" aria-hidden="true"></span>
             <span>{{ t('assistant.outboundProxyBadge') }}</span>
+          </button>
+          <button
+            class="icon-btn target-map-trigger"
+            :class="{
+              active: targetMap.state.open && targetMap.state.sessionId === activeTab?.sessionId,
+              'has-live-update': sessionTargetMapBadge.unseen,
+            }"
+            :title="t('targetMap.openFromChat')"
+            :aria-label="t('targetMap.openFromChat')"
+            :aria-pressed="targetMap.state.open && targetMap.state.sessionId === activeTab?.sessionId"
+            @click.stop="toggleSessionTargetMap"
+          >
+            <span class="assistant-icon icon-target-map" aria-hidden="true"></span>
+            <span v-if="sessionTargetMapBadge.unseen" class="target-map-live-dot" aria-hidden="true"></span>
+            <span v-else-if="sessionTargetMapBadge.count > 0" class="target-map-live-count">{{ sessionTargetMapBadge.count > 99 ? '99+' : sessionTargetMapBadge.count }}</span>
           </button>
           <button
             class="icon-btn"
@@ -8142,36 +8257,11 @@ watch(input, (newVal) => {
                 </button>
               </div>
             </div>
+            <!-- 1. Tool execution trace (above prose — folded neatly so system cards never trap model output) -->
             <div
-              v-else-if="(visibleMessageText(m) || m.status) && (!isAgentTimelineStep(m, renderWindowStart + i) || stepOpenState(m, renderWindowStart + i))"
-              class="msg-text"
-              @mouseup="handleMessageTextSelection($event, m, renderWindowStart + i)"
+              v-if="!isEditingUserMessage(m) && messageBlockGroups(m, renderWindowStart + i).toolResults.length && (!isAgentTimelineStep(m, renderWindowStart + i) || stepOpenState(m, renderWindowStart + i))"
+              class="message-blocks message-blocks-tools"
             >
-              <MarkdownText v-if="visibleMessageText(m)" :text="visibleMessageText(m)" :session-id="sessionId" />
-              <div v-if="m.status" class="stream-status-row">
-                <span class="stream-status-dot" aria-hidden="true"></span>
-                <span class="stream-status-text">{{ m.status }}</span>
-                <span v-if="m.startedAt" class="stream-status-elapsed">{{ formatToolElapsed(m.startedAt, nowMs, m.statusTimeoutSeconds) }}</span>
-              </div>
-            </div>
-            <div v-if="m.role === 'user' && messageSelectionReference(m)" class="msg-reference">
-              {{ t('assistant.referenceLabel', { label: messageSelectionReference(m) }) }}
-            </div>
-            <div
-              v-if="messageBlockGroups(m, renderWindowStart + i).hasAny && (!isAgentTimelineStep(m, renderWindowStart + i) || stepOpenState(m, renderWindowStart + i))"
-              class="message-blocks"
-            >
-              <AssistantCard
-                v-for="(block, bi) in messageBlockGroups(m, renderWindowStart + i).primary"
-                :key="block.id || 'p-' + bi"
-                :block="block"
-                :decision="cardDecision(block)"
-                :session-id="sessionId"
-                :actions-disabled="cardActionsDisabled(block)"
-                @action="handleCardAction($event, block)"
-                @tool-decision="handleToolDecision($event, block)"
-                @preview-selection="handlePreviewSelectionEvent"
-              />
               <details
                 v-if="messageBlockGroups(m, renderWindowStart + i).foldTools && !isAgentTimelineStep(m, renderWindowStart + i)"
                 class="tool-calls tool-calls-panel"
@@ -8208,6 +8298,73 @@ watch(input, (newVal) => {
                   @preview-selection="handlePreviewSelectionEvent"
                 />
               </template>
+            </div>
+            <!-- 2. Model-authored presentation cards emitted before summary prose -->
+            <div
+              v-if="!isEditingUserMessage(m) && messageBlockGroups(m, renderWindowStart + i).presentationBefore.length && (!isAgentTimelineStep(m, renderWindowStart + i) || stepOpenState(m, renderWindowStart + i))"
+              class="message-blocks"
+            >
+              <AssistantCard
+                v-for="(block, bi) in messageBlockGroups(m, renderWindowStart + i).presentationBefore"
+                :key="block.id || 'pb-' + bi"
+                :block="block"
+                :decision="cardDecision(block)"
+                :session-id="sessionId"
+                :actions-disabled="cardActionsDisabled(block)"
+                @action="handleCardAction($event, block)"
+                @tool-decision="handleToolDecision($event, block)"
+                @preview-selection="handlePreviewSelectionEvent"
+              />
+            </div>
+            <!-- 3. Model / User prose -->
+            <div
+              v-if="!isEditingUserMessage(m) && (visibleMessageText(m) || m.status) && (!isAgentTimelineStep(m, renderWindowStart + i) || stepOpenState(m, renderWindowStart + i))"
+              class="msg-text"
+              @mouseup="handleMessageTextSelection($event, m, renderWindowStart + i)"
+            >
+              <MarkdownText v-if="visibleMessageText(m)" :text="visibleMessageText(m)" :session-id="sessionId" />
+              <div v-if="m.status" class="stream-status-row">
+                <span class="stream-status-dot" aria-hidden="true"></span>
+                <span class="stream-status-text">{{ m.status }}</span>
+                <span v-if="m.startedAt" class="stream-status-elapsed">{{ formatToolElapsed(m.startedAt, nowMs, m.statusTimeoutSeconds) }}</span>
+              </div>
+            </div>
+            <div v-if="m.role === 'user' && messageSelectionReference(m)" class="msg-reference">
+              {{ t('assistant.referenceLabel', { label: messageSelectionReference(m) }) }}
+            </div>
+            <!-- 4. Model-authored presentation cards emitted after intro prose -->
+            <div
+              v-if="!isEditingUserMessage(m) && messageBlockGroups(m, renderWindowStart + i).presentationAfter.length && (!isAgentTimelineStep(m, renderWindowStart + i) || stepOpenState(m, renderWindowStart + i))"
+              class="message-blocks"
+            >
+              <AssistantCard
+                v-for="(block, bi) in messageBlockGroups(m, renderWindowStart + i).presentationAfter"
+                :key="block.id || 'pa-' + bi"
+                :block="block"
+                :decision="cardDecision(block)"
+                :session-id="sessionId"
+                :actions-disabled="cardActionsDisabled(block)"
+                @action="handleCardAction($event, block)"
+                @tool-decision="handleToolDecision($event, block)"
+                @preview-selection="handlePreviewSelectionEvent"
+              />
+            </div>
+            <!-- 5. Blocking interactive gates (confirm / user_decision / pending plan approval) -->
+            <div
+              v-if="!isEditingUserMessage(m) && messageBlockGroups(m, renderWindowStart + i).gates.length && (!isAgentTimelineStep(m, renderWindowStart + i) || stepOpenState(m, renderWindowStart + i))"
+              class="message-blocks"
+            >
+              <AssistantCard
+                v-for="(block, bi) in messageBlockGroups(m, renderWindowStart + i).gates"
+                :key="block.id || 'g-' + bi"
+                :block="block"
+                :decision="cardDecision(block)"
+                :session-id="sessionId"
+                :actions-disabled="cardActionsDisabled(block)"
+                @action="handleCardAction($event, block)"
+                @tool-decision="handleToolDecision($event, block)"
+                @preview-selection="handlePreviewSelectionEvent"
+              />
             </div>
 
           <!-- Interactive options -->
@@ -9658,16 +9815,70 @@ watch(input, (newVal) => {
   border-bottom: 0;
   border-left: 1px solid var(--border);
   box-shadow: none;
+  overflow: visible;
   z-index: 40;
 }
 .assistant-panel.docked .assistant-resize-handle.west {
   top: 0;
   bottom: 0;
-  left: -3px;
-  width: 6px;
+  left: -7px;
+  width: 14px;
+  cursor: col-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 20;
 }
-.assistant-panel.docked .assistant-resize-handle.west:hover {
-  background: color-mix(in srgb, var(--accent) 45%, transparent);
+.assistant-panel.docked .assistant-resize-handle.west::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: transparent;
+  transition: background 150ms ease, box-shadow 150ms ease;
+}
+.assistant-panel.docked .assistant-resize-handle.west:hover::before,
+.assistant-panel.docked .assistant-resize-handle.west.is-resizing::before {
+  background: color-mix(in srgb, var(--accent) 82%, transparent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+.assistant-panel.docked .dock-resize-grip {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  width: 10px;
+  height: 44px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel-2);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.24);
+  transition: height 150ms ease, border-color 150ms ease, background 150ms ease, box-shadow 150ms ease;
+}
+.assistant-panel.docked .dock-resize-grip i {
+  display: block;
+  width: 3px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--muted);
+  transition: background 150ms ease;
+}
+.assistant-panel.docked .assistant-resize-handle.west:hover .dock-resize-grip,
+.assistant-panel.docked .assistant-resize-handle.west.is-resizing .dock-resize-grip {
+  height: 54px;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel-2));
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 36%, transparent);
+}
+.assistant-panel.docked .assistant-resize-handle.west:hover .dock-resize-grip i,
+.assistant-panel.docked .assistant-resize-handle.west.is-resizing .dock-resize-grip i {
+  background: var(--accent);
 }
 .assistant-panel.maximized .msg {
   width: min(920px, 100%);
@@ -10158,6 +10369,45 @@ watch(input, (newVal) => {
 .icon-folder {
   -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.4 1.5h4.6A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7z'/%3E%3C/svg%3E");
           mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.4 1.5h4.6A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7z'/%3E%3C/svg%3E");
+}
+.icon-target-map {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M8 5.6a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8zM3.2 2a1.7 1.7 0 1 0 0 3.4 1.7 1.7 0 0 0 0-3.4zm9.6.3a1.7 1.7 0 1 0 0 3.4 1.7 1.7 0 0 0 0-3.4zM3.2 10.6a1.7 1.7 0 1 0 0 3.4 1.7 1.7 0 0 0 0-3.4zm9.6 0a1.7 1.7 0 1 0 0 3.4 1.7 1.7 0 0 0 0-3.4z'/%3E%3Cpath stroke='black' stroke-width='1.35' stroke-linecap='round' d='M4.5 4.7 6.5 6.5m5-1.6-2 1.7M4.5 11.2l2-1.7m5 1.7-2-1.7'/%3E%3C/svg%3E");
+          mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M8 5.6a2.4 2.4 0 1 0 0 4.8 2.4 2.4 0 0 0 0-4.8zM3.2 2a1.7 1.7 0 1 0 0 3.4 1.7 1.7 0 0 0 0-3.4zm9.6.3a1.7 1.7 0 1 0 0 3.4 1.7 1.7 0 0 0 0-3.4zM3.2 10.6a1.7 1.7 0 1 0 0 3.4 1.7 1.7 0 0 0 0-3.4zm9.6 0a1.7 1.7 0 1 0 0 3.4 1.7 1.7 0 0 0 0-3.4z'/%3E%3Cpath stroke='black' stroke-width='1.35' stroke-linecap='round' d='M4.5 4.7 6.5 6.5m5-1.6-2 1.7M4.5 11.2l2-1.7m5 1.7-2-1.7'/%3E%3C/svg%3E");
+}
+.target-map-trigger {
+  position: relative;
+}
+.target-map-live-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #38bdf8;
+  box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.7);
+  animation: targetMapDotPulse 1.7s infinite;
+}
+.target-map-live-count {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 88%, #0ea5e9);
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+  pointer-events: none;
+}
+@keyframes targetMapDotPulse {
+  0% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.72); }
+  70% { box-shadow: 0 0 0 6px rgba(56, 189, 248, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); }
 }
 .icon-files {
   -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M2 3h2v2H2V3zm0 4h2v2H2V7zm0 4h2v2H2v-2zm3.5-8H14v2H5.5V3zm0 4H14v2H5.5V7zm0 4H14v2H5.5v-2z'/%3E%3C/svg%3E");
@@ -12552,6 +12802,10 @@ button.composer-control:focus-visible {
   gap: 4px 8px;
   margin-top: 4px;
   overflow: hidden;
+}
+.message-blocks-tools {
+  margin-top: 2px;
+  margin-bottom: 6px;
 }
 .message-blocks :deep(.assistant-card.full),
 .message-blocks :deep(.assistant-card.user_decision),

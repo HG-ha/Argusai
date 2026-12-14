@@ -485,4 +485,5 @@ export const api = {
   setUiContext: (data) => call("set_ui_context", data || {}),
   getUiContext: () => call("get_ui_context"),
   getAppSnapshot: () => call("get_app_snapshot"),
+  getTargetMap: (params) => call("get_target_map", params || {}),
 };

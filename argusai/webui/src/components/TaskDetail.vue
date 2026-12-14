@@ -7,11 +7,23 @@ import { showToast } from '../state.js'
 import { useConfirm } from '../composables/useConfirm.js'
 import { useClientList } from '../composables/useClientList.js'
 import { useLiveChannel } from '../composables/useLiveChannel.js'
+import { useTargetMap } from '../composables/useTargetMap.js'
 import StatusBadge from './StatusBadge.vue'
 import ProgressBar from './ProgressBar.vue'
 import ListPager from './list/ListPager.vue'
 
 const confirmDialog = useConfirm()
+const { openTargetMap, getLiveBadge } = useTargetMap()
+
+const taskMapBadge = computed(() => getLiveBadge({ taskId: taskId.value || '' }))
+
+function openTaskTargetMap() {
+  openTargetMap({
+    taskId: taskId.value || '',
+    target: task.value?.meta?.target_url || '',
+    title: task.value?.meta?.name || task.value?.meta?.target_url || taskId.value || '',
+  })
+}
 
 const SEVERITY_ORDER = { critical: 4, high: 3, medium: 2, low: 1, info: 0 }
 
@@ -448,6 +460,11 @@ watch(taskId, async () => {
         <p class="mono">{{ taskId }} · {{ t('detail.checks') }} {{ checksDone }}/{{ checksTotal || '—' }}</p>
       </div>
       <div class="row-actions">
+        <button class="ghost tm-task-btn" type="button" :title="t('targetMap.openFromTarget')" @click="openTaskTargetMap">
+          <span v-if="taskMapBadge.unseen" class="tm-task-dot" aria-hidden="true"></span>
+          <span>{{ t('targetMap.button') }}</span>
+          <span v-if="taskMapBadge.count > 0" class="tm-task-count">{{ taskMapBadge.count }}</span>
+        </button>
         <button class="ghost" type="button" @click="loadOnce">{{ t('common.refresh') }}</button>
         <button v-if="isRunning" class="ghost danger" type="button" :disabled="cancelRequested" @click="cancelTask">{{ t('detail.cancelBtn') }}</button>
         <button class="btn primary" type="button" :disabled="isRunning" @click="rescanTask">{{ t('detail.rescanBtn') }}</button>
@@ -1262,5 +1279,32 @@ watch(taskId, async () => {
     width: 100%;
     justify-content: flex-start;
   }
+}
+
+.tm-task-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tm-task-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #38bdf8;
+  box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.7);
+  animation: tmTaskPulse 1.7s infinite;
+}
+.tm-task-count {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+@keyframes tmTaskPulse {
+  0% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.72); }
+  70% { box-shadow: 0 0 0 6px rgba(56, 189, 248, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); }
 }
 </style>

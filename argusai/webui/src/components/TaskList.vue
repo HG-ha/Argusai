@@ -7,6 +7,7 @@ import { t } from '../i18n.js'
 import { useConfirm } from '../composables/useConfirm.js'
 import { useClientList } from '../composables/useClientList.js'
 import { useLiveChannel } from '../composables/useLiveChannel.js'
+import { useTargetMap } from '../composables/useTargetMap.js'
 import StatusBadge from './StatusBadge.vue'
 import ProgressBar from './ProgressBar.vue'
 import NewScan from './NewScan.vue'
@@ -18,6 +19,17 @@ import ListRow from './list/ListRow.vue'
 import PageEmpty from './list/PageEmpty.vue'
 
 const confirmDialog = useConfirm()
+const { openTargetMap } = useTargetMap()
+
+function onOpenTargetMap(ev, task) {
+  ev?.stopPropagation?.()
+  if (!task) return
+  openTargetMap({
+    taskId: task.id || '',
+    target: task.target_url || '',
+    title: task.name || task.target_url || task.id || '',
+  })
+}
 const showCreate = ref(route.name === 'new')
 const tasksError = ref('')
 
@@ -315,26 +327,50 @@ onUnmounted(() => {
                 <span class="name">{{ task.name || task.target_url || task.id }}</span>
                 <span class="target">{{ task.target_url || '—' }} · {{ task.id }}</span>
                 <span class="meta">
-                  <StatusBadge :status="task.status" />
-                  <span class="task-severity">
-                    <i class="sev-dot" :class="primarySeverity(task).key" aria-hidden="true"></i>
-                    {{ primarySeverity(task).text }}
+                  <span class="task-meta-info">
+                    <StatusBadge :status="task.status" />
+                    <span class="task-severity">
+                      <i class="sev-dot" :class="primarySeverity(task).key" aria-hidden="true"></i>
+                      {{ primarySeverity(task).text }}
+                    </span>
+                    <span class="task-meta-sep" aria-hidden="true">·</span>
+                    <span class="task-meta-checks mono">{{ task.checks_done || 0 }}/{{ task.checks_total || (task.checks || []).length || 0 }}</span>
+                    <template v-if="task.started_at">
+                      <span class="task-meta-sep" aria-hidden="true">·</span>
+                      <span class="task-meta-elapsed">{{ elapsed(task, nowSec) }}</span>
+                    </template>
                   </span>
-                  <span class="mono">{{ task.checks_done || 0 }}/{{ task.checks_total || (task.checks || []).length || 0 }}</span>
-                  <span v-if="task.started_at">{{ elapsed(task, nowSec) }}</span>
-                  <button
-                    v-if="task.status === 'done' || task.status === 'error' || task.status === 'cancelled'"
-                    type="button"
-                    class="ghost sm task-inline-action"
-                    :disabled="task.status === 'running'"
-                    @click.stop="onRescan($event, task.id)"
-                  >{{ t('tasks.rescan') }}</button>
-                  <button
-                    v-else
-                    type="button"
-                    class="ghost sm task-inline-action"
-                    @click.stop="openDetail(task.id)"
-                  >{{ t('common.open') }}</button>
+                  <span class="task-meta-actions">
+                    <button
+                      type="button"
+                      class="task-inline-action"
+                      :title="t('targetMap.openFromTarget')"
+                      @click.stop="onOpenTargetMap($event, task)"
+                    >
+                      <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                        <circle cx="8" cy="8" r="2.1" fill="currentColor" />
+                        <circle cx="3.2" cy="3.7" r="1.4" fill="currentColor" />
+                        <circle cx="12.8" cy="3.7" r="1.4" fill="currentColor" />
+                        <circle cx="3.2" cy="12.3" r="1.4" fill="currentColor" />
+                        <circle cx="12.8" cy="12.3" r="1.4" fill="currentColor" />
+                        <path d="M4.3 4.7 6.5 6.6m5.2-1.9-2.2 1.9M4.3 11.3l2.2-1.9m5.2 1.9-2.2-1.9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+                      </svg>
+                      <span>{{ t('targetMap.button') }}</span>
+                    </button>
+                    <button
+                      v-if="task.status === 'done' || task.status === 'error' || task.status === 'cancelled'"
+                      type="button"
+                      class="task-inline-action"
+                      :disabled="task.status === 'running'"
+                      @click.stop="onRescan($event, task.id)"
+                    >{{ t('tasks.rescan') }}</button>
+                    <button
+                      v-else
+                      type="button"
+                      class="task-inline-action"
+                      @click.stop="openDetail(task.id)"
+                    >{{ t('common.open') }}</button>
+                  </span>
                 </span>
                 <span v-if="task.status === 'running'" class="task-progress">
                   <ProgressBar :value="task.progress || 0" compact :indeterminate="!task.progress" />
@@ -353,6 +389,7 @@ onUnmounted(() => {
                   </svg>
                 </summary>
                 <div class="task-more-menu">
+                  <button type="button" @click="onOpenTargetMap($event, task)">{{ t('targetMap.button') }}</button>
                   <button
                     type="button"
                     :disabled="task.status === 'running'"
@@ -431,10 +468,54 @@ onUnmounted(() => {
   outline: 2px solid var(--accent);
   outline-offset: 4px;
 }
-.task-copy,
-.task-copy > span {
+.task-copy {
   display: block;
   min-width: 0;
+}
+.task-copy > .name,
+.task-copy > .target,
+.task-copy > .task-progress {
+  display: block;
+  min-width: 0;
+}
+.task-copy > .meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-top: 10px;
+  min-width: 0;
+}
+.task-meta-info {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.task-meta-sep {
+  color: var(--muted-2, var(--muted));
+  opacity: 0.55;
+  user-select: none;
+}
+.task-meta-checks {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+}
+.task-meta-elapsed {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.task-meta-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
 }
 .task-progress {
   margin-top: 8px;
@@ -452,20 +533,36 @@ onUnmounted(() => {
   font-size: 12px;
 }
 .task-severity {
-  display: inline-flex !important;
+  display: inline-flex;
   align-items: center;
+  gap: 5px;
+  color: var(--fg);
 }
 .task-severity .sev-dot {
-  margin-right: 5px;
+  margin-right: 0;
 }
 .task-inline-action {
-  display: inline-flex !important;
-  min-height: 24px;
-  margin-left: 2px;
-  padding: 2px 8px;
-  opacity: 0;
-  transform: none;
-  transition: opacity 120ms ease;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1;
+  opacity: 0.82;
+  transition: opacity 130ms ease, border-color 130ms ease, color 130ms ease, background 130ms ease;
+}
+.task-inline-action:hover:not(:disabled) {
+  opacity: 1;
+  color: var(--fg-strong);
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border-strong));
+  background: color-mix(in srgb, var(--accent) 12%, var(--panel-2));
 }
 .task-card:hover .task-inline-action,
 .task-card.selected .task-inline-action,

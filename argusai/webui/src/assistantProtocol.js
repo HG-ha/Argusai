@@ -88,6 +88,13 @@ const BLOCK_SOURCE_MAP = Object.freeze({
   attack_chain: 'tool',
   request_replay: 'tool',
   oob_event: 'tool',
+  case_evidence: 'tool',
+  proxy_result: 'tool',
+  api_inventory: 'tool',
+  security_card: 'tool',
+  user_todo_card: 'tool',
+  user_todo_list: 'tool',
+  desktop_observe: 'tool',
   media_preview: 'tool',
   attachment_preview: 'tool',
 })
@@ -182,7 +189,13 @@ export function normalizeBlock(block) {
     out.version = BLOCK_VERSION_DEFAULT
   }
   if (!out.source || !BLOCK_SOURCES_SET.has(out.source)) {
-    out.source = inferBlockSource(blockType)
+    if (out.render_policy === 'tool_authored') {
+      out.source = 'tool'
+    } else if (out.render_policy === 'model_authored') {
+      out.source = 'model'
+    } else {
+      out.source = inferBlockSource(blockType)
+    }
   }
   if (Array.isArray(out.actions)) {
     out.actions = out.actions.map(a => normalizeAction(a))

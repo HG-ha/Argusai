@@ -163,11 +163,13 @@ def normalize_block(block: Any) -> Any:
         out["id"] = generate_id("blk")
     if "version" not in out or not isinstance(out["version"], int):
         out["version"] = BLOCK_VERSION_DEFAULT
-    if not out.get("source"):
-        out["source"] = infer_block_source(block_type)
-    elif out["source"] not in BLOCK_SOURCES:
-        # invalid value → recompute
-        out["source"] = infer_block_source(block_type)
+    if not out.get("source") or out["source"] not in BLOCK_SOURCES:
+        if out.get("render_policy") == "tool_authored":
+            out["source"] = "tool"
+        elif out.get("render_policy") == "model_authored":
+            out["source"] = "model"
+        else:
+            out["source"] = infer_block_source(block_type)
     actions = out.get("actions")
     if isinstance(actions, list):
         out["actions"] = [normalize_action(a) for a in actions if a is not None]

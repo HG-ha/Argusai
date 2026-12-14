@@ -330,3 +330,117 @@ def test_chat_message_from_dict_migrates_legacy_v1_user_content() -> None:
     assert msg.selection_reference["attachment_name"] == "scan.png"
     assert "[图片引用上下文]" not in msg.content
     assert msg.content.strip() == "看看这张图"
+
+
+def test_tool_authored_cards_fold_and_model_controls_primary_presentation() -> None:
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    import pytest
+    from argusai.core.assistant.ui_protocol import normalize_block
+
+    # Backend normalize_block respects explicit render_policy="tool_authored".
+    tb = normalize_block({
+        "type": "file_resource_view",
+        "source_tool": "sandbox_list_files",
+        "render_policy": "tool_authored",
+    })
+    assert tb["source"] == "tool"
+
+    node = shutil.which("node")
+    root = Path(__file__).resolve().parents[2]
+    panel = root / "argusai" / "webui" / "src" / "components" / "AssistantPanel.vue"
+    proto = root / "argusai" / "webui" / "src" / "assistantProtocol.js"
+    if not node or not panel.exists() or not proto.exists():
+        pytest.skip("Node and WebUI sources required")
+
+    script = f"""
+import assert from 'node:assert/strict';
+import {{ readFileSync }} from 'node:fs';
+
+const source = readFileSync({json.dumps(str(panel))}, 'utf8');
+function extract(name, variable = false) {{
+  const prefix = variable ? '(?:const|let) ' : '(?:async )?function ';
+  const suffix = variable ? '\\\\s*=' : '\\\\(';
+  const match = new RegExp('^' + prefix + name + suffix, 'm').exec(source);
+  assert.ok(match, 'missing ' + name);
+  const tail = source.slice(match.index + match[0].length);
+  const end = /^(?:(?:async )?function |const |let |watch\\()/m.exec(tail);
+  return source.slice(match.index, end ? match.index + match[0].length + end.index : source.length);
+}}
+
+const code = [
+  extract('INTERACTIVE_GATE_BLOCK_TYPES', true),
+  extract('isInteractiveGateBlock'),
+  extract('isModelAuthoredBlock'),
+  extract('isToolResultBlock'),
+  extract('_msgBlockGroupCache', true),
+  extract('messageBlockGroups'),
+].join('\\n');
+
+const ui = new Function('services', 'with (services) {{\\n' + code + `
+return {{ isInteractiveGateBlock, isModelAuthoredBlock, isToolResultBlock, messageBlockGroups }};
+}}`)({{
+  visibleMessageText: m => m?.text || '',
+  visibleBlocks: m => m?.blocks || [],
+}});
+
+// System auto-generated tool cards must ALL fold into toolResults (never stuck below prose).
+const systemCards = [
+  {{ type: 'task_progress', task_id: 't1' }},
+  {{ type: 'findings_summary', task_id: 't1' }},
+  {{ type: 'scan_plan', steps: [] }},
+  {{ type: 'case_evidence', case_id: 'c1' }},
+  {{ type: 'api_inventory', count: 5 }},
+  {{ type: 'security_card', tool: 'nmap_scan' }},
+  {{ type: 'proxy_result', tool: 'proxy_search_traffic' }},
+  {{ type: 'kb_updated', action: 'saved' }},
+  {{ type: 'todo_list', todos: [{{ content: 'Step 1', status: 'completed' }}], plan_pending: false }},
+  {{ type: 'file_resource_view', source_tool: 'sandbox_list_files', render_policy: 'tool_authored', source: 'tool' }},
+  {{ type: 'structured_card', render_policy: 'tool_authored', title: '用户习惯已更新' }},
+];
+for (const b of systemCards) {{
+  assert.equal(ui.isToolResultBlock(b), true, 'expected toolResult for ' + b.type);
+}}
+
+// Model-authored presentation cards stay primary (model controls when to surface them).
+const modelCards = [
+  {{ type: 'data_table', render_policy: 'model_authored', source_tool: 'show_data_table' }},
+  {{ type: 'structured_card', render_policy: 'model_authored', source_tool: 'show_structured_card' }},
+  {{ type: 'file_resource_view', render_policy: 'model_authored', source_tool: 'show_file_resource_view' }},
+];
+for (const b of modelCards) {{
+  assert.equal(ui.isModelAuthoredBlock(b), true, 'expected modelAuthored for ' + b.type);
+  assert.equal(ui.isToolResultBlock(b), false);
+}}
+
+// Blocking interactive gates stay in gates slot.
+const gateCards = [
+  {{ type: 'confirm', name: 'run_shell_script' }},
+  {{ type: 'user_decision', question: 'Pick one?' }},
+  {{ type: 'user_decision_batch', questions: [] }},
+  {{ type: 'todo_list', todos: [], plan_pending: true }},
+];
+for (const b of gateCards) {{
+  assert.equal(ui.isInteractiveGateBlock(b), true, 'expected gate for ' + b.type);
+  assert.equal(ui.isToolResultBlock(b), false);
+}}
+
+const groups = ui.messageBlockGroups({{
+  text: 'Final summary prose',
+  blocks: [
+    systemCards[0],
+    modelCards[1],
+    {{ ...modelCards[0], _afterText: true }},
+    gateCards[1],
+  ],
+}}, 1);
+assert.equal(groups.toolResults.length, 1);
+assert.equal(groups.foldTools, true);
+assert.equal(groups.presentationBefore.length, 1);
+assert.equal(groups.presentationAfter.length, 1);
+assert.equal(groups.gates.length, 1);
+"""
+    proc = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr

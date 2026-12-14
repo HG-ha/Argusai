@@ -1289,6 +1289,7 @@ class SessionBlocksMixin:
                 prof = result.get("profile") or {}
                 blocks.append({
                     "type": "structured_card",
+                    "render_policy": "tool_authored",
                     "title": "用户习惯已更新",
                     "variant": "success",
                     "sections": [{

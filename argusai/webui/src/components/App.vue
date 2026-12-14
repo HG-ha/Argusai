@@ -28,6 +28,7 @@ import MediaPreview from './MediaPreview.vue'
 import SandboxExplainPopover from './SandboxExplainPopover.vue'
 import { useSandboxExplain } from '../composables/useSandboxExplain.js'
 import SandboxPanel from './SandboxPanel.vue'
+import TargetMapModal from './TargetMapModal.vue'
 import WorkbenchTooltipHost from './workbench/WorkbenchTooltipHost.vue'
 import WorkbenchCommandPalette from './workbench/WorkbenchCommandPalette.vue'
 
@@ -1000,6 +1001,7 @@ const commandPaletteShortcutLabel = computed(() => {
     @maximized-change="assistantMaximized = $event"
   />
   <MediaPreview />
+  <TargetMapModal />
   <SandboxExplainPopover
     :session-id="sandboxSessionId"
     @send-to-assistant="onExplainSendToAssistant"
