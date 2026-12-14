@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "version": "0.1.21",
+  "published_at": "2026-12-14T09:46:33Z",
+  "release_url": "https://github.com/HG-ha/Argusai/releases/tag/v0.1.21",
+  "notes": "# ArgusAI v0.1.21\n\n- 新增 Case 驱动的目标资产与关系图谱（Target Map）：原生端点与本地 Agent（ACP）双运行时常驻免确认工具 `target_map_get` / `target_map_upsert`，支持发现工具被动自动增量喂入、每轮易变上下文防失忆召回以及上下文压缩摘要保留。\n- 新增交互式目标图谱弹窗与对话/目标快捷入口（含后台更新呼吸角标）：支持层次拓扑（默认，水平三次贝塞尔流向）、神经网络星云、放射星环三种布局以及层级脑图 / 节点关系明细三视图切换，支持 1/2 跳邻域与子图隔离、飞镜定位、零闪烁静默增量同步与暂停/聚焦新增。\n- 升级底层安全分析引擎：有状态请求重放支持 `SessionVault` 角色自动合并、Case 级隔离编解码钩子（`case_codec_register`）与去噪 JSON 结构对比；权限矩阵对比支持多方法请求体与 HTTP 200 业务拒绝识别；原始报文探测兼容自签名 TLS；代码入口扫描内置 Python AST 与 JS/TS/Java 路由鉴权索引。\n- 优化对话气泡卡片与工作台 UI：将系统自动生成的工具结果卡片统一收入正文上方的「工具调用」折叠区，主展示卡片交由模型按需自主控制并按真实时间顺序流式排布，避免输出被系统卡片顶出；同步优化扫描任务卡片底栏排布、AI 停靠侧栏可感知拖动抓手与图谱弹窗关闭按钮居中样式。",
+  "assets": {
+    "win-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.21/ArgusAI-0.1.21-win-x64-setup.exe",
+      "sha256": "21dd583c7d684874db0f6877521a16887a250178dc9bfcc65aa2c6cf24c99e75",
+      "size": 90263094
+    },
+    "win-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.21/ArgusAI-0.1.21-win-arm64-setup.exe",
+      "sha256": "437db548a87e0e114d32903c05fb211f3ad975de8a8781725bc6c3b71ff892cc",
+      "size": 78887340
+    },
+    "linux-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.21/ArgusAI-0.1.21-linux-x64.tar.gz",
+      "sha256": "0c0b28c5ee2fd8c3d1d4b815f4f4555bdeb3db0351e9798e5491dcb0ae48f2ad",
+      "size": 133866060
+    },
+    "linux-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.21/ArgusAI-0.1.21-linux-arm64.tar.gz",
+      "sha256": "2c4ba1d5ea4be735de5e83511ccf54153e3d15b4403ae456d69207e984ce751a",
+      "size": 125160444
+    },
+    "macos-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.21/ArgusAI-0.1.21-macos-arm64.dmg",
+      "sha256": "0608568d915d87d9c2c8cf61bb5b3e5c67fe5c629b0d39ae5be03f91b19d42a9",
+      "size": 122608640
+    }
+  },
+  "shell_assets": {
+    "win-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.21/ArgusAI-0.1.21-shell-win-x64.zip",
+      "sha256": "1933fac79e412ede1dbc2956878cf127e43572f8160090181c76326cc875802d",
+      "size": 99020819
+    },
+    "win-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.21/ArgusAI-0.1.21-shell-win-arm64.zip",
+      "sha256": "3a4bc5b9131b2026c994ac180f240b38e057cbfe90629b89ee62a72a571157aa",
+      "size": 86863806
+    },
+    "linux-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.21/ArgusAI-0.1.21-shell-linux-x64.tar.gz",
+      "sha256": "290f84d56b81d3aa606942906e6bea4c6cda40a38d54b7f93d47c93bfd18ed6e",
+      "size": 150371436
+    },
+    "linux-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.21/ArgusAI-0.1.21-shell-linux-arm64.tar.gz",
+      "sha256": "cd77b4db2da8e2d5b33f8e9f2d8344f9eb711d04b51eb8a4a5e751e46aacbeda",
+      "size": 138706645
+    },
+    "macos-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.21/ArgusAI-0.1.21-shell-macos-arm64.tar.gz",
+      "sha256": "fe8df5e98dd509bb7914b92961d5dc8888f8471942c1077926df15cb129d0993",
+      "size": 96388197
+    }
+  }
+}
