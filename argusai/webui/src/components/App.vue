@@ -15,7 +15,7 @@ import {
   ruRU, dateRuRU,
 } from 'naive-ui'
 import { route, navigate } from '../router.js'
-import { ASSISTANT_DOCKED_KEY, formatShortcut, toast, showToast, state, setOutboundProxyStatus } from '../state.js'
+import { ASSISTANT_DOCKED_KEY, PAIRED_CHAT_WIDTH_KEY, formatShortcut, toast, showToast, state, setOutboundProxyStatus } from '../state.js'
 import { i18n, t } from '../i18n.js'
 import { isImeKeydown } from '../ime.js'
 import LocaleSelect from './LocaleSelect.vue'
@@ -300,6 +300,78 @@ const shellDockStyle = computed(() =>
     ? { '--assistant-dock-width': `${Math.max(360, Number(state.assistantDockWidth) || 440)}px` }
     : {},
 )
+
+const pairedSplitterResizing = ref(false)
+
+function defaultPairedChatWidth() {
+  if (typeof window === 'undefined') return 460
+  return Math.round(Math.min(580, Math.max(360, window.innerWidth * 0.38)))
+}
+
+function clampPairedChatWidth(raw) {
+  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280
+  const minChat = 340
+  const maxChat = Math.max(minChat, Math.min(Math.round(vw * 0.66), vw - 440))
+  return Math.min(maxChat, Math.max(minChat, Math.round(Number(raw) || defaultPairedChatWidth())))
+}
+
+function syncPairedChatWidthCssVar() {
+  if (typeof document === 'undefined') return
+  const root = document.documentElement
+  if (pairedWorkspace.value && state.pairedChatWidth > 0) {
+    root.style.setProperty('--app-paired-chat-width', `${clampPairedChatWidth(state.pairedChatWidth)}px`)
+  } else {
+    root.style.removeProperty('--app-paired-chat-width')
+  }
+}
+
+watch([pairedWorkspace, () => state.pairedChatWidth], syncPairedChatWidthCssVar, { immediate: true })
+
+function startPairedSplitResize(e) {
+  e.preventDefault()
+  const startX = e.clientX
+  const startW = state.pairedChatWidth > 0
+    ? clampPairedChatWidth(state.pairedChatWidth)
+    : defaultPairedChatWidth()
+  let rafId = 0
+  let latestEv = null
+  pairedSplitterResizing.value = true
+  document.body.classList.add('panel-dragging')
+  const apply = () => {
+    rafId = 0
+    if (!latestEv) return
+    const dx = latestEv.clientX - startX
+    state.pairedChatWidth = clampPairedChatWidth(startW - dx)
+  }
+  const onMove = (ev) => {
+    latestEv = ev
+    if (!rafId) rafId = requestAnimationFrame(apply)
+  }
+  const stop = () => {
+    window.removeEventListener('pointermove', onMove)
+    window.removeEventListener('pointerup', stop)
+    window.removeEventListener('pointercancel', stop)
+    if (rafId) {
+      cancelAnimationFrame(rafId)
+      apply()
+    }
+    pairedSplitterResizing.value = false
+    document.body.classList.remove('panel-dragging')
+    try {
+      localStorage.setItem(PAIRED_CHAT_WIDTH_KEY, String(state.pairedChatWidth))
+    } catch (_) {}
+  }
+  window.addEventListener('pointermove', onMove)
+  window.addEventListener('pointerup', stop)
+  window.addEventListener('pointercancel', stop)
+}
+
+function resetPairedSplitWidth() {
+  state.pairedChatWidth = 0
+  try {
+    localStorage.removeItem(PAIRED_CHAT_WIDTH_KEY)
+  } catch (_) {}
+}
 
 function toggleAssistantDock() {
   state.assistantDocked = !state.assistantDocked
@@ -747,6 +819,7 @@ onMounted(() => {
   window.addEventListener('argusai:open-assistant-session', handleOpenAssistantSessionEvent)
   window.addEventListener('argusai:assistant-session-updated', handleAssistantSessionUpdatedEvent)
   window.addEventListener('resize', clampAssistantFabToViewport)
+  window.addEventListener('resize', syncPairedChatWidthCssVar)
   window.addEventListener('resize', onWindowResizeFlicker)
   window.addEventListener('beforeunload', onBeforeUnloadPersistGeometry)
   window.addEventListener('focus', scheduleAttentionStatePublish)
@@ -764,6 +837,7 @@ onUnmounted(() => {
   window.removeEventListener('argusai:open-assistant-session', handleOpenAssistantSessionEvent)
   window.removeEventListener('argusai:assistant-session-updated', handleAssistantSessionUpdatedEvent)
   window.removeEventListener('resize', clampAssistantFabToViewport)
+  window.removeEventListener('resize', syncPairedChatWidthCssVar)
   window.removeEventListener('resize', onWindowResizeFlicker)
   window.removeEventListener('beforeunload', onBeforeUnloadPersistGeometry)
   window.removeEventListener('focus', scheduleAttentionStatePublish)
@@ -989,6 +1063,20 @@ const commandPaletteShortcutLabel = computed(() => {
       :title="t('assistant.tabUnreadHint', { n: totalUnread })"
     >{{ totalUnread > 99 ? '99+' : totalUnread }}</span>
   </button>
+  <div
+    v-if="pairedWorkspace"
+    class="paired-workspace-splitter"
+    :class="{ 'is-resizing': pairedSplitterResizing }"
+    role="separator"
+    aria-orientation="vertical"
+    :title="t('assistant.resizeDockHint')"
+    @pointerdown="startPairedSplitResize"
+    @dblclick.stop="resetPairedSplitWidth"
+  >
+    <span class="paired-workspace-grip" aria-hidden="true">
+      <i></i><i></i><i></i>
+    </span>
+  </div>
   <AssistantPanel
     :visible="showAssistant"
     :paired="pairedWorkspace"

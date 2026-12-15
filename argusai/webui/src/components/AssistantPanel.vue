@@ -1257,6 +1257,8 @@ const panelStyle = computed(() => {
   return {
     top: panelTop.value + 'px',
     left: panelLeft.value + 'px',
+    right: 'auto',
+    bottom: 'auto',
     width: panelWidth.value + 'px',
     height: panelHeight.value + 'px',
   }
@@ -4272,6 +4274,7 @@ function attachExternalStream(tab, projection) {
 }
 
 const isDockResizing = ref(false)
+const activeResizeEdge = ref('')
 
 function resetDockWidth() {
   if (!isDocked.value) return
@@ -4290,6 +4293,7 @@ function startPanelResize(edge, e) {
     let rafId = 0
     let latestEv = null
     isDockResizing.value = true
+    activeResizeEdge.value = 'w'
     document.body.classList.add('panel-dragging')
     const applyDock = () => {
       rafId = 0
@@ -4310,6 +4314,7 @@ function startPanelResize(edge, e) {
         applyDock()
       }
       isDockResizing.value = false
+      activeResizeEdge.value = ''
       document.body.classList.remove('panel-dragging')
       try {
         localStorage.setItem(ASSISTANT_DOCK_WIDTH_KEY, String(state.assistantDockWidth))
@@ -4331,6 +4336,7 @@ function startPanelResize(edge, e) {
   const startTop = panelTop.value
   let rafId = 0
   let latestEv = null
+  activeResizeEdge.value = edge
   document.body.classList.add('panel-dragging')
   const apply = () => {
     rafId = 0
@@ -4357,7 +4363,9 @@ function startPanelResize(edge, e) {
       panelHeight.value = nextH
     }
     if (edge.includes('s')) {
-      panelHeight.value = Math.min(maxPanelHeight(), Math.max(minPanelHeight(), startH + dy))
+      const minH = minPanelHeight()
+      const maxH = Math.min(maxPanelHeight(), window.innerHeight - startTop - PANEL_MARGIN)
+      panelHeight.value = Math.min(maxH, Math.max(minH, startH + dy))
     }
   }
   const onMove = (ev) => {
@@ -4372,6 +4380,7 @@ function startPanelResize(edge, e) {
       cancelAnimationFrame(rafId)
       apply()
     }
+    activeResizeEdge.value = ''
     document.body.classList.remove('panel-dragging')
     panelMovedByUser.value = true
     clampPanelSize()
@@ -4422,6 +4431,7 @@ function startPanelDrag(e) {
 }
 
 function toggleMaximizePanel() {
+  if (props.paired) return
   if (isMaximized.value) {
     panelWidth.value = restoredPanel.value.width
     panelHeight.value = restoredPanel.value.height
@@ -7636,27 +7646,78 @@ watch(input, (newVal) => {
       @dragleave="onPanelDragLeave"
       @drop="onPanelDrop"
     >
-      <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle north" @pointerdown="startPanelResize('n', $event)"></div>
-      <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle northwest" @pointerdown="startPanelResize('nw', $event)"></div>
-      <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle northeast" @pointerdown="startPanelResize('ne', $event)"></div>
+      <div
+        v-if="!isMaximized && !isDocked && !paired"
+        class="assistant-resize-handle north"
+        :class="{ 'is-resizing': activeResizeEdge === 'n' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('n', $event)"
+      ></div>
+      <div
+        v-if="!isMaximized && !isDocked && !paired"
+        class="assistant-resize-handle northwest"
+        :class="{ 'is-resizing': activeResizeEdge === 'nw' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('nw', $event)"
+      >
+        <span class="float-corner-grip" aria-hidden="true"></span>
+      </div>
+      <div
+        v-if="!isMaximized && !isDocked && !paired"
+        class="assistant-resize-handle northeast"
+        :class="{ 'is-resizing': activeResizeEdge === 'ne' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('ne', $event)"
+      >
+        <span class="float-corner-grip" aria-hidden="true"></span>
+      </div>
       <div
         v-if="!isMaximized && !paired"
         class="assistant-resize-handle west"
-        :class="{ 'is-resizing': isDockResizing }"
-        role="separator"
-        aria-orientation="vertical"
-        :title="isDocked ? t('assistant.resizeDockHint') : ''"
+        :class="{ 'is-resizing': isDockResizing || activeResizeEdge === 'w' }"
+        :role="isDocked ? 'separator' : undefined"
+        :aria-orientation="isDocked ? 'vertical' : undefined"
+        :title="isDocked ? t('assistant.resizeDockHint') : t('explorer.splitterTitle')"
         @pointerdown="startPanelResize('w', $event)"
-        @dblclick.stop="resetDockWidth"
+        @dblclick.stop="isDocked ? resetDockWidth() : null"
       >
         <span v-if="isDocked" class="dock-resize-grip" aria-hidden="true">
           <i></i><i></i><i></i>
         </span>
       </div>
-      <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle east" @pointerdown="startPanelResize('e', $event)"></div>
-      <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle south" @pointerdown="startPanelResize('s', $event)"></div>
-      <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle southwest" @pointerdown="startPanelResize('ws', $event)"></div>
-      <div v-if="!isMaximized && !isDocked && !paired" class="assistant-resize-handle southeast" @pointerdown="startPanelResize('se', $event)"></div>
+      <div
+        v-if="!isMaximized && !isDocked && !paired"
+        class="assistant-resize-handle east"
+        :class="{ 'is-resizing': activeResizeEdge === 'e' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('e', $event)"
+      ></div>
+      <div
+        v-if="!isMaximized && !isDocked && !paired"
+        class="assistant-resize-handle south"
+        :class="{ 'is-resizing': activeResizeEdge === 's' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('s', $event)"
+      ></div>
+      <div
+        v-if="!isMaximized && !isDocked && !paired"
+        class="assistant-resize-handle southwest"
+        :class="{ 'is-resizing': activeResizeEdge === 'sw' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('sw', $event)"
+      >
+        <span class="float-corner-grip" aria-hidden="true"></span>
+      </div>
+      <div
+        v-if="!isMaximized && !isDocked && !paired"
+        class="assistant-resize-handle southeast"
+        :class="{ 'is-resizing': activeResizeEdge === 'se' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('se', $event)"
+      >
+        <span class="float-corner-grip" aria-hidden="true"></span>
+      </div>
+      <div class="assistant-panel-surface">
       <div
         class="assistant-head"
         :class="{ draggable: !isMaximized && !isDocked && !paired }"
@@ -9166,6 +9227,7 @@ watch(input, (newVal) => {
       </div>
       </div>
       <div class="drop-overlay" :class="{ visible: dragOver }" aria-hidden="true">{{ t('assistant.dropOverlay') }}</div>
+      </div>
     </div>
   </Transition>
 
@@ -9794,14 +9856,23 @@ watch(input, (newVal) => {
   max-width: calc(100vw - 24px);
   max-height: calc(100vh - var(--titlebar-h, 0px) - 24px);
   background: var(--card-bg);
-  border-left: 1px solid var(--border);
   border: 1px solid var(--border);
   border-radius: 20px;
   display: flex; flex-direction: column;
   container-type: inline-size;
   z-index: 50;
   box-shadow: var(--shadow-md);
+  overflow: visible;
+}
+.assistant-panel-surface {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
+  border-radius: inherit;
+  position: relative;
 }
 .assistant-panel.maximized {
   border-radius: 16px;
@@ -9902,64 +9973,126 @@ watch(input, (newVal) => {
 }
 .assistant-resize-handle {
   position: absolute;
-  z-index: 3;
+  z-index: 20;
   touch-action: none;
 }
-.assistant-resize-handle.north {
-  left: 12px;
-  right: 12px;
-  top: -4px;
-  height: 8px;
-  cursor: ns-resize;
-}
-.assistant-resize-handle.northwest {
-  left: -4px;
-  top: -4px;
-  width: 14px;
-  height: 14px;
-  cursor: nwse-resize;
-}
-.assistant-resize-handle.northeast {
-  right: -4px;
-  top: -4px;
-  width: 14px;
-  height: 14px;
-  cursor: nesw-resize;
-}
-.assistant-resize-handle.west {
-  left: -4px;
-  top: 12px;
-  bottom: 12px;
-  width: 8px;
-  cursor: ew-resize;
-}
-.assistant-resize-handle.east {
-  right: -4px;
-  top: 12px;
-  bottom: 12px;
-  width: 8px;
-  cursor: ew-resize;
-}
+.assistant-resize-handle.north,
 .assistant-resize-handle.south {
-  left: 12px;
-  right: 12px;
-  bottom: -4px;
-  height: 8px;
+  left: 20px;
+  right: 20px;
+  height: 12px;
   cursor: ns-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
-.assistant-resize-handle.southwest {
-  left: -4px;
-  bottom: -4px;
+.assistant-resize-handle.north { top: -6px; }
+.assistant-resize-handle.south { bottom: -6px; }
+.assistant-resize-handle.north::before,
+.assistant-resize-handle.south::before {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 50%;
+  height: 2px;
+  transform: translateY(-50%);
+  border-radius: 999px;
+  background: transparent;
+  transition: background 150ms ease, box-shadow 150ms ease;
+}
+.assistant-resize-handle.north:hover::before,
+.assistant-resize-handle.north.is-resizing::before,
+.assistant-resize-handle.south:hover::before,
+.assistant-resize-handle.south.is-resizing::before {
+  background: color-mix(in srgb, var(--accent) 82%, transparent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+.assistant-resize-handle.west,
+.assistant-resize-handle.east {
+  top: 20px;
+  bottom: 20px;
   width: 14px;
-  height: 14px;
-  cursor: nesw-resize;
+  cursor: ew-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
+.assistant-resize-handle.west { left: -7px; }
+.assistant-resize-handle.east { right: -7px; }
+.assistant-resize-handle.west::before,
+.assistant-resize-handle.east::before {
+  content: '';
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: transparent;
+  transition: background 150ms ease, box-shadow 150ms ease;
+}
+.assistant-resize-handle.west:hover::before,
+.assistant-resize-handle.west.is-resizing::before,
+.assistant-resize-handle.east:hover::before,
+.assistant-resize-handle.east.is-resizing::before {
+  background: color-mix(in srgb, var(--accent) 82%, transparent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+.assistant-resize-handle.northwest,
+.assistant-resize-handle.northeast,
+.assistant-resize-handle.southwest,
 .assistant-resize-handle.southeast {
-  right: -4px;
-  bottom: -4px;
+  width: 22px;
+  height: 22px;
+  z-index: 22;
+}
+.assistant-resize-handle.northwest { left: -4px; top: -4px; cursor: nwse-resize; }
+.assistant-resize-handle.northeast { right: -4px; top: -4px; cursor: nesw-resize; }
+.assistant-resize-handle.southwest { left: -4px; bottom: -4px; cursor: nesw-resize; }
+.assistant-resize-handle.southeast { right: -4px; bottom: -4px; cursor: nwse-resize; }
+.float-corner-grip {
+  position: absolute;
   width: 14px;
   height: 14px;
-  cursor: nwse-resize;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms ease, border-color 150ms ease, filter 150ms ease;
+}
+.assistant-resize-handle.northwest .float-corner-grip {
+  top: 4px;
+  left: 4px;
+  border-top: 2px solid var(--muted);
+  border-left: 2px solid var(--muted);
+  border-top-left-radius: 14px;
+}
+.assistant-resize-handle.northeast .float-corner-grip {
+  top: 4px;
+  right: 4px;
+  border-top: 2px solid var(--muted);
+  border-right: 2px solid var(--muted);
+  border-top-right-radius: 14px;
+}
+.assistant-resize-handle.southwest .float-corner-grip {
+  bottom: 4px;
+  left: 4px;
+  border-bottom: 2px solid var(--muted);
+  border-left: 2px solid var(--muted);
+  border-bottom-left-radius: 14px;
+}
+.assistant-resize-handle.southeast .float-corner-grip {
+  bottom: 4px;
+  right: 4px;
+  border-bottom: 2px solid var(--muted);
+  border-right: 2px solid var(--muted);
+  border-bottom-right-radius: 14px;
+}
+.assistant-resize-handle:hover .float-corner-grip,
+.assistant-resize-handle.is-resizing .float-corner-grip {
+  opacity: 1;
+  border-color: var(--accent);
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--accent) 45%, transparent));
 }
 .assistant-head {
   display: flex; align-items: center; justify-content: space-between; gap: 4px;

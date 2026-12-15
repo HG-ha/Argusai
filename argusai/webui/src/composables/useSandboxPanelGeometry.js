@@ -1,4 +1,4 @@
-import { computed, onMounted, onUnmounted, ref, nextTick } from 'vue'
+import { computed, onMounted, onUnmounted, ref, nextTick, watch } from 'vue'
 
 const GEOMETRY_KEY = 'argusai.sandbox.panelGeometry.v2'
 const TREE_WIDTH_KEY = 'argusai.sandbox.treeSplitWidth'
@@ -9,7 +9,7 @@ const MIN_PANEL_HEIGHT = 360
 const MIN_TREE_WIDTH = 180
 const MIN_PREVIEW_WIDTH = 240
 const DEFAULT_TREE_WIDTH = 280
-const SPLITTER_WIDTH = 5
+const SPLITTER_WIDTH = 12
 
 function readJson(key, fallback) {
   try {
@@ -100,6 +100,9 @@ export function useSandboxPanelGeometry(options = {}) {
   const workspaceBodyRef = ref(null)
   const isMaximized = ref(false)
   const restoreGeometry = ref(null)
+  const activeResizeEdge = ref('')
+  const isTreeSplitting = ref(false)
+  let bodyResizeObserver = null
 
   const panelStyle = computed(() => {
     if (isMaximized.value) {
@@ -285,6 +288,7 @@ export function useSandboxPanelGeometry(options = {}) {
     const startTop = panelTop.value
     let rafId = 0
     let latestEv = null
+    activeResizeEdge.value = edge
     document.body.classList.add('panel-dragging')
     const apply = () => {
       rafId = 0
@@ -298,7 +302,8 @@ export function useSandboxPanelGeometry(options = {}) {
         panelWidth.value = nextW
       }
       if (edge.includes('e')) {
-        panelWidth.value = Math.min(maxPanelWidth(), Math.max(MIN_PANEL_WIDTH, startW + dx))
+        const maxW = Math.min(maxPanelWidth(), window.innerWidth - startLeft - PANEL_MARGIN)
+        panelWidth.value = Math.min(maxW, Math.max(MIN_PANEL_WIDTH, startW + dx))
       }
       if (edge.includes('n')) {
         const maxH = Math.min(maxPanelHeight(), startTop + startH - minPanelTop())
@@ -307,7 +312,8 @@ export function useSandboxPanelGeometry(options = {}) {
         panelHeight.value = nextH
       }
       if (edge.includes('s')) {
-        panelHeight.value = Math.min(maxPanelHeight(), Math.max(MIN_PANEL_HEIGHT, startH + dy))
+        const maxH = Math.min(maxPanelHeight(), window.innerHeight - startTop - PANEL_MARGIN)
+        panelHeight.value = Math.min(maxH, Math.max(MIN_PANEL_HEIGHT, startH + dy))
       }
       clampPanelGeometry()
     }
@@ -323,6 +329,7 @@ export function useSandboxPanelGeometry(options = {}) {
         cancelAnimationFrame(rafId)
         apply()
       }
+      activeResizeEdge.value = ''
       document.body.classList.remove('panel-dragging')
       persistGeometry()
     }
@@ -335,22 +342,66 @@ export function useSandboxPanelGeometry(options = {}) {
     event.preventDefault()
     const startX = event.clientX
     const startW = treeWidth.value
-    const onMove = (ev) => {
+    let rafId = 0
+    let latestEv = null
+    isTreeSplitting.value = true
+    document.body.classList.add('panel-dragging')
+    const apply = () => {
+      rafId = 0
+      if (!latestEv) return
       treeWidth.value = Math.min(
         maxTreeWidth(),
-        Math.max(MIN_TREE_WIDTH, startW + ev.clientX - startX),
+        Math.max(MIN_TREE_WIDTH, startW + latestEv.clientX - startX),
       )
+    }
+    const onMove = (ev) => {
+      latestEv = ev
+      if (!rafId) rafId = requestAnimationFrame(apply)
     }
     const stop = () => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', stop)
       window.removeEventListener('pointercancel', stop)
+      if (rafId) {
+        cancelAnimationFrame(rafId)
+        apply()
+      }
+      isTreeSplitting.value = false
+      document.body.classList.remove('panel-dragging')
       persistTreeWidth()
     }
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', stop)
     window.addEventListener('pointercancel', stop)
   }
+
+  function resetTreeWidth() {
+    treeWidth.value = Math.min(maxTreeWidth(), Math.max(MIN_TREE_WIDTH, DEFAULT_TREE_WIDTH))
+    persistTreeWidth()
+  }
+
+  function clampTreeWidthToBody() {
+    const bodyW = workspaceBodyRef.value?.clientWidth || 0
+    if (bodyW <= 0) return
+    const maxW = Math.max(MIN_TREE_WIDTH, bodyW - MIN_PREVIEW_WIDTH - SPLITTER_WIDTH)
+    if (treeWidth.value > maxW) {
+      treeWidth.value = maxW
+    }
+  }
+
+  watch(workspaceBodyRef, (el) => {
+    if (bodyResizeObserver) {
+      bodyResizeObserver.disconnect()
+      bodyResizeObserver = null
+    }
+    if (el && typeof ResizeObserver !== 'undefined') {
+      bodyResizeObserver = new ResizeObserver(() => {
+        clampTreeWidthToBody()
+      })
+      bodyResizeObserver.observe(el)
+      clampTreeWidthToBody()
+    }
+  }, { flush: 'post' })
 
   function onWindowResize() {
     clampPanelGeometry()
@@ -372,6 +423,10 @@ export function useSandboxPanelGeometry(options = {}) {
 
   onUnmounted(() => {
     window.removeEventListener('resize', onWindowResize)
+    if (bodyResizeObserver) {
+      bodyResizeObserver.disconnect()
+      bodyResizeObserver = null
+    }
   })
 
   return {
@@ -379,10 +434,13 @@ export function useSandboxPanelGeometry(options = {}) {
     treePaneStyle,
     workspaceBodyRef,
     isMaximized,
+    activeResizeEdge,
+    isTreeSplitting,
     togglePanelMaximized,
     startPanelDrag,
     startPanelResize,
     startTreeSplitDrag,
+    resetTreeWidth,
     clampPanelGeometry,
     initGeometry,
   }

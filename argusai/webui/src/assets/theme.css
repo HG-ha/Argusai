@@ -2216,7 +2216,7 @@ body.panel-dragging *::after {
 /* Keep both work surfaces reachable without altering either floating position. */
 .assistant-panel.workspace-paired,
 .sandbox-workspace.workspace-paired {
-  --paired-chat-width: clamp(360px, 38vw, 580px);
+  --paired-chat-width: var(--app-paired-chat-width, clamp(360px, 38vw, 580px));
   top: calc(var(--titlebar-h, 0px) + 12px);
   bottom: 12px;
   height: auto;
@@ -2231,10 +2231,78 @@ body.panel-dragging *::after {
 }
 .sandbox-workspace.workspace-paired {
   left: 12px;
-  right: calc(var(--paired-chat-width) + 24px);
+  right: calc(var(--paired-chat-width) + 28px);
   width: auto;
 }
+.paired-workspace-splitter {
+  position: fixed;
+  top: calc(var(--titlebar-h, 0px) + 12px);
+  bottom: 12px;
+  right: calc(var(--app-paired-chat-width, clamp(360px, 38vw, 580px)) + 12px);
+  width: 16px;
+  z-index: 55;
+  cursor: col-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+}
+.paired-workspace-splitter::before {
+  content: '';
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: transparent;
+  transition: background 150ms ease, box-shadow 150ms ease;
+}
+.paired-workspace-splitter:hover::before,
+.paired-workspace-splitter.is-resizing::before {
+  background: color-mix(in srgb, var(--accent) 82%, transparent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+.paired-workspace-grip {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  width: 10px;
+  height: 44px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel-2);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.24);
+  transition: height 150ms ease, border-color 150ms ease, background 150ms ease, box-shadow 150ms ease;
+}
+.paired-workspace-grip i {
+  display: block;
+  width: 3px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--muted);
+  transition: background 150ms ease;
+}
+.paired-workspace-splitter:hover .paired-workspace-grip,
+.paired-workspace-splitter.is-resizing .paired-workspace-grip {
+  height: 56px;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel-2));
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 36%, transparent);
+}
+.paired-workspace-splitter:hover .paired-workspace-grip i,
+.paired-workspace-splitter.is-resizing .paired-workspace-grip i {
+  background: var(--accent);
+}
 @media (max-width: 920px) {
+  .paired-workspace-splitter {
+    display: none;
+  }
   .assistant-panel.workspace-paired,
   .sandbox-workspace.workspace-paired {
     left: 12px;

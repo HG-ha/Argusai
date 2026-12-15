@@ -10,15 +10,72 @@
       aria-modal="false"
       aria-labelledby="sandbox-workspace-title"
     >
-      <div v-if="!paired" class="sb-resize-handle north" @pointerdown="startPanelResize('n', $event)"></div>
-      <div v-if="!paired" class="sb-resize-handle south" @pointerdown="startPanelResize('s', $event)"></div>
-      <div v-if="!paired" class="sb-resize-handle east" @pointerdown="startPanelResize('e', $event)"></div>
-      <div v-if="!paired" class="sb-resize-handle west" @pointerdown="startPanelResize('w', $event)"></div>
-      <div v-if="!paired" class="sb-resize-handle northwest" @pointerdown="startPanelResize('nw', $event)"></div>
-      <div v-if="!paired" class="sb-resize-handle northeast" @pointerdown="startPanelResize('ne', $event)"></div>
-      <div v-if="!paired" class="sb-resize-handle southwest" @pointerdown="startPanelResize('sw', $event)"></div>
-      <div v-if="!paired" class="sb-resize-handle southeast" @pointerdown="startPanelResize('se', $event)"></div>
+      <div
+        v-if="!paired && !isMaximized"
+        class="sb-resize-handle north"
+        :class="{ 'is-resizing': activeResizeEdge === 'n' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('n', $event)"
+      ></div>
+      <div
+        v-if="!paired && !isMaximized"
+        class="sb-resize-handle south"
+        :class="{ 'is-resizing': activeResizeEdge === 's' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('s', $event)"
+      ></div>
+      <div
+        v-if="!paired && !isMaximized"
+        class="sb-resize-handle east"
+        :class="{ 'is-resizing': activeResizeEdge === 'e' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('e', $event)"
+      ></div>
+      <div
+        v-if="!paired && !isMaximized"
+        class="sb-resize-handle west"
+        :class="{ 'is-resizing': activeResizeEdge === 'w' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('w', $event)"
+      ></div>
+      <div
+        v-if="!paired && !isMaximized"
+        class="sb-resize-handle northwest"
+        :class="{ 'is-resizing': activeResizeEdge === 'nw' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('nw', $event)"
+      >
+        <span class="sb-corner-grip" aria-hidden="true"></span>
+      </div>
+      <div
+        v-if="!paired && !isMaximized"
+        class="sb-resize-handle northeast"
+        :class="{ 'is-resizing': activeResizeEdge === 'ne' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('ne', $event)"
+      >
+        <span class="sb-corner-grip" aria-hidden="true"></span>
+      </div>
+      <div
+        v-if="!paired && !isMaximized"
+        class="sb-resize-handle southwest"
+        :class="{ 'is-resizing': activeResizeEdge === 'sw' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('sw', $event)"
+      >
+        <span class="sb-corner-grip" aria-hidden="true"></span>
+      </div>
+      <div
+        v-if="!paired && !isMaximized"
+        class="sb-resize-handle southeast"
+        :class="{ 'is-resizing': activeResizeEdge === 'se' }"
+        :title="t('explorer.splitterTitle')"
+        @pointerdown="startPanelResize('se', $event)"
+      >
+        <span class="sb-corner-grip" aria-hidden="true"></span>
+      </div>
 
+      <div class="sb-surface">
       <header
         class="sb-head"
         :class="{ 'sb-head-draggable': !paired && !isMaximized }"
@@ -229,12 +286,18 @@
 
         <div
           class="sb-splitter"
+          :class="{ 'is-resizing': isTreeSplitting }"
           role="separator"
           aria-orientation="vertical"
           :aria-label="t('explorer.splitterAria')"
           :title="t('explorer.splitterTitle')"
           @pointerdown="startTreeSplitDrag"
-        ></div>
+          @dblclick.stop="resetTreeWidth"
+        >
+          <span class="sb-splitter-grip" aria-hidden="true">
+            <i></i><i></i><i></i>
+          </span>
+        </div>
 
         <section ref="previewPaneRef" class="sb-workspace-preview" :aria-label="t('explorer.previewAria')">
           <SandboxInlinePreview
@@ -244,6 +307,7 @@
             @reference-file="onReferenceFile"
           />
         </section>
+      </div>
       </div>
     </aside>
     <SandboxContextMenu
@@ -326,8 +390,11 @@ const {
   startPanelDrag,
   startPanelResize,
   startTreeSplitDrag,
+  resetTreeWidth,
   workspaceBodyRef,
   isMaximized,
+  activeResizeEdge,
+  isTreeSplitting,
   togglePanelMaximized,
 } = useSandboxPanelGeometry({
   avoidTitlebar: computed(() => props.avoidTitlebar),
@@ -792,10 +859,20 @@ watch(searchTerm, (term) => {
   background: color-mix(in srgb, var(--panel) 96%, var(--bg-sunken));
   border: 1px solid var(--border-strong, var(--border));
   border-radius: 14px;
-  overflow: hidden;
+  overflow: visible;
   box-shadow: var(--shadow-md), 0 18px 56px rgba(0, 0, 0, 0.24);
   max-width: calc(100vw - 24px);
   max-height: calc(100vh - var(--titlebar-h, 0px) - 24px);
+}
+.sb-surface {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: inherit;
+  position: relative;
 }
 .sandbox-workspace.maximized .sb-resize-handle {
   display: none;
@@ -803,35 +880,125 @@ watch(searchTerm, (term) => {
 
 .sb-resize-handle {
   position: absolute;
-  z-index: 4;
+  z-index: 20;
+  touch-action: none;
 }
 .sb-resize-handle.north,
 .sb-resize-handle.south {
-  left: 10px;
-  right: 10px;
-  height: 8px;
+  left: 16px;
+  right: 16px;
+  height: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
-.sb-resize-handle.north { top: -3px; cursor: ns-resize; }
-.sb-resize-handle.south { bottom: -3px; cursor: ns-resize; }
+.sb-resize-handle.north { top: -6px; cursor: ns-resize; }
+.sb-resize-handle.south { bottom: -6px; cursor: ns-resize; }
+.sb-resize-handle.north::before,
+.sb-resize-handle.south::before {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 50%;
+  height: 2px;
+  transform: translateY(-50%);
+  border-radius: 999px;
+  background: transparent;
+  transition: background 150ms ease, box-shadow 150ms ease;
+}
+.sb-resize-handle.north:hover::before,
+.sb-resize-handle.north.is-resizing::before,
+.sb-resize-handle.south:hover::before,
+.sb-resize-handle.south.is-resizing::before {
+  background: color-mix(in srgb, var(--accent) 82%, transparent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 42%, transparent);
+}
 .sb-resize-handle.east,
 .sb-resize-handle.west {
-  top: 10px;
-  bottom: 10px;
-  width: 8px;
+  top: 16px;
+  bottom: 16px;
+  width: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
-.sb-resize-handle.east { right: -3px; cursor: ew-resize; }
-.sb-resize-handle.west { left: -3px; cursor: ew-resize; }
+.sb-resize-handle.east { right: -7px; cursor: ew-resize; }
+.sb-resize-handle.west { left: -7px; cursor: ew-resize; }
+.sb-resize-handle.east::before,
+.sb-resize-handle.west::before {
+  content: '';
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  background: transparent;
+  transition: background 150ms ease, box-shadow 150ms ease;
+}
+.sb-resize-handle.east:hover::before,
+.sb-resize-handle.east.is-resizing::before,
+.sb-resize-handle.west:hover::before,
+.sb-resize-handle.west.is-resizing::before {
+  background: color-mix(in srgb, var(--accent) 82%, transparent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 42%, transparent);
+}
 .sb-resize-handle.northwest,
 .sb-resize-handle.northeast,
 .sb-resize-handle.southwest,
 .sb-resize-handle.southeast {
-  width: 14px;
-  height: 14px;
+  width: 20px;
+  height: 20px;
+  z-index: 22;
 }
-.sb-resize-handle.northwest { top: -2px; left: -2px; cursor: nwse-resize; }
-.sb-resize-handle.northeast { top: -2px; right: -2px; cursor: nesw-resize; }
-.sb-resize-handle.southwest { bottom: -2px; left: -2px; cursor: nesw-resize; }
-.sb-resize-handle.southeast { bottom: -2px; right: -2px; cursor: nwse-resize; }
+.sb-resize-handle.northwest { top: -4px; left: -4px; cursor: nwse-resize; }
+.sb-resize-handle.northeast { top: -4px; right: -4px; cursor: nesw-resize; }
+.sb-resize-handle.southwest { bottom: -4px; left: -4px; cursor: nesw-resize; }
+.sb-resize-handle.southeast { bottom: -4px; right: -4px; cursor: nwse-resize; }
+.sb-corner-grip {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms ease, border-color 150ms ease, filter 150ms ease;
+}
+.sb-resize-handle.northwest .sb-corner-grip {
+  top: 4px;
+  left: 4px;
+  border-top: 2px solid var(--muted);
+  border-left: 2px solid var(--muted);
+  border-top-left-radius: 10px;
+}
+.sb-resize-handle.northeast .sb-corner-grip {
+  top: 4px;
+  right: 4px;
+  border-top: 2px solid var(--muted);
+  border-right: 2px solid var(--muted);
+  border-top-right-radius: 10px;
+}
+.sb-resize-handle.southwest .sb-corner-grip {
+  bottom: 4px;
+  left: 4px;
+  border-bottom: 2px solid var(--muted);
+  border-left: 2px solid var(--muted);
+  border-bottom-left-radius: 10px;
+}
+.sb-resize-handle.southeast .sb-corner-grip {
+  bottom: 4px;
+  right: 4px;
+  border-bottom: 2px solid var(--muted);
+  border-right: 2px solid var(--muted);
+  border-bottom-right-radius: 10px;
+}
+.sb-resize-handle:hover .sb-corner-grip,
+.sb-resize-handle.is-resizing .sb-corner-grip {
+  opacity: 1;
+  border-color: var(--accent);
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--accent) 45%, transparent));
+}
 
 .sb-head {
   display: flex;
@@ -1012,11 +1179,14 @@ watch(searchTerm, (term) => {
 }
 
 .sb-splitter {
-  flex: 0 0 5px;
-  width: 5px;
+  flex: 0 0 12px;
+  width: 12px;
   cursor: col-resize;
   background: transparent;
   position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   touch-action: none;
 }
 .sb-splitter::after {
@@ -1024,16 +1194,52 @@ watch(searchTerm, (term) => {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 2px;
+  left: 50%;
   width: 1px;
+  transform: translateX(-50%);
   background: var(--border);
-  transition: background 120ms ease, width 120ms ease, left 120ms ease;
+  transition: background 150ms ease, width 150ms ease, box-shadow 150ms ease;
 }
 .sb-splitter:hover::after,
-.sb-splitter:active::after {
-  left: 1px;
-  width: 3px;
-  background: color-mix(in srgb, var(--accent) 55%, var(--border));
+.sb-splitter.is-resizing::after {
+  width: 2px;
+  background: color-mix(in srgb, var(--accent) 82%, transparent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 42%, transparent);
+}
+.sb-splitter-grip {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  width: 8px;
+  height: 36px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel-2);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+  transition: height 150ms ease, border-color 150ms ease, background 150ms ease, box-shadow 150ms ease;
+}
+.sb-splitter-grip i {
+  display: block;
+  width: 2.5px;
+  height: 2.5px;
+  border-radius: 999px;
+  background: var(--muted);
+  transition: background 150ms ease;
+}
+.sb-splitter:hover .sb-splitter-grip,
+.sb-splitter.is-resizing .sb-splitter-grip {
+  height: 48px;
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, var(--panel-2));
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 36%, transparent);
+}
+.sb-splitter:hover .sb-splitter-grip i,
+.sb-splitter.is-resizing .sb-splitter-grip i {
+  background: var(--accent);
 }
 
 .sb-toolbar {
@@ -1299,7 +1505,11 @@ watch(searchTerm, (term) => {
     animation-duration: 1.5s;
   }
   .sb-contextbar,
-  .sb-splitter::after {
+  .sb-splitter::after,
+  .sb-splitter-grip,
+  .sb-splitter-grip i,
+  .sb-corner-grip,
+  .sb-resize-handle::before {
     transition: none;
   }
 }

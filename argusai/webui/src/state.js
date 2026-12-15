@@ -21,6 +21,7 @@ function readIntStorage(key, fallback) {
 
 export const ASSISTANT_DOCKED_KEY = "argusai.assistant.docked.v1";
 export const ASSISTANT_DOCK_WIDTH_KEY = "argusai.assistant.dockWidth.v1";
+export const PAIRED_CHAT_WIDTH_KEY = "argusai.assistant.pairedWidth.v1";
 
 const defaultDocked = typeof window !== "undefined" ? window.innerWidth >= 1120 : false;
 
@@ -36,6 +37,7 @@ export const state = reactive({
   titlebarInsetLeft: 0,        // macOS: left space reserved for the traffic lights
   assistantDocked: readBoolStorage(ASSISTANT_DOCKED_KEY, defaultDocked),
   assistantDockWidth: readIntStorage(ASSISTANT_DOCK_WIDTH_KEY, 440),
+  pairedChatWidth: readIntStorage(PAIRED_CHAT_WIDTH_KEY, 0),
   outboundProxy: {
     active: false,
     mode: "direct",
