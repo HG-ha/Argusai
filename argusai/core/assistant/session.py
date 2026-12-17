@@ -458,7 +458,10 @@ class AssistantSession(
                 if str(name).strip() and str(name).strip() in s.registry._tools
             ]
         s._restore_prompt_tool_partition(d)
-        s._prompt_system_catalog = str(d.get("prompt_system_catalog") or "")
+        # A restored session may have a different core after an upgrade.
+        # Rebuild its catalogue once so deferred tools are not advertised as attached.
+        if raw_names == s._prompt_tool_names:
+            s._prompt_system_catalog = str(d.get("prompt_system_catalog") or "")
         raw_usage = d.get("token_usage_total")
         if isinstance(raw_usage, dict):
             for key in _TOKEN_USAGE_FIELDS:

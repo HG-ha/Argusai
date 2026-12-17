@@ -52,6 +52,31 @@ def test_token_usage_exposes_prompt_context(tmp_path) -> None:
     assert restored.last_prompt_bytes == 493_600
 
 
+def test_project_model_selection_drives_live_and_stored_budget(tmp_path) -> None:
+    from argusai.core.ai import AIEndpoint, FallbackProvider
+    from argusai.core.agent_runtimes import normalize_session_runtime_binding
+
+    api = _Api(tmp_path)
+    default = AIEndpoint(name="default", priority=20, model="small", context_window=8192)
+    selected = AIEndpoint(name="other", priority=10, model="medium", models=["large"],
+                          context_window=32768, model_limits={"large": {"context_window": 131072}})
+    endpoints = [default, selected]
+    api.settings_mgr.get().ai_endpoints = endpoints
+    session = AssistantSession()
+    session.registry.api = api
+    session.runtime_binding = normalize_session_runtime_binding({
+        "workspace_mode": "project", "project_dir": str(tmp_path),
+    })
+    assert session._context_window_tokens() == 8192
+    assert not session.native_model_selection
+    session.select_native_model(selected, "large")
+    assert session._prompt_budget_bytes() == int(131072 * 0.70 * 4)
+    assert api._session_prompt_context(session=session)["context_window"] == 131072
+    assert api._session_prompt_context(stored=session.to_dict())["context_window"] == 131072
+    assert selected.model == "medium"
+    assert AssistantSession(ai_provider=FallbackProvider(endpoints))._context_window_tokens() == 8192
+
+
 def test_token_usage_ring_tracks_current_history_not_last_prompt(tmp_path) -> None:
     api = _Api(tmp_path)
     session = AssistantSession()

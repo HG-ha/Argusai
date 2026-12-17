@@ -237,34 +237,23 @@ class SessionChatLoopMixin:
                 sandbox = ""
         mode = str(getattr(binding, "workspace_mode", "sandbox") or "sandbox")
         project = str(getattr(binding, "project_dir", "") or "").strip() if binding is not None else ""
-        if mode == "project" and project:
-            return (
-                "\n## Workspace\n"
-                f"- Mode: **local project**. The working directory and codebase scope is `{project}`.\n"
-                "- Read, search, patch, and run in that directory with `codebase_*` tools "
-                "(`codebase_tree`, `codebase_search`, `codebase_read`, `codebase_run_shell_snippet`). "
-                "Do not ask the user to set scope; it is already bound to this conversation.\n"
-                "- Host files can be read anywhere via `stat_text_file` / `grep_text` / "
-                "`read_text_file` / `vision_inspect_image` / `codebase_read`. Do not copy "
-                "them into the scratch sandbox just to look.\n"
-                + (
-                    f"- Session scratch sandbox (generated artifacts, snippets, venv) is `{sandbox}`. "
-                    "Use `sandbox_*` for intermediate and generated work, not as a read jail.\n"
-                    if sandbox
-                    else ""
-                )
-            )
+        bound = mode == "project" and bool(project)
+        if not (bound or sandbox):
+            return ""
+        lines = ["\n## Workspace"]
+        if bound:
+            lines.extend([
+                f"- Mode: **local project**. Project-relative paths use `{project}` (already bound).",
+                "- Answer ordinary requests normally. Use project tools only for work involving this folder. "
+                "Use `codebase_tree` and `codebase_read` for scoped reads. Discover `codebase_search` "
+                "and editing tools via `tool_search` when needed.",
+            ])
+        else:
+            lines.append("- Mode: **isolated sandbox**. Set a project scope only at the user's request.")
         if sandbox:
-            return (
-                "\n## Workspace\n"
-                f"- Mode: **isolated sandbox**. Generated artifacts and scratch files go in `{sandbox}`.\n"
-                "- Use `sandbox_*` / `run_shell_snippet` for intermediate and generated work. "
-                "Call `codebase_scope_set` only if the user asks to work on a host project.\n"
-                "- Host files are not sandbox-only: read any path with "
-                "`stat_text_file` / `grep_text` / `read_text_file` / `vision_inspect_image`. "
-                "Risky writes still go through the existing confirmation card.\n"
-            )
-        return ""
+            lines.append(f"- Use `sandbox_*` for scratch work and generated artifacts in `{sandbox}`.")
+        lines.append("- Respect the requested file scope and existing write confirmations.")
+        return "\n".join(lines) + "\n"
 
     def _rehydrate_video_attachments(
         self,
@@ -958,7 +947,7 @@ class SessionChatLoopMixin:
         if not is_runtime_result:
             notice_text, notice_agent_ids = self._pending_child_agent_notice()
             if notice_text:
-                messages.append({"role": "user", "content": notice_text})
+                messages.append({"role": "user", "_in_turn": True, "content": notice_text})
                 self.history.append(ChatMessage(
                     role="user",
                     content=notice_text,
@@ -1052,7 +1041,7 @@ class SessionChatLoopMixin:
                         "reasoning_content": response.get("reasoning_content") or "",
                         "provider_content": response.get("provider_content") or [],
                     })
-                    messages.append({"role": "user", "content": self._build_auto_continue_prompt()})
+                    messages.append({"role": "user", "_in_turn": True, "content": self._build_auto_continue_prompt()})
                     auto_continue_count += 1
                     self._log_auto_continue_trigger(auto_continue_count, result)
                     await self._emit_status(on_status, "Todo 未完成，自动继续推进...")
@@ -1094,7 +1083,7 @@ class SessionChatLoopMixin:
                         "reasoning_content": response.get("reasoning_content") or "",
                         "provider_content": response.get("provider_content") or [],
                     })
-                    messages.append({"role": "user", "content": self._build_toolless_continuation_prompt()})
+                    messages.append({"role": "user", "_in_turn": True, "content": self._build_toolless_continuation_prompt()})
                     toolless_decision_count += 1
                     toolless_decision_pending = True
                     self._log_toolless_probe_trigger(toolless_decision_count, tool_calls_made, result)
@@ -1280,7 +1269,7 @@ class SessionChatLoopMixin:
                     else "Round budget hit — asking model whether to continue...",
                 )
                 decision_messages = list(messages) + [
-                    {"role": "user", "content": self._build_budget_decision_prompt(self._max_agent_rounds())}
+                    {"role": "user", "_in_turn": True, "content": self._build_budget_decision_prompt(self._max_agent_rounds())}
                 ]
                 try:
                     decision_resp = await self._call_ai(
@@ -1441,7 +1430,7 @@ class SessionChatLoopMixin:
                                     "reasoning_content": response.get("reasoning_content") or "",
                                     "provider_content": response.get("provider_content") or [],
                                 })
-                                messages.append({"role": "user", "content": self._build_auto_continue_prompt()})
+                                messages.append({"role": "user", "_in_turn": True, "content": self._build_auto_continue_prompt()})
                                 auto_continue_count += 1
                                 self._log_auto_continue_trigger(auto_continue_count, result)
                                 await self._emit_status(on_status, "Todo 未完成，自动继续推进...")
@@ -1481,7 +1470,7 @@ class SessionChatLoopMixin:
                                     "reasoning_content": response.get("reasoning_content") or "",
                                     "provider_content": response.get("provider_content") or [],
                                 })
-                                messages.append({"role": "user", "content": self._build_toolless_continuation_prompt()})
+                                messages.append({"role": "user", "_in_turn": True, "content": self._build_toolless_continuation_prompt()})
                                 toolless_decision_count += 1
                                 toolless_decision_pending = True
                                 self._log_toolless_probe_trigger(toolless_decision_count, tool_calls_made, result)
@@ -1983,7 +1972,7 @@ class SessionChatLoopMixin:
                             "reasoning_content": response.get("reasoning_content") or "",
                             "provider_content": response.get("provider_content") or [],
                         })
-                        messages.append({"role": "user", "content": self._build_auto_continue_prompt()})
+                        messages.append({"role": "user", "_in_turn": True, "content": self._build_auto_continue_prompt()})
                         auto_continue_count += 1
                         self._log_auto_continue_trigger(auto_continue_count, result)
                         await self._emit_status(on_status, "Todo 未完成，自动继续推进...")
@@ -2024,7 +2013,7 @@ class SessionChatLoopMixin:
                             "reasoning_content": response.get("reasoning_content") or "",
                             "provider_content": response.get("provider_content") or [],
                         })
-                        messages.append({"role": "user", "content": self._build_toolless_continuation_prompt()})
+                        messages.append({"role": "user", "_in_turn": True, "content": self._build_toolless_continuation_prompt()})
                         toolless_decision_count += 1
                         toolless_decision_pending = True
                         self._log_toolless_probe_trigger(toolless_decision_count, tool_calls_made, result)
@@ -2490,7 +2479,7 @@ class SessionChatLoopMixin:
                             "reasoning_content": response.get("reasoning_content") or "",
                             "provider_content": response.get("provider_content") or [],
                         })
-                        base_messages.append({"role": "user", "content": self._build_auto_continue_prompt()})
+                        base_messages.append({"role": "user", "_in_turn": True, "content": self._build_auto_continue_prompt()})
                         auto_continue_count += 1
                         self._log_auto_continue_trigger(auto_continue_count, result)
                         await self._emit_status(on_status, "Todo 未完成，自动继续推进...")
@@ -2530,7 +2519,7 @@ class SessionChatLoopMixin:
                             "reasoning_content": response.get("reasoning_content") or "",
                             "provider_content": response.get("provider_content") or [],
                         })
-                        base_messages.append({"role": "user", "content": self._build_toolless_continuation_prompt()})
+                        base_messages.append({"role": "user", "_in_turn": True, "content": self._build_toolless_continuation_prompt()})
                         toolless_decision_count += 1
                         toolless_decision_pending = True
                         self._log_toolless_probe_trigger(toolless_decision_count, tool_calls_made, result)

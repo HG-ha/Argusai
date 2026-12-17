@@ -1153,17 +1153,15 @@ class AssistantSessionsMixin:
             window = 0
         if window <= 0:
             try:
-                from argusai.core.ai_model_limits import resolve_endpoint_model_limits
+                from argusai.core.assistant.session import AssistantSession
 
                 settings = self.settings_mgr.get()
-                endpoints = [
-                    ep
-                    for ep in list(getattr(settings, "ai_endpoints", []) or [])
-                    if getattr(ep, "enabled", True)
-                ]
-                endpoints.sort(key=lambda ep: int(getattr(ep, "priority", 0) or 0), reverse=True)
-                if endpoints:
-                    window = int(resolve_endpoint_model_limits(endpoints[0])[0] or 0)
+                selection = getattr(session, "native_model_selection", None)
+                if session is None and isinstance(stored, dict):
+                    selection = stored.get("native_model_selection")
+                window = AssistantSession._native_context_window(
+                    getattr(settings, "ai_endpoints", None) or [], selection,
+                )
             except Exception:
                 window = 0
         return {

@@ -351,3 +351,32 @@ def test_session_core_tools_stay_tiny() -> None:
     assert "spawn_agent" in project
     assert "cron_upsert" in project
     assert len(project) <= 36
+
+
+def test_project_keeps_chat_core_and_discovers_extra_file_tools(tmp_path) -> None:
+    from argusai.core.agent_runtimes import normalize_session_runtime_binding
+    from argusai.core.assistant.skills import apply_project_workspace_tools
+
+    registry = build_tool_registry(None)
+    session = AssistantSession(registry=registry)
+    normal = session._core_prompt_tool_names()
+    session.runtime_binding = normalize_session_runtime_binding({
+        "workspace_mode": "project", "project_dir": str(tmp_path),
+    })
+    project = session._merge_prompt_tool_names([])
+    assert project[:len(normal)] == normal
+    assert project == apply_project_workspace_tools(session, normal)
+    assert "codebase_read" in project
+    assert "codebase_search" not in project
+    assert _search("codebase_search", limit=1)["tools"][0]["name"] == "codebase_search"
+    assert session._merge_prompt_tool_names(["codebase_search"]) == project
+
+    # The old frozen catalogue must not advertise a schema no longer attached.
+    old_names = [*project, "codebase_search"]
+    restored = AssistantSession.from_dict({
+        "runtime": session.runtime_binding.to_dict(),
+        "prompt_tool_names": old_names,
+        "prompt_system_catalog": registry.catalog(old_names),
+    }, registry=registry)
+    assert restored._turn_prompt_tool_names() == project
+    assert restored._frozen_system_catalog(project) == registry.catalog(project)

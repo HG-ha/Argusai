@@ -766,7 +766,7 @@ class SessionMemoryMixin:
             f"Visual attachment(s) captured by {source}: {names}. "
             "Inspect the image(s) directly before making visual/layout/captcha conclusions."
         )
-        messages.append({"role": "user", "content": content, "attachments": attachments})
+        messages.append({"role": "user", "_in_turn": True, "content": content, "attachments": attachments})
         self.history.append(ChatMessage(
             role="user",
             content=content,

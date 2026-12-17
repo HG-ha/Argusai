@@ -8,7 +8,7 @@ import json
 import logging
 import re
 import time
-from typing import Any
+from typing import Any, Iterable
 
 from .attachments import *
 from .messages import *
@@ -132,47 +132,72 @@ def estimate_context_size_from_mapping(payload: dict[str, Any] | None) -> tuple[
     )
 
 
+def _encoded_content_bytes(content: str) -> int:
+    """Cost of the string inside the request JSON, excluding its two quotes."""
+    return _utf8_size(json.dumps(content, ensure_ascii=False)) - 2
+
+
+def _latest_batch_start(messages: list[dict[str, Any]], indices: list[int]) -> int:
+    """Keep all siblings of the last result together, even beyond keep_last."""
+    if not indices:
+        return len(messages)
+    start = indices[-1]
+    while start and messages[start - 1].get("role") == "tool":
+        start -= 1
+    if start and messages[start - 1].get("role") == "assistant":
+        return start
+    # No calling assistant in a partial transcript. Protect the last result.
+    return indices[-1]
+
+
 class SessionBudgetMixin:
-    def _summarise_elided_tool_result(self, content: str) -> str:
-        """Turn a (possibly already-truncated) tool JSON string into a
-        one-line summary suitable for an elided slot.
-        """
-        original_len = len(content)
+    def _tool_result_hint(self, content: str, *, flag: str) -> dict[str, Any]:
+        """Bound metadata by dropping fields, never by slicing encoded JSON."""
+        hint: dict[str, Any] = {flag: True, "_orig_bytes": _utf8_size(content)}
         try:
             obj = json.loads(content)
         except Exception:
-            obj = None
+            return hint
         if isinstance(obj, dict):
-            # Pull the few keys the model usually needs to know "what
-            # this call achieved" without seeing the payload.
-            hint: dict[str, Any] = {"_elided": True, "_orig_bytes": original_len}
+            cap = self._tool_result_summary_cap()
             for k in (
-                "ok", "error", "status", "count", "total", "id", "name", "url",
-                "target_url", "kind", "case_id", "artifact_ref", "artifact_refs",
-                "artifact_title", "evidence_ref", "interaction_ref", "interaction_refs",
-                "finding_uid", "job_id", "oracle_id", "task_id",
+                "ok", "case_id", "artifact_ref", "evidence_ref", "interaction_ref",
+                "error", "status", "count", "total", "id", "name", "url", "target_url",
+                "kind", "artifact_refs", "artifact_title", "interaction_refs", "finding_uid",
+                "job_id", "oracle_id", "task_id",
             ):
                 if k in obj:
                     v = obj[k]
                     if isinstance(v, str) and len(v) > 80:
                         v = v[:80] + "..."
                     hint[k] = v
-            try:
-                s = json.dumps(hint, ensure_ascii=False, default=str)
-            except Exception:
-                s = json.dumps({"_elided": True, "_orig_bytes": original_len})
-        else:
-            s = json.dumps({"_elided": True, "_orig_bytes": original_len})
-        summary_cap = self._tool_result_summary_cap()
-        if summary_cap > 0 and len(s) > summary_cap:
-            s = s[: summary_cap - 3] + '..."'
-        return s
+                    if cap > 0 and len(json.dumps(hint, ensure_ascii=False)) > cap:
+                        del hint[k]
+        return hint
+
+    def _elide_tool_results(
+        self, messages: list[dict[str, Any]], indices: Iterable[int], *, needed: int | None = None,
+    ) -> int:
+        """Replace only older results, oldest first, without mutating shared dicts."""
+        saved = 0
+        for i in indices:
+            if needed is not None and saved >= needed:
+                break
+            content = messages[i].get("content")
+            if not isinstance(content, str) or content.startswith('{"_elided"'):
+                continue
+            hint = self._tool_result_hint(content, flag="_elided")
+            summary = json.dumps(hint, ensure_ascii=False)
+            delta = _encoded_content_bytes(content) - _encoded_content_bytes(summary)
+            if delta > 0:
+                messages[i] = {**messages[i], "content": summary}
+                saved += delta
+        return saved
 
 
     def _compact_old_tool_results_in_place(self, messages: list[dict[str, Any]]) -> int:
-        """Elide tool-result content for all but the last
-        the configured keep-last window of tool messages. Returns the number of
-        bytes saved (approximate, before vs after).
+        """Elide old results outside the keep-last window and the latest batch.
+        Returns the number of request bytes saved.
 
         Replaces dicts at the list slot rather than mutating in-place,
         so callers that did ``list(messages)`` see their copy untouched
@@ -201,33 +226,10 @@ class SessionBudgetMixin:
         total, _, _ = self._prompt_size_bytes(messages)
         if total <= trigger_bytes:
             return 0
-        # Everything except the tail gets compacted.
-        to_compact = tool_idx[: -keep_last]
-        saved = 0
-        elided = 0
-        for i in to_compact:
-            m = messages[i]
-            content = m.get("content")
-            if not isinstance(content, str):
-                continue
-            # Already elided? Skip — its size won't be reduced further.
-            if content.startswith('{"_elided"'):
-                continue
-            new_content = self._summarise_elided_tool_result(content)
-            if len(new_content) >= len(content):
-                continue
-            saved += len(content) - len(new_content)
-            # Replace the dict at this slot with a fresh shallow copy that
-            # has the elided content. The original dict is unchanged so
-            # other lists (e.g. ``decision_messages = list(messages) + …``)
-            # that hold a reference to the same dict still see the full
-            # content. Only THIS path-into-the-LLM sees the elided form.
-            replacement = dict(m)
-            replacement["content"] = new_content
-            messages[i] = replacement
-            elided += 1
+        start = _latest_batch_start(messages, tool_idx)
+        saved = self._elide_tool_results(messages, (i for i in tool_idx[:-keep_last] if i < start))
         if saved:
-            log.info("AI call: elided %d old tool results, saved ~%d bytes", elided, saved)
+            log.info("AI call: compacted old tool results, saved %d bytes", saved)
         return saved
 
 
@@ -268,30 +270,39 @@ class SessionBudgetMixin:
         return msg_bytes + tool_bytes, msg_bytes, tool_bytes
 
 
+    @classmethod
+    def _native_context_window(cls, endpoints: Iterable[Any], selection: dict[str, str] | None) -> int:
+        """Resolve a live or stored conversation's model without selecting a new one."""
+        from argusai.core.ai_model_limits import resolve_endpoint_model_limits
+
+        enabled = [ep for ep in endpoints if getattr(ep, "enabled", True)]
+        if not enabled:
+            return 0
+        if selection and selection.get("endpoint_key") and selection.get("model"):
+            for ep in enabled:
+                if cls.native_endpoint_key(ep) == selection["endpoint_key"]:
+                    return resolve_endpoint_model_limits(ep, selection["model"])[0]
+            return 0
+        primary = max(enabled, key=lambda ep: int(getattr(ep, "priority", 0) or 0))
+        return resolve_endpoint_model_limits(primary)[0]
+
     def _context_window_tokens(self) -> int:
-        api = getattr(self.registry, "api", None)
+        api = getattr(getattr(self, "registry", None), "api", None)
+        selection = getattr(self, "native_model_selection", None)
         try:
             settings = api.settings_mgr.get() if api is not None else None
-            endpoints = list(getattr(settings, "ai_endpoints", []) or [])
-            endpoints = [ep for ep in endpoints if getattr(ep, "enabled", True)]
-            if endpoints:
-                endpoints.sort(key=lambda ep: int(getattr(ep, "priority", 0) or 0), reverse=True)
-                from argusai.core.ai_model_limits import resolve_endpoint_model_limits
-
-                value = int(resolve_endpoint_model_limits(endpoints[0])[0] or 0)
-                if value > 0:
-                    return value
+            value = self._native_context_window(getattr(settings, "ai_endpoints", None) or [], selection)
+            if value > 0:
+                return value
         except Exception:
             pass
         try:
-            endpoints_fn = getattr(self.ai, "endpoints", None)
-            endpoints = endpoints_fn() if callable(endpoints_fn) else []
-            if endpoints:
-                from argusai.core.ai_model_limits import resolve_endpoint_model_limits
-
-                value = int(resolve_endpoint_model_limits(endpoints[0])[0] or 0)
-                if value > 0:
-                    return value
+            endpoints = getattr(self.ai, "endpoints", None)
+            if callable(endpoints):
+                endpoints = endpoints()
+            value = self._native_context_window(endpoints or [], selection)
+            if value > 0:
+                return value
         except Exception:
             pass
         try:
@@ -311,25 +322,49 @@ class SessionBudgetMixin:
         return max(4096, int(self._context_window_tokens() * 0.70 * 4))
 
 
-    def _compact_all_tool_results_for_budget(self, messages: list[dict[str, Any]]) -> int:
+    def _tool_result_preview(self, content: str, limit: int) -> str:
+        """Fit a marked head/tail preview including both layers of JSON escaping."""
+        hint = self._tool_result_hint(content, flag="_truncated")
+        # Leave room for the actual observation, even with many metadata fields.
+        while len(hint) > 2 and _encoded_content_bytes(json.dumps(hint, ensure_ascii=False)) > limit // 2:
+            hint.popitem()
+        low, high = 0, min(len(content), limit)
+        best = content
+        while low <= high:
+            n = (low + high) // 2
+            head = (n + 1) // 2
+            excerpt = content[:head] + "\n…\n" + content[len(content) - (n - head):]
+            candidate = json.dumps({**hint, "preview": excerpt}, ensure_ascii=False)
+            if _encoded_content_bytes(candidate) <= limit:
+                best = candidate
+                low = n + 1
+            else:
+                high = n - 1
+        return best
+
+    def _fit_latest_tool_results(
+        self, messages: list[dict[str, Any]], excess: int,
+    ) -> int:
+        """Keep small results whole and share remaining bytes among large siblings."""
+        indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+        start = _latest_batch_start(messages, indices)
+        sizes = sorted(
+            (_encoded_content_bytes(messages[i]["content"]), i)
+            for i in indices if i >= start and isinstance(messages[i].get("content"), str)
+        )
+        remaining = sum(size for size, _ in sizes) - excess
         saved = 0
-        elided = 0
-        for i, m in enumerate(messages):
-            if m.get("role") != "tool":
-                continue
-            content = m.get("content")
-            if not isinstance(content, str) or content.startswith('{"_elided"'):
-                continue
-            new_content = self._summarise_elided_tool_result(content)
-            if len(new_content) >= len(content):
-                continue
-            replacement = dict(m)
-            replacement["content"] = new_content
-            messages[i] = replacement
-            saved += len(content) - len(new_content)
-            elided += 1
-        if saved:
-            _assistant_debug_log(f"assistant.context_budget_compact_all elided={elided} saved_bytes={saved}")
+        for pos, (size, i) in enumerate(sizes):
+            # If the fixed prefix alone exhausts the estimate, keep a minimal
+            # observation and let the existing over-budget diagnostic fire.
+            limit = max(256, remaining // (len(sizes) - pos))
+            if size > limit:
+                preview = self._tool_result_preview(messages[i]["content"], limit)
+                messages[i] = {**messages[i], "content": preview}
+                kept = _encoded_content_bytes(preview)
+                saved += size - kept
+                size = kept
+            remaining -= size
         return saved
 
 
@@ -343,7 +378,9 @@ class SessionBudgetMixin:
         chunks: list[tuple[int, int]] = []
         start: int | None = None
         for i in range(1, len(messages)):
-            if messages[i].get("role") == "user":
+            # Internal continuation prompts and visual tool attachments also
+            # use role=user on the wire. They belong to the preceding turn.
+            if messages[i].get("role") == "user" and not messages[i].get("_in_turn"):
                 if start is not None:
                     chunks.append((start, i))
                 start = i
@@ -356,6 +393,19 @@ class SessionBudgetMixin:
 
     def _drop_range_in_place(self, messages: list[dict[str, Any]], start: int, end: int) -> None:
         del messages[start:end]
+
+    def _older_tool_rounds(self, messages: list[dict[str, Any]], start: int) -> Iterable[tuple[int, int]]:
+        """Yield complete assistant/result groups except the newest one."""
+        previous = None
+        for i in range(start, len(messages) - 1):
+            if messages[i].get("role") != "assistant" or messages[i + 1].get("role") != "tool":
+                continue
+            if previous is not None:
+                yield previous
+            end = i + 2
+            while end < len(messages) and messages[end].get("role") == "tool":
+                end += 1
+            previous = (i, end)
 
     # -- Session-level auto-compact (Loom22 §12.6) ----------------------------
     #
@@ -397,7 +447,7 @@ class SessionBudgetMixin:
             if role == "user":
                 # Skip our own injected continuation/budget nudges and an
                 # already-prepended digest — they carry no original intent.
-                if text and not text.startswith(self._DIGEST_BEGIN):
+                if text and not m.get("_in_turn") and not text.startswith(self._DIGEST_BEGIN):
                     try:
                         from .engagement import is_greenlight_seed_text
 
@@ -451,8 +501,10 @@ class SessionBudgetMixin:
         refs: dict[str, None],
         *,
         cap: int = 3500,
+        map_snippet: str | None = None,
     ) -> str:
-        map_snippet = self._target_map_compaction_snippet()
+        if map_snippet is None:
+            map_snippet = self._target_map_compaction_snippet()
         if not (goals or conclusions or refs or map_snippet):
             return ""
         lines = [self._DIGEST_BEGIN]
@@ -491,6 +543,46 @@ class SessionBudgetMixin:
                 return
 
 
+    def _digest_to_budget(
+        self, messages: list[dict[str, Any]], excess: int, *, include_rounds: bool,
+    ) -> tuple[int, int, bool]:
+        """Drop complete old turns first, then (only at the hard limit) old
+        call/result groups inside the active turn. Budget the digest itself
+        before deciding that the newest results must be truncated.
+        """
+        if excess <= 0:
+            return 0, 0, False
+        chunks = self._conversation_chunk_ranges(messages)
+        if not chunks:
+            return 0, 0, False
+        rounds = self._older_tool_rounds(messages, chunks[-1][0]) if include_rounds else ()
+        goals: list[str] = []
+        conclusions: list[str] = []
+        refs: dict[str, None] = {}
+        dropped: list[tuple[int, int]] = []
+        digest = ""
+        map_snippet = None
+        for start, end in itertools.chain(chunks[:-1], rounds):
+            self._collect_chunk_digest(messages, start, end, goals, conclusions, refs)
+            dropped.append((start, end))
+            excess -= self._prompt_size_bytes(messages[start:end])[0]
+            if excess <= 0:
+                if map_snippet is None:
+                    map_snippet = self._target_map_compaction_snippet()
+                digest = self._format_context_digest(goals, conclusions, refs, map_snippet=map_snippet)
+                if excess + _encoded_content_bytes(digest) <= 0:
+                    break
+        if not dropped:
+            return 0, 0, False
+        if excess > 0:
+            digest = self._format_context_digest(goals, conclusions, refs)
+        for start, end in reversed(dropped):
+            self._drop_range_in_place(messages, start, end)
+        if digest:
+            self._prepend_context_digest_in_place(messages, digest)
+        turns = min(len(dropped), len(chunks) - 1)
+        return turns, len(dropped) - turns, bool(digest)
+
     def _proactive_auto_compact_in_place(
         self,
         messages: list[dict[str, Any]],
@@ -516,23 +608,9 @@ class SessionBudgetMixin:
             return
 
         before = total
-        digest_goals: list[str] = []
-        digest_conclusions: list[str] = []
-        digest_refs: dict[str, None] = {}
-        dropped = 0
-        while total > soft_budget:
-            chunks = self._conversation_chunk_ranges(messages)
-            if len(chunks) <= 1:
-                break
-            start, end = chunks[0]
-            self._collect_chunk_digest(messages, start, end, digest_goals, digest_conclusions, digest_refs)
-            self._drop_range_in_place(messages, start, end)
-            dropped += 1
-            total, _, _ = self._prompt_size_bytes(messages, tools)
+        dropped, _, _ = self._digest_to_budget(messages, total - soft_budget, include_rounds=False)
         if dropped:
-            digest = self._format_context_digest(digest_goals, digest_conclusions, digest_refs)
-            if digest:
-                self._prepend_context_digest_in_place(messages, digest)
+            total, _, _ = self._prompt_size_bytes(messages, tools)
             _assistant_debug_log(
                 f"[agent-debug] event=auto_compact before_bytes={before} after_bytes={total} "
                 f"soft_budget={soft_budget} dropped_chunks={dropped} ratio={ratio}"
@@ -546,35 +624,20 @@ class SessionBudgetMixin:
             return
 
         before = total
-        self._compact_all_tool_results_for_budget(messages)
-        total, _, _ = self._prompt_size_bytes(messages, tools)
+        # A single byte over budget used to erase every observation, including
+        # the results the model has never seen. Spend older results first.
+        indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+        start = _latest_batch_start(messages, indices)
+        total -= self._elide_tool_results(messages, (i for i in indices if i < start), needed=total - budget)
 
-        dropped_chunks = 0
-        digest_attached = False
-        # Loom22 §12.6: summarise the turns we're about to drop instead of
-        # losing them outright. Accumulate across every chunk dropped in this
-        # pass, then prepend one digest to the first surviving message.
-        digest_goals: list[str] = []
-        digest_conclusions: list[str] = []
-        digest_refs: dict[str, None] = {}
-        while total > budget:
-            chunks = self._conversation_chunk_ranges(messages)
-            # Keep the active/latest chunk. If only one chunk remains, there is
-            # no old conversation left that can be safely removed.
-            if len(chunks) <= 1:
-                break
-            start, end = chunks[0]
-            self._collect_chunk_digest(messages, start, end, digest_goals, digest_conclusions, digest_refs)
-            self._drop_range_in_place(messages, start, end)
-            dropped_chunks += 1
+        dropped_chunks, dropped_rounds, digest_attached = self._digest_to_budget(
+            messages, total - budget, include_rounds=True,
+        )
+        if dropped_chunks or dropped_rounds:
             total, _, _ = self._prompt_size_bytes(messages, tools)
 
-        if dropped_chunks:
-            digest = self._format_context_digest(digest_goals, digest_conclusions, digest_refs)
-            if digest:
-                self._prepend_context_digest_in_place(messages, digest)
-                digest_attached = True
-                total, _, _ = self._prompt_size_bytes(messages, tools)
+        if total > budget:
+            total -= self._fit_latest_tool_results(messages, total - budget)
 
         # Loom22 §12.5: never truncate the stable system/kernel prefix. If still
         # over budget after digest-drop of old conversation chunks, keep the
@@ -584,14 +647,15 @@ class SessionBudgetMixin:
             _assistant_debug_log(
                 "assistant.context_budget_still_over "
                 f"before_bytes={before} after_bytes={total} budget_bytes={budget} "
-                f"messages={len(messages)} dropped_chunks={dropped_chunks} "
+                f"messages={len(messages)} dropped_chunks={dropped_chunks} dropped_rounds={dropped_rounds} "
                 f"digest_attached={digest_attached} system_truncated=false"
             )
         else:
             _assistant_debug_log(
                 "assistant.context_budget_enforced "
                 f"before_bytes={before} after_bytes={total} budget_bytes={budget} "
-                f"dropped_chunks={dropped_chunks} auto_compact={int(digest_attached)}"
+                f"dropped_chunks={dropped_chunks} dropped_rounds={dropped_rounds} "
+                f"auto_compact={int(digest_attached)}"
             )
 
 
@@ -602,15 +666,18 @@ class SessionBudgetMixin:
         on_delta: Callable[[str], Awaitable[None] | None] | None = None,
         thinking_enabled: bool | None = None,
     ) -> dict[str, Any]:
-        # Compact old tool results before measuring / sending. This
-        # mutates ``messages`` in place — that's fine because each
-        # ``_call_ai`` invocation gets a freshly-built list from the
-        # agent loop, and history is the canonical store, not this list.
+        # The loop reuses its working transcript across rounds and approvals.
+        # Keep previews, digests and adjacency repairs local to this request.
+        messages = list(messages)
         self._patch_message_tool_adjacency_in_place(messages)
         self._compact_old_tool_results_in_place(messages)
         self._proactive_auto_compact_in_place(messages, tools)
         self._enforce_prompt_budget_in_place(messages, tools)
         self._patch_message_tool_adjacency_in_place(messages)
+        for i, msg in enumerate(messages):
+            if "_in_turn" in msg:
+                messages[i] = dict(msg)
+                del messages[i]["_in_turn"]
         # Stamp session thinking intensity onto every cached provider so
         # failover endpoints created mid-turn inherit the same effort.
         try:

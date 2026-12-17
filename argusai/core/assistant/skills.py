@@ -533,7 +533,6 @@ ALWAYS_LOADED_WEB_TOOLS: tuple[str, ...] = (
     "github_search",
 )
 ALWAYS_LOADED_PROJECT_TOOLS: tuple[str, ...] = (
-    "codebase_search",
     "codebase_read",
     "codebase_tree",
     "codebase_run_shell_snippet",
@@ -3315,17 +3314,16 @@ def _select_tool_names(page: str, message: str, *, allow_web_search: bool = Fals
 
 
 def apply_project_workspace_tools(session: Any, names: list[str]) -> list[str]:
-    """Attach codebase schemas when this conversation is bound to a local project."""
+    """Add only the project core. Further file tools follow normal discovery."""
     binding = getattr(session, "runtime_binding", None)
     if str(getattr(binding, "workspace_mode", "") or "") != "project":
         return names
     if not str(getattr(binding, "project_dir", "") or "").strip():
         return names
     registry = getattr(session, "registry", None)
-    extra = TOOL_GROUPS.get("codebase", [])
     known = set(names)
     out = list(names)
-    for name in extra:
+    for name in ALWAYS_LOADED_PROJECT_TOOLS:
         if name in known:
             continue
         if registry is not None and getattr(registry, "get", None) is not None and registry.get(name) is None:
@@ -3521,7 +3519,7 @@ def _build_system_prompt(
         "`mindmap` or mermaid `mindmap` block as a zoomable diagram — use one when a hierarchy, "
         "attack/call/auth chain, or decision tree is clearer than a list. Keep node labels short; "
         "other mermaid diagram types stay as code. Tabular rows still go to `show_data_table`.",
-        "- Every visible message MUST carry new information (a learned fact, decision, required question, or final answer). Pure filler (\"好问题\", \"让我先看看…\", \"now I'll check…\", \"let me read…\") is forbidden — call tools directly.",
+        "- Every visible message MUST carry new information (a learned fact, decision, required question, or final answer). Skip filler like \"好问题\", \"让我先看看…\", \"让我把…\", \"I'll first…\", \"now I'll check…\" or \"let me read…\".",
         "- A one-sentence preface BEFORE a tool call is allowed ONLY for (a) risky/user-visible actions needing justification, (b) long operations (>10s), or (c) a changed plan.",
         "- Between two consecutive tool calls within the same turn, write NOTHING unless one of the three exceptions above applies. Silent tool chaining is the default; chained \"过场白\" sentences are a defect, not politeness.",
         "- After a meaningful tool result that changes the plan, confirms progress, or unblocks the next step, write a SHORT status (one or two sentences) — but only when it actually carries new information. Never produce a status line that just restates what you already said or what the tool obviously did.",
