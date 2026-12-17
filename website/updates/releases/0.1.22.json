@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "version": "0.1.22",
+  "published_at": "2026-12-17T09:17:58Z",
+  "release_url": "https://github.com/HG-ha/Argusai/releases/tag/v0.1.22",
+  "notes": "# ArgusAI v0.1.22\n\n- 优化对话上下文保留与自动压缩：普通会话与项目会话在实时对话及历史恢复时均按所选模型上下文窗口计算预算，自动压缩更早轮次并在内部续轮间保留最新观察结果，同时不改写原始工作记录。\n- 修复左侧「浏览器」实时面板偶发丢失 Agent 浏览器的问题：托管浏览器在工具调用间保留最近有效停泊页、缩略图抓取加入单标签超时保护与缓存降级、附着浏览器切换改为原子替换、多 Hub 交互操作按 `hub_id` 精确路由，前端轮询改用串行防重叠与短暂空状态抗抖动。\n- 重构 Agent 对话长历史渲染为 QQ 式双向自动滑动窗口：移除手动「加载更早 / 展开全部」按钮，滚动近边自动双向加载并裁剪超限 DOM，配合像素锚点保位防跳动；上翻查阅历史期间新消息到达不再自动收起或抢滚动条，右下角浮出「↓ N 条新消息 / 回到底部」胶囊，并对历史气泡启用 `content-visibility` 渲染隔离。\n- 优化工作台与目标图谱界面布局：配对沙盒工作台与 AI 对话之间新增可持久化拖动分栏条，升级沙盒内部分栏抓手与自适应夹紧，并将自由浮窗的缩放热区外置到圆角边框外（静置清爽无凸起侧标、悬停亮边轨）；目标资产与关系图谱重构为双层顶栏，右上角关闭按钮在任意窗口宽度下均固定不乱跑。",
+  "assets": {
+    "win-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.22/ArgusAI-0.1.22-win-x64-setup.exe",
+      "sha256": "ba96dd3ce6a924a86d131e37cb4df64194ca0408ab09f4a05c5204b826249812",
+      "size": 90374181
+    },
+    "win-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.22/ArgusAI-0.1.22-win-arm64-setup.exe",
+      "sha256": "365f2eff68b0f73845757f83c2ec4867dee7af7029577274f80a16841c751d77",
+      "size": 78928196
+    },
+    "linux-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.22/ArgusAI-0.1.22-linux-x64.tar.gz",
+      "sha256": "a4485042af285ddebf0369d255eded2974d8f43667e1e3356a50f4d385d969e1",
+      "size": 133922837
+    },
+    "linux-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.22/ArgusAI-0.1.22-linux-arm64.tar.gz",
+      "sha256": "bfa1e6e7b875a2c12431532787a57440d9ff59c3b501de1c3e3a6a545b76fa06",
+      "size": 125213690
+    },
+    "macos-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.22/ArgusAI-0.1.22-macos-arm64.dmg",
+      "sha256": "4cf1510648eabd4136f2b5768e9651de44055f81fafc39808af882043010ec5b",
+      "size": 122721995
+    }
+  },
+  "shell_assets": {
+    "win-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.22/ArgusAI-0.1.22-shell-win-x64.zip",
+      "sha256": "253c723a0aa1b067f585a4b6e5acc96b72b63efed8bdbb22d5383ddc5a7ea825",
+      "size": 99080792
+    },
+    "win-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.22/ArgusAI-0.1.22-shell-win-arm64.zip",
+      "sha256": "66d964b1a2e3a354c13a3263bdcdd351d46ba6faa25a74030b168c147482f5d2",
+      "size": 86912370
+    },
+    "linux-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.22/ArgusAI-0.1.22-shell-linux-x64.tar.gz",
+      "sha256": "77b104a8c675e50d1beb86339bbcdcd7611f647f1ecf2c83690171ebbd00905c",
+      "size": 150467598
+    },
+    "linux-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.22/ArgusAI-0.1.22-shell-linux-arm64.tar.gz",
+      "sha256": "a5604790b88742ea7c29c56b1e20ef9b2f9bef0b34e449b933055af7eff69fe2",
+      "size": 138787813
+    },
+    "macos-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.22/ArgusAI-0.1.22-shell-macos-arm64.tar.gz",
+      "sha256": "69198e77f40075750967875e259635257ac7c1c1d9c97bcc5c5af8f077c27804",
+      "size": 96459187
+    }
+  }
+}
