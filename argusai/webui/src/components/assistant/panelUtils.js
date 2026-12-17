@@ -1,6 +1,8 @@
 export const RENDER_WINDOW_SIZE = 60
 export const RENDER_WINDOW_TRIGGER = 80
-export const RENDER_WINDOW_STEP = 60
+export const RENDER_WINDOW_STEP = 40
+export const RENDER_WINDOW_MAX = 110
+export const RENDER_EDGE_PREFETCH_PX = 320
 
 // UI-only provenance. Keep scheduler prompts out of the visible chat and use
 // the pre-run history position so even a very fast reply follows its wake-up.

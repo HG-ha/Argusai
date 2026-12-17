@@ -121,7 +121,9 @@ function makeTab(sessionId, opts = {}) {
     // Message stream
     messages: [],
     renderWindowStart: 0,
+    renderWindowEnd: null,
     showAllMessages: false,
+    unseenWhileReading: 0,
     // Run state
     sending: false,
     activeStreamMessage: false,

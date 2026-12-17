@@ -20,7 +20,7 @@ import TokenUsageDetail from './assistant/TokenUsageDetail.vue'
 import WorkbenchModal from './workbench/WorkbenchModal.vue'
 import MacosPermissions from './settings/MacosPermissions.vue'
 import SandboxContextMenu from './SandboxContextMenu.vue'
-import { ATTACHMENT_ACCEPT_MIMES, ATTACHMENT_AUDIO_ACCEPT_MIMES, ATTACHMENT_FILE_MAX_BYTES, ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_COUNT, ATTACHMENT_TEXT_MAX_BYTES, ATTACHMENT_VIDEO_ACCEPT_MIMES, ATTACHMENT_VIDEO_MAX_BYTES, INPUT_PATH_TOKEN_RE, RENDER_WINDOW_SIZE, RENDER_WINDOW_STEP, RENDER_WINDOW_TRIGGER, bytesToBase64, fileNameExt, formatVoiceMs, formatVoiceSecondsLabel, humanSize, isAudioFile, isImageFile, isTextLikeFile, isVideoFile, looksLikeInputPath, normalizeAudioMime, normalizeVideoMime, pathDisplayName, trimPathToken, voiceBubbleWidth } from './assistant/panelUtils.js'
+import { ATTACHMENT_ACCEPT_MIMES, ATTACHMENT_AUDIO_ACCEPT_MIMES, ATTACHMENT_FILE_MAX_BYTES, ATTACHMENT_MAX_BYTES, ATTACHMENT_MAX_COUNT, ATTACHMENT_TEXT_MAX_BYTES, ATTACHMENT_VIDEO_ACCEPT_MIMES, ATTACHMENT_VIDEO_MAX_BYTES, INPUT_PATH_TOKEN_RE, RENDER_EDGE_PREFETCH_PX, RENDER_WINDOW_MAX, RENDER_WINDOW_SIZE, RENDER_WINDOW_STEP, RENDER_WINDOW_TRIGGER, bytesToBase64, fileNameExt, formatVoiceMs, formatVoiceSecondsLabel, humanSize, isAudioFile, isImageFile, isTextLikeFile, isVideoFile, looksLikeInputPath, normalizeAudioMime, normalizeVideoMime, pathDisplayName, trimPathToken, voiceBubbleWidth } from './assistant/panelUtils.js'
 import MarkdownText from './assistant/MarkdownText.vue'
 import {
   deriveSelectionReferenceFromContent,
@@ -187,7 +187,9 @@ void _anyTabRunningRef
 const sessionId = computed(() => activeTab.value?.sessionId || '')
 const messages = makeTabRef('messages', [])
 const renderWindowStart = makeTabRef('renderWindowStart', 0)
+const renderWindowEnd = makeTabRef('renderWindowEnd', null)
 const showAllMessages = makeTabRef('showAllMessages', false)
+const unseenWhileReading = makeTabRef('unseenWhileReading', 0)
 const input = makeTabRef('inputDraft', '')
 const queuedInputs = makeTabRef('queuedInputs', [])
 const pendingAttachments = makeTabRef('pendingAttachments', [])
@@ -1653,9 +1655,14 @@ function addMsg(role, text, toolCalls, options, blocks, toolTrace, attachments, 
     ...restExtra,
   })
   tab.messages = list
-  adjustRenderWindowAfterAppendTab(tab)
+  if (role === 'user') {
+    tab.renderWindowEnd = null
+    tab.unseenWhileReading = 0
+    tab.autoFollowScroll = true
+  }
+  adjustRenderWindowAfterAppendTab(tab, { role })
   if (tab === activeTab.value) {
-    scrollBottom({ force: role === 'user' || autoFollowScroll.value })
+    scrollBottom({ force: role === 'user' || (autoFollowScroll.value && renderWindowEnd.value == null) })
   } else {
     tab.badge.unread = (tab.badge.unread || 0) + 1
     recomputeBadge(tab)
@@ -1914,51 +1921,227 @@ function formatToolElapsed(startedAt, now, limitSeconds) {
   return elapsed
 }
 
-function adjustRenderWindowAfterAppendTab(tab) {
+let suppressWindowScroll = false
+let scrollWindowRaf = 0
+
+function resetRenderWindowForTail(tab) {
   if (!tab) return
-  if (tab.showAllMessages) {
-    tab.renderWindowStart = 0
+  const len = Array.isArray(tab.messages) ? tab.messages.length : 0
+  tab.showAllMessages = false
+  tab.renderWindowEnd = null
+  tab.unseenWhileReading = 0
+  tab.renderWindowStart = len > RENDER_WINDOW_TRIGGER ? Math.max(0, len - RENDER_WINDOW_SIZE) : 0
+}
+
+function adjustRenderWindowAfterAppendTab(tab, { role = '' } = {}) {
+  if (!tab) return
+  const len = Array.isArray(tab.messages) ? tab.messages.length : 0
+  if (len <= RENDER_WINDOW_TRIGGER) {
+    if (tab.renderWindowEnd != null) tab.renderWindowEnd = null
+    if (tab.renderWindowStart > 0) tab.renderWindowStart = 0
     return
   }
-  const len = tab.messages.length
-  if (len <= RENDER_WINDOW_TRIGGER) {
+  const followingTail = tab.autoFollowScroll !== false && tab.renderWindowEnd == null
+  if (!followingTail && role !== 'user') {
+    // User is actively reading older history: NEVER collapse their expanded
+    // view or jump them back down. Track unseen count for the floating pill
+    // and cap tail DOM growth if the open slice would otherwise grow huge.
+    tab.unseenWhileReading = Number(tab.unseenWhileReading || 0) + 1
+    if (tab.renderWindowEnd == null && (len - tab.renderWindowStart) > (RENDER_WINDOW_MAX + RENDER_WINDOW_STEP)) {
+      tab.renderWindowEnd = Math.min(len, tab.renderWindowStart + RENDER_WINDOW_MAX)
+    }
+    return
+  }
+  if (tab.showAllMessages) {
     tab.renderWindowStart = 0
+    tab.renderWindowEnd = null
     return
   }
   const desired = Math.max(0, len - RENDER_WINDOW_SIZE)
   if (desired > tab.renderWindowStart) {
     tab.renderWindowStart = desired
   }
+  tab.renderWindowEnd = null
+}
+
+function captureVisibleScrollAnchor(nextStart, nextEnd) {
+  const el = msgContainer.value
+  if (!el) return null
+  const containerRect = el.getBoundingClientRect()
+  const nodes = el.querySelectorAll('.msg[data-msg-uid]')
+  const all = messages.value
+  const allowedUids = new Set()
+  const s = Math.max(0, Number(nextStart) || 0)
+  const e = nextEnd == null ? all.length : Math.min(all.length, Math.max(s, Number(nextEnd) || 0))
+  for (let idx = s; idx < e; idx += 1) {
+    const uid = all[idx]?._uid
+    if (uid != null) allowedUids.add(String(uid))
+  }
+  let fallback = null
+  for (const node of nodes) {
+    const uid = node.getAttribute('data-msg-uid')
+    if (!uid || !allowedUids.has(uid)) continue
+    const rect = node.getBoundingClientRect()
+    if (!fallback) fallback = { uid, offsetTop: rect.top - containerRect.top }
+    if (rect.bottom > containerRect.top + 8) {
+      return {
+        uid,
+        offsetTop: rect.top - containerRect.top,
+        prevScrollHeight: el.scrollHeight,
+        prevScrollTop: el.scrollTop,
+      }
+    }
+  }
+  if (fallback) {
+    return {
+      ...fallback,
+      prevScrollHeight: el.scrollHeight,
+      prevScrollTop: el.scrollTop,
+    }
+  }
+  return {
+    uid: '',
+    offsetTop: 0,
+    prevScrollHeight: el.scrollHeight,
+    prevScrollTop: el.scrollTop,
+  }
+}
+
+function applyRenderWindowWithAnchor(nextStart, nextEnd) {
+  const el = msgContainer.value
+  const anchor = captureVisibleScrollAnchor(nextStart, nextEnd)
+  suppressWindowScroll = true
+  renderWindowStart.value = nextStart
+  renderWindowEnd.value = nextEnd
+  if (nextEnd == null && isNearBottom(80)) {
+    unseenWhileReading.value = 0
+  }
+  nextTick(() => {
+    const container = msgContainer.value || el
+    if (container && anchor) {
+      let restored = false
+      if (anchor.uid) {
+        const target = container.querySelector(`.msg[data-msg-uid="${anchor.uid}"]`)
+        if (target) {
+          const delta = (target.getBoundingClientRect().top - container.getBoundingClientRect().top) - anchor.offsetTop
+          if (Math.abs(delta) > 0.5) {
+            container.scrollTop += delta
+          }
+          restored = true
+        }
+      }
+      if (!restored) {
+        const dh = container.scrollHeight - anchor.prevScrollHeight
+        if (Math.abs(dh) > 0.5) {
+          container.scrollTop = Math.max(0, anchor.prevScrollTop + dh)
+        }
+      }
+    }
+    requestAnimationFrame(() => {
+      suppressWindowScroll = false
+      // If user dragged the scrollbar thumb all the way to the edge and more
+      // history still sits beyond the prefetched slice, keep sliding smoothly.
+      const c = msgContainer.value
+      if (!c) return
+      if (c.scrollTop < 48 && hiddenEarlierCount.value > 0 && !autoFollowScroll.value) {
+        loadEarlierMessages()
+      }
+    })
+  })
+}
+
+function ensureScrollableTailWindow() {
+  nextTick(() => {
+    const el = msgContainer.value
+    if (!el || hiddenEarlierCount.value <= 0) return
+    // If most tail messages are compact/folded so the viewport isn't even
+    // scrollable yet, pull earlier messages automatically so scrolling up works.
+    if (el.scrollHeight <= el.clientHeight + 120) {
+      const nextStart = Math.max(0, renderWindowStart.value - RENDER_WINDOW_STEP)
+      if (nextStart < renderWindowStart.value) {
+        renderWindowStart.value = nextStart
+        if (autoFollowScroll.value) scrollToBottomNow()
+        ensureScrollableTailWindow()
+      }
+    }
+  })
 }
 
 function loadEarlierMessages() {
-  if (renderWindowStart.value <= 0) return
-  renderWindowStart.value = Math.max(0, renderWindowStart.value - RENDER_WINDOW_STEP)
+  const total = messages.value.length
+  if (renderWindowStart.value <= 0 || total === 0) return
+  autoFollowScroll.value = false
+  showAllMessages.value = false
+  const curEnd = renderWindowEnd.value == null ? total : Math.min(total, renderWindowEnd.value)
+  const nextStart = Math.max(0, renderWindowStart.value - RENDER_WINDOW_STEP)
+  let nextEnd = renderWindowEnd.value
+  // Dynamically fold messages far below the viewport so DOM count stays bounded
+  // even when scrolling up through hundreds of turns.
+  if (curEnd - nextStart > RENDER_WINDOW_MAX) {
+    nextEnd = Math.min(total, nextStart + RENDER_WINDOW_MAX)
+    if (nextEnd >= total) nextEnd = null
+  }
+  applyRenderWindowWithAnchor(nextStart, nextEnd)
 }
 
-function showAllEarlierMessages() {
-  showAllMessages.value = true
-  renderWindowStart.value = 0
+function loadLaterMessages() {
+  const total = messages.value.length
+  if (renderWindowEnd.value == null || total === 0) return
+  const nextEndRaw = Math.min(total, renderWindowEnd.value + RENDER_WINDOW_STEP)
+  const nextEnd = nextEndRaw >= total ? null : nextEndRaw
+  const effectiveEnd = nextEnd == null ? total : nextEnd
+  let nextStart = renderWindowStart.value
+  if (effectiveEnd - nextStart > RENDER_WINDOW_MAX) {
+    nextStart = Math.max(0, effectiveEnd - RENDER_WINDOW_MAX)
+  }
+  applyRenderWindowWithAnchor(nextStart, nextEnd)
 }
+
+function jumpToLatestMessages() {
+  const tab = activeTab.value
+  if (!tab) return
+  suppressWindowScroll = true
+  resetRenderWindowForTail(tab)
+  tab.autoFollowScroll = true
+  scrollBottomAfterRender()
+  nextTick(() => {
+    requestAnimationFrame(() => {
+      suppressWindowScroll = false
+    })
+  })
+}
+
+const effectiveWindowEnd = computed(() => {
+  const len = messages.value.length
+  if (renderWindowEnd.value == null) return len
+  return Math.min(len, Math.max(renderWindowStart.value, renderWindowEnd.value))
+})
 
 const renderedMessages = computed(() => {
   const all = messages.value
-  if (renderWindowStart.value <= 0) return all
-  return all.slice(renderWindowStart.value)
+  const start = Math.max(0, renderWindowStart.value)
+  const end = effectiveWindowEnd.value
+  if (start <= 0 && end >= all.length) return all
+  return all.slice(start, end)
 })
 
-const hiddenEarlierCount = computed(() => renderWindowStart.value)
+const hiddenEarlierCount = computed(() => Math.max(0, renderWindowStart.value))
+const hiddenLaterCount = computed(() => Math.max(0, messages.value.length - effectiveWindowEnd.value))
+const showJumpToLatest = computed(() => (
+  messages.value.length > 0 && (!autoFollowScroll.value || hiddenLaterCount.value > 0 || unseenWhileReading.value > 0)
+))
 
-function isMessageSealed(message, indexWithinWindow) {
+function isMessageSealed(message, absoluteIndex) {
   if (!message) return true
+  const all = messages.value
+  const lastIdx = all.length - 1
   if (pendingTools.value.length || confirmingAction.value) {
-    if (indexWithinWindow === renderedMessages.value.length - 1) return false
+    if (absoluteIndex === lastIdx) return false
   }
   if (activeStreamMessage.value && message.role === 'assistant') {
-    const all = messages.value
-    if (message === all[all.length - 1]) return false
+    if (message === all[lastIdx]) return false
   }
-  if (sending.value && indexWithinWindow === renderedMessages.value.length - 1) return false
+  if (sending.value && absoluteIndex === lastIdx) return false
   return true
 }
 
@@ -5097,13 +5280,52 @@ function scrollToBottomNow() {
 }
 
 function isNearBottom(threshold = 80) {
+  if (hiddenLaterCount.value > 0) return false
   const el = msgContainer.value
   if (!el) return true
   return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold
 }
 
 function onMessageScroll() {
-  autoFollowScroll.value = isNearBottom(80)
+  if (suppressWindowScroll) return
+  if (scrollWindowRaf) return
+  scrollWindowRaf = requestAnimationFrame(() => {
+    scrollWindowRaf = 0
+    const el = msgContainer.value
+    if (!el || suppressWindowScroll) return
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    const nearBottom = distFromBottom <= 80
+    const atLiveTail = nearBottom && hiddenLaterCount.value === 0
+    autoFollowScroll.value = atLiveTail
+    if (atLiveTail) {
+      unseenWhileReading.value = 0
+      // Returned to live bottom: dynamically collapse far-above history back
+      // to a lean tail window so long sessions stay crisp and fast.
+      const total = messages.value.length
+      if (!showAllMessages.value && total > RENDER_WINDOW_TRIGGER) {
+        const desiredStart = Math.max(0, total - RENDER_WINDOW_SIZE)
+        if (desiredStart > renderWindowStart.value + Math.floor(RENDER_WINDOW_STEP / 2)) {
+          suppressWindowScroll = true
+          renderWindowStart.value = desiredStart
+          renderWindowEnd.value = null
+          nextTick(() => {
+            scrollToBottomNow()
+            requestAnimationFrame(() => {
+              suppressWindowScroll = false
+            })
+          })
+        }
+      }
+      return
+    }
+    if (el.scrollTop < RENDER_EDGE_PREFETCH_PX && hiddenEarlierCount.value > 0) {
+      loadEarlierMessages()
+      return
+    }
+    if (distFromBottom < RENDER_EDGE_PREFETCH_PX && hiddenLaterCount.value > 0) {
+      loadLaterMessages()
+    }
+  })
 }
 
 function scrollBottom({ force = false } = {}) {
@@ -5128,6 +5350,7 @@ function scrollBottomAfterRender() {
   }
   nextTick(() => {
     scrollIfCurrent()
+    ensureScrollableTailWindow()
     requestAnimationFrame(() => {
       scrollIfCurrent()
       requestAnimationFrame(() => {
@@ -5830,6 +6053,8 @@ async function regenerateFromUser(userMessage, replacementText) {
     if (tab.renderWindowStart > targetIndex) {
       tab.renderWindowStart = Math.max(0, targetIndex)
     }
+    tab.renderWindowEnd = null
+    tab.unseenWhileReading = 0
     if (tab === activeTab.value) cancelEditUserMessage()
     clearPendingTools(tab)
     tab.confirmingAction = false
@@ -6856,7 +7081,9 @@ async function newSession() {
   tab._explicitDraft = true
   tab.messages = []
   tab.renderWindowStart = 0
+  tab.renderWindowEnd = null
   tab.showAllMessages = false
+  tab.unseenWhileReading = 0
   clearPendingTools()
   tab.queuedInputs = []
   tab.confirmingAction = false
@@ -6925,9 +7152,7 @@ async function loadHistory() {
       applySessionRuntimeSnapshot(tab, r.runtime)
       if (r.name) tab.name = r.name
       tab._historyLoaded = true
-      tab.showAllMessages = false
-      const len = tab.messages.length
-      tab.renderWindowStart = len > RENDER_WINDOW_TRIGGER ? Math.max(0, len - RENDER_WINDOW_SIZE) : 0
+      resetRenderWindowForTail(tab)
       syncDesktopControlFromMessages(tab.messages)
       refreshDesktopControl()
       refreshRunJobs(tab)
@@ -7142,7 +7367,9 @@ function resetTabToFreshSession(tab) {
   tab._explicitDraft = true
   tab.messages = []
   tab.renderWindowStart = 0
+  tab.renderWindowEnd = null
   tab.showAllMessages = false
+  tab.unseenWhileReading = 0
   clearPendingTools()
   tab.queuedInputs = []
   tab.confirmingAction = false
@@ -7401,9 +7628,7 @@ async function hydrateIfNeeded(tab) {
       applySessionRuntimeSnapshot(tab, r.runtime)
       if (r.name) tab.name = r.name
       tab._historyLoaded = true
-      tab.showAllMessages = false
-      const len = tab.messages.length
-      tab.renderWindowStart = len > RENDER_WINDOW_TRIGGER ? Math.max(0, len - RENDER_WINDOW_SIZE) : 0
+      resetRenderWindowForTail(tab)
       syncDesktopControlFromMessages(tab.messages)
       refreshDesktopControl()
       refreshRunJobs(tab)
@@ -7430,6 +7655,8 @@ async function onAssistantSessionUpdatedEvent(ev) {
   try {
     const r = await withTimeout(api.getAssistantSession(sessionId), HISTORY_LOAD_TIMEOUT_MS, null)
     if (!r?.ok || !tabs.includes(tab) || tab.sessionId !== sessionId) return
+    const prevLen = Array.isArray(tab.messages) ? tab.messages.length : 0
+    const wasReadingHistory = tab.autoFollowScroll === false || tab.renderWindowEnd != null
     tab.messages = normalizeHistory(r.history, r.events)
     hydrateHistoryAttachments(tab.messages, tab.sessionId)
     restorePendingProjection(r, tab)
@@ -7440,9 +7667,19 @@ async function onAssistantSessionUpdatedEvent(ev) {
     applySessionRuntimeSnapshot(tab, r.runtime)
     if (r.name) tab.name = r.name
     tab._historyLoaded = true
-    tab.showAllMessages = false
     const len = tab.messages.length
-    tab.renderWindowStart = len > RENDER_WINDOW_TRIGGER ? Math.max(0, len - RENDER_WINDOW_SIZE) : 0
+    if (wasReadingHistory && len > 0) {
+      tab.renderWindowStart = Math.min(Math.max(0, tab.renderWindowStart), Math.max(0, len - 1))
+      if (tab.renderWindowEnd != null) {
+        tab.renderWindowEnd = Math.min(len, Math.max(tab.renderWindowStart + 1, tab.renderWindowEnd))
+        if (tab.renderWindowEnd >= len) tab.renderWindowEnd = null
+      }
+      if (len > prevLen) {
+        tab.unseenWhileReading = Number(tab.unseenWhileReading || 0) + (len - prevLen)
+      }
+    } else {
+      resetRenderWindowForTail(tab)
+    }
     recomputeBadge(tab)
     persistTabs()
     attachExternalStream(tab, r.active_stream)
@@ -7451,7 +7688,7 @@ async function onAssistantSessionUpdatedEvent(ev) {
       refreshDesktopControl()
       refreshRunJobs(tab)
       refreshAgentThreads(tab)
-      scrollBottomAfterRender()
+      if (!wasReadingHistory) scrollBottomAfterRender()
       if (tab.autoApproveMode) nextTick(() => drainPendingAfterAutoApprove(tab))
     }
   } catch (_) { /* best-effort live refresh */ }
@@ -7550,6 +7787,10 @@ onUnmounted(() => {
   if (tokenUsagePollTimer) {
     clearInterval(tokenUsagePollTimer)
     tokenUsagePollTimer = null
+  }
+  if (scrollWindowRaf) {
+    cancelAnimationFrame(scrollWindowRaf)
+    scrollWindowRaf = 0
   }
   persistTabs()
   stopElapsedTicker()
@@ -8148,29 +8389,20 @@ watch(input, (newVal) => {
       </div>
 
       <!-- Messages -->
+      <div class="assistant-body-wrap">
       <div class="assistant-body" ref="msgContainer" @scroll.passive="onMessageScroll">
         <div v-if="!messages.length" class="muted" style="text-align:center;padding:40px 20px">
           {{ t('assistant.placeholder') }}
         </div>
 
-        <!-- "Load earlier" sentinel: shown only when the render window is
-             clipping older messages. Two buttons: load one more page, or
-             reveal everything. -->
-        <div v-if="hiddenEarlierCount > 0" class="load-earlier">
-          <button class="ghost tiny" @click="loadEarlierMessages">
-            {{ t('assistant.loadEarlier', { n: Math.min(hiddenEarlierCount, RENDER_WINDOW_STEP) }) }}
-          </button>
-          <button class="ghost tiny" @click="showAllEarlierMessages">
-            {{ t('assistant.showAllEarlier', { n: hiddenEarlierCount }) }}
-          </button>
-        </div>
-
         <div
           v-for="(m, i) in renderedMessages"
           :key="m._uid"
+          :data-msg-uid="m._uid"
           v-memo="messageRenderMemo(m, renderWindowStart + i)"
           class="msg"
           :class="[m.role, {
+            'is-sealed': isMessageSealed(m, renderWindowStart + i),
             'runtime-notice': Boolean(m.runtimeNotice),
             grouped: !messageStartsVisualGroup(m, renderWindowStart + i),
             hidden: !hasVisibleMessagePayload(m, renderWindowStart + i),
@@ -8467,7 +8699,7 @@ watch(input, (newVal) => {
         </div>
 
         <!-- Loading -->
-        <div v-if="sending && !pendingTool && !activeStreamMessage" class="msg assistant">
+        <div v-if="sending && !pendingTool && !activeStreamMessage && hiddenLaterCount === 0" class="msg assistant">
           <div class="msg-avatar" aria-hidden="true">AI</div>
           <div class="msg-content">
           <div class="msg-label">AI</div>
@@ -8476,6 +8708,21 @@ watch(input, (newVal) => {
         </div>
 
           </div>
+      <Transition name="fade">
+        <button
+          v-if="showJumpToLatest"
+          type="button"
+          class="jump-to-latest-pill"
+          :class="{ 'has-unseen': unseenWhileReading > 0 }"
+          :title="t('assistant.backToBottom')"
+          @click="jumpToLatestMessages"
+        >
+          <span class="jump-pill-arrow" aria-hidden="true">↓</span>
+          <span v-if="unseenWhileReading > 0">{{ t('assistant.newMessagesBelow', { n: unseenWhileReading }) }}</span>
+          <span v-else>{{ t('assistant.backToBottom') }}</span>
+        </button>
+      </Transition>
+      </div>
 
       <div
         v-if="sideQuestion.open"
@@ -11353,6 +11600,15 @@ watch(input, (newVal) => {
   gap: 6px;
 }
 
+.assistant-body-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
 .assistant-body {
   position: relative;
   flex: 1;
@@ -11361,8 +11617,44 @@ watch(input, (newVal) => {
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  overflow-anchor: none;
   padding: 18px;
   display: flex; flex-direction: column; gap: 14px;
+}
+.jump-to-latest-pill {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--panel-2) 92%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24);
+  cursor: pointer;
+  transition: transform 140ms ease, border-color 140ms ease, background 140ms ease;
+}
+.jump-to-latest-pill:hover {
+  transform: translateY(-1px);
+  border-color: var(--accent);
+  color: var(--fg-strong);
+}
+.jump-to-latest-pill.has-unseen {
+  border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
+  background: color-mix(in srgb, var(--accent) 18%, var(--panel-2));
+  color: var(--accent);
+}
+.jump-pill-arrow {
+  font-size: 13px;
+  line-height: 1;
 }
 .preview-selection-chip {
   display: inline-flex;
@@ -11397,6 +11689,11 @@ watch(input, (newVal) => {
   gap: 8px;
   padding: 4px 0 8px;
   border-bottom: 1px dashed color-mix(in srgb, var(--border) 70%, transparent);
+}
+.load-earlier.load-later {
+  padding: 8px 0 4px;
+  border-bottom: 0;
+  border-top: 1px dashed color-mix(in srgb, var(--border) 70%, transparent);
 }
 .load-earlier .ghost.tiny {
   font-size: 11px;
@@ -12154,6 +12451,10 @@ button.composer-control:focus-visible {
   display: flex;
   align-items: flex-start;
   gap: 9px;
+}
+.msg.is-sealed:not(.hidden) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
 }
 .msg.hidden {
   display: none;

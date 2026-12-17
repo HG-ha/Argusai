@@ -383,35 +383,65 @@ onUnmounted(() => {
     >
       <div class="tm-modal">
         <header class="tm-head">
-          <div class="tm-title-group">
-            <div class="tm-title-row">
-              <span class="tm-kicker">{{ t('targetMap.title') }}</span>
-              <span v-if="mapData?.case_id" class="tm-pill mono">{{ mapData.case_id }}</span>
-              <span v-if="stats.codec_count" class="tm-pill accent">{{ t('targetMap.codecsActive', { n: stats.codec_count }) }}</span>
-              <button
-                type="button"
-                class="tm-sync-pill"
-                :class="{ live: autoSync, paused: !autoSync, syncing }"
-                :title="autoSync ? t('targetMap.pauseSyncHint') : t('targetMap.resumeSyncHint')"
-                @click="toggleAutoSync"
-              >
-                <span class="tm-sync-dot" aria-hidden="true"></span>
-                <span>{{ autoSync ? t('targetMap.liveSyncOn') : t('targetMap.liveSyncPaused') }}</span>
-              </button>
-              <button
-                v-if="pendingChanges > 0"
-                type="button"
-                class="tm-pending-pill"
-                @click="syncPendingNow"
-              >{{ t('targetMap.pendingSyncBtn', { n: pendingChanges }) }}</button>
+          <div class="tm-head-top">
+            <div class="tm-title-group">
+              <div class="tm-title-row">
+                <span class="tm-kicker">{{ t('targetMap.title') }}</span>
+                <span v-if="mapData?.case_id" class="tm-pill mono">{{ mapData.case_id }}</span>
+                <span v-if="stats.codec_count" class="tm-pill accent">{{ t('targetMap.codecsActive', { n: stats.codec_count }) }}</span>
+                <button
+                  type="button"
+                  class="tm-sync-pill"
+                  :class="{ live: autoSync, paused: !autoSync, syncing }"
+                  :title="autoSync ? t('targetMap.pauseSyncHint') : t('targetMap.resumeSyncHint')"
+                  @click="toggleAutoSync"
+                >
+                  <span class="tm-sync-dot" aria-hidden="true"></span>
+                  <span>{{ autoSync ? t('targetMap.liveSyncOn') : t('targetMap.liveSyncPaused') }}</span>
+                </button>
+                <button
+                  v-if="pendingChanges > 0"
+                  type="button"
+                  class="tm-pending-pill"
+                  @click="syncPendingNow"
+                >{{ t('targetMap.pendingSyncBtn', { n: pendingChanges }) }}</button>
+              </div>
+              <div class="tm-heading-line">
+                <h3 :title="displayTitle">{{ displayTitle }}</h3>
+                <span v-if="displayTarget && displayTarget !== displayTitle" class="tm-sub mono" :title="displayTarget">
+                  {{ displayTarget }}
+                </span>
+              </div>
             </div>
-            <h3 :title="displayTitle">{{ displayTitle }}</h3>
-            <p v-if="displayTarget && displayTarget !== displayTitle" class="tm-sub mono" :title="displayTarget">
-              {{ displayTarget }}
-            </p>
+
+            <div class="tm-head-right">
+              <select
+                v-if="recentCases.length > 1"
+                class="tm-case-select"
+                :value="mapData?.case_id || ''"
+                :title="t('targetMap.switchCase')"
+                @change="selectCase($event.target.value)"
+              >
+                <option v-if="!mapData?.case_id" value="">{{ t('targetMap.switchCase') }}</option>
+                <option v-for="c in recentCases" :key="c.id" :value="c.id">
+                  {{ c.title || c.target?.value || c.id }} ({{ c.asset_count || 0 }})
+                </option>
+              </select>
+              <button
+                type="button"
+                class="tm-close"
+                :title="t('common.close')"
+                :aria-label="t('common.close')"
+                @click="closeTargetMap"
+              >
+                <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
+                  <path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                </svg>
+              </button>
+            </div>
           </div>
 
-          <div class="tm-head-actions">
+          <div class="tm-toolbar">
             <div class="tm-tabs" role="tablist">
               <button
                 type="button"
@@ -436,48 +466,26 @@ onUnmounted(() => {
               >{{ t('targetMap.tabRelations', { n: stats.total_edges || 0 }) }}</button>
             </div>
 
-            <select
-              v-if="recentCases.length > 1"
-              class="tm-case-select"
-              :value="mapData?.case_id || ''"
-              :title="t('targetMap.switchCase')"
-              @change="selectCase($event.target.value)"
-            >
-              <option v-if="!mapData?.case_id" value="">{{ t('targetMap.switchCase') }}</option>
-              <option v-for="c in recentCases" :key="c.id" :value="c.id">
-                {{ c.title || c.target?.value || c.id }} ({{ c.asset_count || 0 }})
-              </option>
-            </select>
-
-            <button
-              v-if="mapData?.has_map"
-              type="button"
-              class="ghost sm"
-              @click="copyMindmapSource"
-            >{{ t('targetMap.copyMarkdown') }}</button>
-            <button
-              v-if="mapData?.has_map || displayTarget"
-              type="button"
-              class="ghost sm"
-              @click="sendToAssistant"
-            >{{ t('targetMap.sendToAi') }}</button>
-            <button
-              type="button"
-              class="ghost sm"
-              :disabled="initialLoading"
-              @click="loadMap({ silent: Boolean(mapData) })"
-            >{{ t('common.refresh') }}</button>
-            <button
-              type="button"
-              class="tm-close"
-              :title="t('common.close')"
-              :aria-label="t('common.close')"
-              @click="closeTargetMap"
-            >
-              <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
-                <path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-              </svg>
-            </button>
+            <div class="tm-toolbar-actions">
+              <button
+                v-if="mapData?.has_map"
+                type="button"
+                class="tm-action-btn"
+                @click="copyMindmapSource"
+              >{{ t('targetMap.copyMarkdown') }}</button>
+              <button
+                v-if="mapData?.has_map || displayTarget"
+                type="button"
+                class="tm-action-btn"
+                @click="sendToAssistant"
+              >{{ t('targetMap.sendToAi') }}</button>
+              <button
+                type="button"
+                class="tm-action-btn"
+                :disabled="initialLoading"
+                @click="loadMap({ silent: Boolean(mapData) })"
+              >{{ t('common.refresh') }}</button>
+            </div>
           </div>
         </header>
 
@@ -674,23 +682,42 @@ onUnmounted(() => {
 }
 .tm-head {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 13px 18px;
+  flex-direction: column;
   border-bottom: 1px solid var(--border);
   background: var(--chrome, var(--panel));
+  flex: none;
+}
+.tm-head-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: 16px;
+  padding: 12px 18px 10px;
 }
 .tm-title-group {
   min-width: 0;
   flex: 1 1 auto;
+}
+.tm-head-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  flex: 0 0 auto;
 }
 .tm-title-row {
   display: flex;
   align-items: center;
   gap: 7px;
   flex-wrap: wrap;
-  margin-bottom: 3px;
+  margin-bottom: 4px;
+}
+.tm-heading-line {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  min-width: 0;
 }
 .tm-kicker {
   font-size: 11px;
@@ -761,26 +788,66 @@ onUnmounted(() => {
 }
 .tm-title-group h3 {
   margin: 0;
+  flex: 0 1 auto;
+  min-width: 0;
   font-size: 15px;
   font-weight: 700;
+  line-height: 1.3;
   color: var(--fg-strong);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .tm-sub {
-  margin: 2px 0 0;
+  margin: 0;
+  flex: 0 2 auto;
+  min-width: 0;
   font-size: 11.5px;
   color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.tm-head-actions {
+.tm-toolbar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 10px 14px;
   flex-wrap: wrap;
+  padding: 7px 18px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+  background: color-mix(in srgb, var(--panel) 84%, var(--chrome, var(--panel)));
+}
+.tm-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tm-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+.tm-action-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--panel-hover);
+  color: var(--fg-strong);
+}
+.tm-action-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
 }
 .tm-tabs {
   display: inline-flex;
@@ -788,6 +855,7 @@ onUnmounted(() => {
   border-radius: 8px;
   background: var(--panel-2);
   border: 1px solid var(--border);
+  flex: 0 0 auto;
 }
 .tm-tabs button {
   border: 0;
@@ -795,7 +863,7 @@ onUnmounted(() => {
   color: var(--muted);
   font-size: 12px;
   font-weight: 600;
-  padding: 4px 10px;
+  padding: 4px 11px;
   border-radius: 6px;
   cursor: pointer;
 }
@@ -805,8 +873,9 @@ onUnmounted(() => {
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
 }
 .tm-case-select {
+  width: auto;
   height: 28px;
-  max-width: 190px;
+  max-width: 210px;
   padding: 0 8px;
   border-radius: 7px;
   border: 1px solid var(--border);
@@ -824,7 +893,7 @@ onUnmounted(() => {
   padding: 0;
   border-radius: 7px;
   border: 1px solid var(--border);
-  background: transparent;
+  background: var(--panel-2);
   color: var(--muted);
   line-height: 1;
   cursor: pointer;
