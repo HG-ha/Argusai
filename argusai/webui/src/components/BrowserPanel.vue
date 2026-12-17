@@ -29,6 +29,7 @@ const status = reactive({
 const thumbs = ref([])
 const frameSrc = ref('')
 const meta = reactive({ deviceWidth: 0, deviceHeight: 0, pageScaleFactor: 1 })
+const selectedHubId = ref('')
 const selectedTarget = ref('')
 const selectedTitle = ref('')
 const starting = ref(false)
@@ -37,7 +38,15 @@ const imgEl = ref(null)
 
 let frameTimer = null
 let thumbTimer = null
+let thumbPollingActive = false
 let statusTimer = null
+let statusInFlight = false
+let statusPending = false
+let thumbsInFlight = false
+let thumbsPending = false
+let unavailableStreak = 0
+let emptyTabsStreak = 0
+let lastReconnectAttempt = 0
 let lastSeq = -1
 let lastMoveSent = 0
 let destroyed = false
@@ -53,49 +62,129 @@ const controlTone = computed(() => {
   return status.agentBusy ? 'busy' : 'idle'
 })
 
-async function refreshStatus() {
+async function refreshStatus({ explicitDetach = false } = {}) {
+  if (destroyed) return
+  if (statusInFlight) {
+    statusPending = true
+    return
+  }
+  statusInFlight = true
   try {
     const r = await api.call('browser_live_status')
-    if (destroyed || !r) return
-    status.available = !!r.available
-    status.attached = !!r.attached
-    status.headless = r.headless !== false
-    status.resolvedLabel = r.resolved_label || ''
-    status.mode = r.mode || 'agent'
-    status.agentBusy = !!r.agent_busy
-    status.canTake = !!r.can_take
-    status.running = !!r.screencast_on
-    if (status.available && view.value === 'grid' && !thumbTimer) startThumbPolling()
+    if (destroyed || !r || r.ok === false) return
+    if (r.available) {
+      unavailableStreak = 0
+      status.available = true
+      status.attached = !!r.attached
+      status.headless = r.headless !== false
+      status.resolvedLabel = r.resolved_label || ''
+      status.mode = r.mode || 'agent'
+      status.agentBusy = !!r.agent_busy
+      status.canTake = !!r.can_take
+      status.running = !!r.screencast_on
+      if (view.value === 'grid' && !thumbPollingActive) startThumbPolling()
+    } else {
+      // Require two consecutive unavailable polls (unless explicitly detached)
+      // so transient reconnects / hub swaps never flash the empty state.
+      unavailableStreak += 1
+      if (explicitDetach || !status.available || unavailableStreak >= 2) {
+        status.available = false
+        status.attached = false
+        status.agentBusy = false
+        status.canTake = false
+        status.running = false
+        thumbs.value = []
+        stopThumbPolling()
+      }
+    }
   } catch (e) {
     /* transient bridge errors are fine; next tick retries */
+  } finally {
+    statusInFlight = false
+    if (statusPending && !destroyed) {
+      statusPending = false
+      void refreshStatus()
+    }
+  }
+}
+
+function scheduleStatusPolling() {
+  if (statusTimer || destroyed) return
+  statusTimer = setTimeout(async () => {
+    statusTimer = null
+    if (destroyed) return
+    await refreshStatus()
+    scheduleStatusPolling()
+  }, STATUS_MS)
+}
+
+function stopStatusPolling() {
+  if (statusTimer) {
+    clearTimeout(statusTimer)
+    statusTimer = null
   }
 }
 
 // ---- grid (thumbnails of every tab the agent is driving) -----------
 
 async function loadThumbnails() {
+  if (destroyed) return
+  if (thumbsInFlight) {
+    thumbsPending = true
+    return
+  }
+  thumbsInFlight = true
   try {
     const r = await api.call('browser_live_thumbnails')
-    if (destroyed) return
-    if (r && r.available !== false) thumbs.value = r.tabs || []
+    if (destroyed || !r || r.ok === false || r.available === false) return
+    const nextTabs = Array.isArray(r.tabs) ? r.tabs : []
+    if (nextTabs.length > 0) {
+      emptyTabsStreak = 0
+      thumbs.value = nextTabs
+    } else if (thumbs.value.length > 0 && (status.agentBusy || emptyTabsStreak < 1)) {
+      // Hold the last rendered thumbnails across a brief empty transition
+      // (e.g. context reset or page hand-off) so the grid does not blink out.
+      emptyTabsStreak += 1
+    } else {
+      emptyTabsStreak = 0
+      thumbs.value = []
+    }
   } catch (e) {
     /* keep last thumbnails on a transient error */
+  } finally {
+    thumbsInFlight = false
+    if (thumbsPending && !destroyed && view.value === 'grid') {
+      thumbsPending = false
+      void loadThumbnails()
+    }
   }
 }
 
-function startThumbPolling() {
-  if (thumbTimer) return
-  loadThumbnails()
-  thumbTimer = setInterval(() => {
-    if (!destroyed && view.value === 'grid') loadThumbnails()
+function scheduleThumbPolling() {
+  if (!thumbPollingActive || thumbTimer || destroyed || view.value !== 'grid') return
+  thumbTimer = setTimeout(async () => {
+    thumbTimer = null
+    if (!thumbPollingActive || destroyed || view.value !== 'grid') return
+    await loadThumbnails()
+    scheduleThumbPolling()
   }, THUMB_MS)
 }
 
+function startThumbPolling() {
+  if (thumbPollingActive || destroyed) return
+  thumbPollingActive = true
+  void loadThumbnails().finally(() => {
+    scheduleThumbPolling()
+  })
+}
+
 function stopThumbPolling() {
+  thumbPollingActive = false
   if (thumbTimer) {
-    clearInterval(thumbTimer)
+    clearTimeout(thumbTimer)
     thumbTimer = null
   }
+  thumbsPending = false
 }
 
 function thumbSrc(tb) {
@@ -105,6 +194,7 @@ function thumbSrc(tb) {
 // ---- single (full-size mirror of one tab) --------------------------
 
 async function openTab(tb) {
+  selectedHubId.value = tb.hub_id || ''
   selectedTarget.value = tb.target_id || ''
   selectedTitle.value = tb.title || tb.url || ''
   view.value = 'single'
@@ -114,23 +204,31 @@ async function openTab(tb) {
 
 async function backToGrid() {
   await stopView()
+  selectedHubId.value = ''
   view.value = 'grid'
   startThumbPolling()
 }
 
-async function startView() {
+async function startView({ silent = false } = {}) {
+  if (starting.value) return
   starting.value = true
   try {
-    const r = await api.call('browser_live_start', { target_id: selectedTarget.value || '' })
+    const r = await api.call('browser_live_start', {
+      hub_id: selectedHubId.value || '',
+      target_id: selectedTarget.value || '',
+    })
     if (!r || r.ok === false) {
-      showToast(r?.error || t('browser.startFailed'), 'error')
+      if (!silent) showToast(r?.error || t('browser.startFailed'), 'error')
       return
     }
+    if (r.hub_id) selectedHubId.value = r.hub_id
+    if (r.target_id) selectedTarget.value = r.target_id
+    if (r.title || r.url) selectedTitle.value = r.title || r.url
     status.running = true
     lastSeq = -1
     startFramePolling()
   } catch (e) {
-    showToast(String(e), 'error')
+    if (!silent) showToast(String(e), 'error')
   } finally {
     starting.value = false
   }
@@ -153,11 +251,13 @@ function startFramePolling() {
     if (destroyed) return
     try {
       const r = await api.call('browser_live_frame')
-      if (r && r.available !== false) {
+      if (r && r.ok !== false && r.available !== false) {
         status.mode = r.control || status.mode
         status.agentBusy = !!r.agent_busy
         status.canTake = !!r.can_take
         status.running = !!r.running
+        if (r.hub_id) selectedHubId.value = r.hub_id
+        if (r.target_id) selectedTarget.value = r.target_id
         if (r.frame && r.seq !== lastSeq) {
           lastSeq = r.seq
           frameSrc.value = 'data:image/jpeg;base64,' + r.frame
@@ -165,6 +265,16 @@ function startFramePolling() {
           meta.deviceWidth = Number(m.deviceWidth) || meta.deviceWidth
           meta.deviceHeight = Number(m.deviceHeight) || meta.deviceHeight
           meta.pageScaleFactor = Number(m.pageScaleFactor) || 1
+        }
+        // If the watched tab closed while the agent moved to a new page,
+        // quietly re-attach the screencast instead of leaving a dead stage.
+        if (!r.running && view.value === 'single' && status.available && !starting.value) {
+          const now = Date.now()
+          if (now - lastReconnectAttempt >= 2000) {
+            lastReconnectAttempt = now
+            selectedTarget.value = ''
+            void startView({ silent: true })
+          }
         }
       }
     } catch (e) {
@@ -339,16 +449,17 @@ function onContextMenu(e) {
 }
 
 // Live push: the moment the agent spawns / navigates a browser, refresh.
-useLiveChannel('browser_live', () => {
+useLiveChannel('browser_live', (payload) => {
   if (destroyed) return
-  refreshStatus()
-  if (view.value === 'grid') loadThumbnails()
+  const explicitDetach = payload?.reason === 'detached'
+  void refreshStatus({ explicitDetach })
+  if (view.value === 'grid' && !explicitDetach) void loadThumbnails()
 }, { debounceMs: 120 })
 
 onMounted(async () => {
   window.addEventListener('mouseup', onWindowMouseUp)
   await refreshStatus()
-  statusTimer = setInterval(refreshStatus, STATUS_MS)
+  scheduleStatusPolling()
   if (status.available) startThumbPolling()
 })
 
@@ -357,7 +468,7 @@ onUnmounted(() => {
   destroyed = true
   stopFramePolling()
   stopThumbPolling()
-  if (statusTimer) clearInterval(statusTimer)
+  stopStatusPolling()
   api.call('browser_live_stop').catch(() => {})
   if (status.mode === 'user') api.call('browser_live_release_control').catch(() => {})
 })
@@ -390,7 +501,7 @@ onUnmounted(() => {
     <div v-else-if="view === 'grid'" class="browser-grid">
       <button
         v-for="tb in thumbs"
-        :key="tb.target_id || tb.index"
+        :key="(tb.hub_id || '') + ':' + (tb.target_id || tb.index)"
         type="button"
         class="browser-cell"
         :title="tb.url || tb.title"

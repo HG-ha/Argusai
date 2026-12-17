@@ -47,6 +47,37 @@ log = logging.getLogger("argusai.browser_hub")
 _VALID_ENGINES = ("chromium", "firefox", "webkit")
 _OWNED_TARGETS_BY_ENDPOINT: dict[str, set[str]] = {}
 _OWNED_TARGETS_LOCK = threading.Lock()
+_HUB_ID_SEQ = 0
+_HUB_ID_LOCK = threading.Lock()
+_THUMB_CACHE_TTL_SECONDS = 12.0
+_BUSY_GRACE_SECONDS = 2.0
+
+
+def _next_hub_id() -> str:
+    global _HUB_ID_SEQ
+    with _HUB_ID_LOCK:
+        _HUB_ID_SEQ += 1
+        return f"hub-{_HUB_ID_SEQ}"
+
+
+def _is_page_closed(page: Any) -> bool:
+    if page is None:
+        return True
+    fn = getattr(page, "is_closed", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:
+            return True
+    return False
+
+
+def _is_meaningful_page_url(page: Any) -> bool:
+    try:
+        url = str(getattr(page, "url", "") or "").strip().lower()
+    except Exception:
+        return False
+    return bool(url) and url not in ("about:blank", "chrome://newtab/", "edge://newtab/")
 
 
 def _endpoint_owned_targets(endpoint: str) -> set[str]:
@@ -94,6 +125,7 @@ class BrowserHub:
         engine = (engine or "chromium").lower()
         if engine not in _VALID_ENGINES:
             engine = "chromium"
+        self._hub_id = _next_hub_id()
         self._headless = headless
         self._channel = channel if engine == "chromium" else ""
         self._engine = engine
@@ -117,10 +149,14 @@ class BrowserHub:
         self._pw: Any = None
         self._browser: Any = None
         self._context: Any = None
+        self._idle_page: Any = None
         self._closed = False
         self._launched_at: float = 0.0
         self._pages_served: int = 0
         self._context_resets: int = 0
+        self._ops_lock = threading.Lock()
+        self._active_ops: int = 0
+        self._last_op_ts: float = 0.0
         if self._attached_endpoint:
             self._owned_target_ids = _endpoint_owned_targets(self._attached_endpoint)
         else:
@@ -134,9 +170,79 @@ class BrowserHub:
         self._live_session: Any = None
         self._live_page: Any = None
         self._live_target_id: str = ""
+        self._live_params: dict[str, Any] = {}
         self._live_frame_lock = threading.Lock()
         self._live_frame: dict[str, Any] = {}
         self._live_seq = 0
+        # Last known good thumbnail snapshots for this hub so transient CDP
+        # hiccups or mid-navigation captures never blank out the Browser panel.
+        self._thumb_cache_lock = threading.Lock()
+        self._cached_thumbs: list[dict[str, Any]] = []
+        self._cached_thumb_by_target: dict[str, str] = {}
+        self._cached_thumbs_ts: float = 0.0
+
+    @property
+    def hub_id(self) -> str:
+        return self._hub_id
+
+    def _op_enter(self) -> None:
+        with self._ops_lock:
+            self._active_ops += 1
+            self._last_op_ts = time.monotonic()
+
+    def _op_exit(self) -> None:
+        with self._ops_lock:
+            if self._active_ops > 0:
+                self._active_ops -= 1
+            self._last_op_ts = time.monotonic()
+
+    def is_busy(self, grace_seconds: float = _BUSY_GRACE_SECONDS) -> bool:
+        with self._ops_lock:
+            if self._active_ops > 0:
+                return True
+            if self._last_op_ts <= 0.0:
+                return False
+            return (time.monotonic() - self._last_op_ts) < max(0.0, float(grace_seconds))
+
+    def _snapshot_cached_thumbs(self, *, max_age: float = _THUMB_CACHE_TTL_SECONDS) -> list[dict[str, Any]]:
+        with self._thumb_cache_lock:
+            if not self._cached_thumbs:
+                return []
+            if max_age > 0 and (time.monotonic() - self._cached_thumbs_ts) > max_age:
+                return []
+            return [dict(item) for item in self._cached_thumbs]
+
+    def _store_cached_thumbs(self, tabs: list[dict[str, Any]]) -> None:
+        with self._thumb_cache_lock:
+            self._cached_thumbs = [dict(item) for item in tabs]
+            self._cached_thumbs_ts = time.monotonic()
+            for item in tabs:
+                tid = str(item.get("target_id") or "")
+                thumb = str(item.get("thumb") or "")
+                if tid and thumb:
+                    self._cached_thumb_by_target[tid] = thumb
+            if len(self._cached_thumb_by_target) > 64:
+                live_ids = {str(item.get("target_id") or "") for item in tabs if item.get("target_id")}
+                for tid in list(self._cached_thumb_by_target.keys()):
+                    if tid not in live_ids:
+                        self._cached_thumb_by_target.pop(tid, None)
+
+    def _clear_cached_thumbs(self) -> None:
+        with self._thumb_cache_lock:
+            self._cached_thumbs = []
+            self._cached_thumb_by_target.clear()
+            self._cached_thumbs_ts = 0.0
+
+    def knows_target(self, target_id: str) -> bool:
+        tid = str(target_id or "").strip()
+        if not tid:
+            return False
+        if tid == self._live_target_id or tid in self._owned_target_ids:
+            return True
+        with self._thumb_cache_lock:
+            if tid in self._cached_thumb_by_target:
+                return True
+            return any(str(item.get("target_id") or "") == tid for item in self._cached_thumbs)
 
     def _register_owned_target(self, target_id: str) -> None:
         tid = str(target_id or "").strip()
@@ -236,6 +342,12 @@ class BrowserHub:
 
     async def _teardown_inside_loop(self) -> None:
         try:
+            try:
+                await self._stop_live_inside()
+            except Exception:
+                pass
+            self._idle_page = None
+            self._clear_cached_thumbs()
             # In attach mode the browser + its default context belong to
             # the *user*; closing either would shut down their Edge/Chrome
             # window. Calling ``Browser.close()`` on a CDP-attached client
@@ -276,6 +388,7 @@ class BrowserHub:
                 self._pw = None
         finally:
             self._closed = True
+            _LIVE_CONTROL.unbind(self)
 
     # ---- Playwright lifecycle (runs INSIDE hub loop) ----------------
 
@@ -314,6 +427,7 @@ class BrowserHub:
             ):
                 # Outbound proxy configuration changed since this managed browser
                 # launched; recycle it cleanly so new traffic uses the new proxy.
+                self._idle_page = None
                 if self._context is not None:
                     try:
                         await self._context.close()
@@ -464,6 +578,7 @@ class BrowserHub:
         if fresh_context and not self._attached_endpoint:
             assert self._init_lock is not None
             async with self._init_lock:
+                self._idle_page = None
                 if self._context is not None:
                     try:
                         await self._context.close()
@@ -472,13 +587,73 @@ class BrowserHub:
                 self._context = await self._new_context_inside_loop()
                 self._context_resets += 1
         mark_hub_active(self)
-        _LIVE_CONTROL.agent_enter(self)
-        page = await self._context.new_page()
-        self._pages_served += 1
+        self._op_enter()
         try:
+            _LIVE_CONTROL.agent_enter(self)
+        except Exception:
+            self._op_exit()
+            raise
+        page = None
+        try:
+            page = await self._context.new_page()
+            self._pages_served += 1
+            notify_browser_ui({"reason": "page_open", "hub_id": self._hub_id})
+            # If the user is watching the single-view screencast on a parked
+            # idle page (or a closed page) of this managed browser, smoothly
+            # follow the agent onto its new active page.
+            if (
+                not self._attached_endpoint
+                and self._live_session is not None
+                and not _LIVE_CONTROL.user_holds(self)
+                and (self._live_page is self._idle_page or _is_page_closed(self._live_page))
+            ):
+                try:
+                    await self._reattach_live_page_inside(page)
+                except Exception:
+                    pass
             return await async_fn(page, *args, **kwargs)
         finally:
             _LIVE_CONTROL.agent_exit(self)
+            self._op_exit()
+            if page is not None:
+                await self._retire_or_park_page_inside_loop(page)
+
+    async def _retire_or_park_page_inside_loop(self, page: Any) -> None:
+        """Keep the latest meaningful managed page open between agent tool calls.
+
+        Closing every page immediately on exit leaves a managed headless
+        browser with 0 tabs whenever the LLM is thinking between calls, which
+        made the Browser panel flicker to empty and broke live hand-off.
+        Each call still gets a clean fresh page; at most one parked ``_idle_page``
+        is retained per managed hub.
+        """
+        if self._attached_endpoint:
+            try:
+                await page.close()
+            except Exception:
+                pass
+            return
+        if _is_page_closed(page):
+            if self._idle_page is page:
+                self._idle_page = None
+            return
+        old_idle = self._idle_page
+        old_idle_open = old_idle is not None and old_idle is not page and not _is_page_closed(old_idle)
+        keep_new = _is_meaningful_page_url(page) or not old_idle_open
+        if keep_new:
+            self._idle_page = page
+            if old_idle_open and not (_LIVE_CONTROL.user_holds(self) and self._live_page is old_idle):
+                if self._live_session is not None and self._live_page is old_idle:
+                    try:
+                        await self._reattach_live_page_inside(page)
+                    except Exception:
+                        pass
+                try:
+                    await old_idle.close()
+                except Exception:
+                    pass
+            notify_browser_ui({"reason": "page_parked", "hub_id": self._hub_id})
+        else:
             try:
                 await page.close()
             except Exception:
@@ -493,6 +668,8 @@ class BrowserHub:
                 # reset (bump the counter) but don't touch their state.
                 self._context_resets += 1
                 return
+            self._idle_page = None
+            self._clear_cached_thumbs()
             if self._context is not None:
                 try:
                     await self._context.close()
@@ -527,7 +704,7 @@ class BrowserHub:
         window_bounds: dict[str, Any] = {}
         window_state = ""
         try:
-            title = await page.title()
+            title = await asyncio.wait_for(page.title(), timeout=1.5)
         except Exception:
             pass
         try:
@@ -537,15 +714,15 @@ class BrowserHub:
         if self._engine == "chromium" or self._attached_endpoint:
             session = None
             try:
-                session = await page.context.new_cdp_session(page)
+                session = await asyncio.wait_for(page.context.new_cdp_session(page), timeout=2.0)
                 try:
-                    info = await session.send("Target.getTargetInfo")
+                    info = await asyncio.wait_for(session.send("Target.getTargetInfo"), timeout=1.5)
                     target_info = info.get("targetInfo") or {}
                     target_id = str(target_info.get("targetId") or "")
                 except Exception:
                     pass
                 try:
-                    win = await session.send("Browser.getWindowForTarget")
+                    win = await asyncio.wait_for(session.send("Browser.getWindowForTarget"), timeout=1.5)
                     if win.get("windowId") is not None:
                         window_id = int(win["windowId"])
                     bounds = win.get("bounds") or {}
@@ -559,7 +736,7 @@ class BrowserHub:
             finally:
                 if session is not None:
                     try:
-                        await session.detach()
+                        await asyncio.wait_for(session.detach(), timeout=1.0)
                     except Exception:
                         pass
         return {
@@ -662,7 +839,12 @@ class BrowserHub:
             if self._context is None:
                 raise RuntimeError("no browser context")
             mark_hub_active(self)
-            _LIVE_CONTROL.agent_enter(self)
+            self._op_enter()
+            try:
+                _LIVE_CONTROL.agent_enter(self)
+            except Exception:
+                self._op_exit()
+                raise
             try:
                 page = await self._first_owned_page_inside_loop() if reuse_existing else None
                 created = False
@@ -675,6 +857,7 @@ class BrowserHub:
                     self._register_owned_target(str(target_id))
                     snapshot["ai_owned"] = True
                 self._pages_served += 1
+                notify_browser_ui({"reason": "page_open", "hub_id": self._hub_id})
                 result = await async_fn(page, *args, **kwargs)
                 if isinstance(result, dict):
                     result.setdefault("created", created)
@@ -682,6 +865,7 @@ class BrowserHub:
                 return result
             finally:
                 _LIVE_CONTROL.agent_exit(self)
+                self._op_exit()
 
         cf = asyncio.run_coroutine_threadsafe(_inside(), self._loop)  # type: ignore[arg-type]
         return await asyncio.wrap_future(cf)
@@ -947,12 +1131,19 @@ class BrowserHub:
             if target is None:
                 target = pages[0]
             mark_hub_active(self)
-            _LIVE_CONTROL.agent_enter(self)
+            self._op_enter()
+            try:
+                _LIVE_CONTROL.agent_enter(self)
+            except Exception:
+                self._op_exit()
+                raise
             self._pages_served += 1
+            notify_browser_ui({"reason": "page_active", "hub_id": self._hub_id})
             try:
                 return await async_fn(target, *args, **kwargs)
             finally:
                 _LIVE_CONTROL.agent_exit(self)
+                self._op_exit()
 
         cf = asyncio.run_coroutine_threadsafe(_run(), self._loop)  # type: ignore[arg-type]
         return await asyncio.wrap_future(cf)
@@ -997,14 +1188,9 @@ class BrowserHub:
                 "ts": time.time(),
             }
 
-    async def _start_live_inside(
-        self, target_id: str, index: int, max_width: int, max_height: int, quality: int, every_nth: int
+    async def _attach_live_page_inside(
+        self, page: Any, max_width: int, max_height: int, quality: int, every_nth: int
     ) -> dict[str, Any]:
-        await self._ensure_browser_inside_loop()
-        await self._stop_live_inside()
-        page = await self._resolve_live_page_inside(target_id=target_id, index=index)
-        if page is None:
-            return {"ok": False, "error": "no page to stream"}
         session = await page.context.new_cdp_session(page)
         snap = await self._page_snapshot_inside_loop(page, -1)
 
@@ -1033,18 +1219,104 @@ class BrowserHub:
         self._live_session = session
         self._live_page = page
         self._live_target_id = str(snap.get("target_id") or "")
+        self._live_params = {
+            "max_width": int(max(320, max_width)),
+            "max_height": int(max(240, max_height)),
+            "quality": int(max(10, min(90, quality))),
+            "every_nth": int(max(1, every_nth)),
+        }
+        loop = asyncio.get_event_loop()
+
+        def _on_page_close(*_args: Any) -> None:
+            if self._live_page is page and self._live_session is session:
+                loop.create_task(self._handle_live_page_closed_inside(page, session))
+
+        try:
+            page.once("close", _on_page_close)
+        except Exception:
+            try:
+                page.on("close", _on_page_close)
+            except Exception:
+                pass
+        _LIVE_CONTROL.bind(self)
+        _LIVE_CONTROL.set_screencast(True)
+        return {
+            "ok": True,
+            "hub_id": self._hub_id,
+            "target_id": self._live_target_id,
+            "url": snap.get("url", ""),
+            "title": snap.get("title", ""),
+        }
+
+    async def _reattach_live_page_inside(self, page: Any) -> dict[str, Any]:
+        if _is_page_closed(page):
+            return {"ok": False, "error": "target page closed"}
+        params = dict(self._live_params or {})
+        max_width = int(params.get("max_width", 1280))
+        max_height = int(params.get("max_height", 900))
+        quality = int(params.get("quality", 55))
+        every_nth = int(params.get("every_nth", 1))
+        old_session = self._live_session
+        self._live_session = None
+        self._live_page = None
+        self._live_target_id = ""
+        if old_session is not None:
+            try:
+                await old_session.send("Page.stopScreencast")
+            except Exception:
+                pass
+            try:
+                await old_session.detach()
+            except Exception:
+                pass
+        return await self._attach_live_page_inside(page, max_width, max_height, quality, every_nth)
+
+    async def _handle_live_page_closed_inside(self, closed_page: Any, closed_session: Any) -> None:
+        if self._live_page is not closed_page or self._live_session is not closed_session:
+            return
+        self._live_session = None
+        self._live_page = None
+        self._live_target_id = ""
+        try:
+            await closed_session.detach()
+        except Exception:
+            pass
+        if self._closed or self._shutdown_requested:
+            _LIVE_CONTROL.set_screencast(False)
+            return
+        # Follow onto another open tab in the same hub if one exists so a single
+        # closed page doesn't silently freeze or kill the live view.
+        try:
+            pages = await self._list_pages_without_launching()
+            if pages:
+                for candidate in reversed(pages):
+                    if candidate is not closed_page and not _is_page_closed(candidate):
+                        await self._reattach_live_page_inside(candidate)
+                        notify_browser_ui({"reason": "live_reattached", "hub_id": self._hub_id})
+                        return
+        except Exception:
+            pass
+        _LIVE_CONTROL.set_screencast(False)
+
+    async def _start_live_inside(
+        self, target_id: str, index: int, max_width: int, max_height: int, quality: int, every_nth: int
+    ) -> dict[str, Any]:
+        await self._ensure_browser_inside_loop()
+        await self._stop_live_inside()
+        page = await self._resolve_live_page_inside(target_id=target_id, index=index)
+        if page is None:
+            return {"ok": False, "error": "no page to stream"}
         with self._live_frame_lock:
             self._live_frame = {}
             self._live_seq = 0
-        _LIVE_CONTROL.bind(self)
-        _LIVE_CONTROL.set_screencast(True)
-        return {"ok": True, "target_id": self._live_target_id, "url": snap.get("url", ""), "title": snap.get("title", "")}
+        return await self._attach_live_page_inside(page, max_width, max_height, quality, every_nth)
 
     async def _stop_live_inside(self) -> dict[str, Any]:
         session = self._live_session
         self._live_session = None
         self._live_page = None
         self._live_target_id = ""
+        self._live_params = {}
         if session is not None:
             try:
                 await session.send("Page.stopScreencast")
@@ -1079,47 +1351,117 @@ class BrowserHub:
                 log.debug("live input dispatch failed: %s", exc)
         return {"ok": True, "sent": sent}
 
-    async def _thumbnails_inside(self, max_tabs: int, quality: int, scale: float) -> list[dict[str, Any]]:
-        pages = await self._list_pages_inside_loop()
+    async def _list_pages_without_launching(self) -> list[Any] | None:
+        """Enumerate currently open pages without blocking on browser launch/reset.
+
+        Returns ``None`` when the hub is mid-initialization, mid-reconnect, or
+        temporarily disconnected so callers can serve cached thumbnails instead
+        of flashing an empty list.
+        """
+        if self._init_lock is not None and self._init_lock.locked():
+            return None
+        try:
+            connected = bool(self._browser and self._browser.is_connected())
+        except Exception:
+            connected = False
+        if not connected:
+            if self._attached_endpoint:
+                try:
+                    await asyncio.wait_for(self._ensure_browser_inside_loop(), timeout=3.0)
+                    connected = bool(self._browser and self._browser.is_connected())
+                except Exception:
+                    return None
+            if not connected:
+                return None
+        if self._attached_endpoint and self._browser is not None:
+            pages: list[Any] = []
+            for ctx in list(getattr(self._browser, "contexts", []) or []):
+                pages.extend(p for p in list(getattr(ctx, "pages", []) or []) if not _is_page_closed(p))
+            visible = [page for page in pages if _page_worth_showing(page)]
+            if visible:
+                return visible
+            return pages
+        if self._context is None:
+            return None
+        return [p for p in list(getattr(self._context, "pages", []) or []) if not _is_page_closed(p)]
+
+    async def _thumbnails_inside(self, max_tabs: int, quality: int, scale: float) -> tuple[list[dict[str, Any]], bool]:
+        pages = await self._list_pages_without_launching()
+        if pages is None:
+            cached = self._snapshot_cached_thumbs()
+            return cached, True
         out: list[dict[str, Any]] = []
         for idx, page in enumerate(pages[: max(1, max_tabs)]):
+            if _is_page_closed(page):
+                continue
             snap = await self._page_snapshot_inside_loop(page, idx)
+            tid = str(snap.get("target_id") or "")
             data = ""
-            session = None
-            try:
-                session = await page.context.new_cdp_session(page)
-                shot = await session.send(
-                    "Page.captureScreenshot",
-                    {"format": "jpeg", "quality": int(max(20, min(70, quality))), "captureBeyondViewport": False},
-                )
-                data = str(shot.get("data") or "")
-            except Exception:
-                data = ""
-            finally:
-                if session is not None:
-                    try:
-                        await session.detach()
-                    except Exception:
-                        pass
+            # Reuse the live screencast frame when this tab is already streaming
+            # to avoid spawning a competing CDP session on the active page.
+            if tid and tid == self._live_target_id and self._live_session is not None:
+                with self._live_frame_lock:
+                    lf_data = str(self._live_frame.get("data") or "")
+                    lf_ts = float(self._live_frame.get("ts") or 0.0)
+                if lf_data and (time.time() - lf_ts) <= 3.0:
+                    data = lf_data
+            if not data:
+                session = None
+                try:
+                    session = await asyncio.wait_for(page.context.new_cdp_session(page), timeout=1.5)
+                    shot = await asyncio.wait_for(
+                        session.send(
+                            "Page.captureScreenshot",
+                            {"format": "jpeg", "quality": int(max(20, min(70, quality))), "captureBeyondViewport": False},
+                        ),
+                        timeout=2.5,
+                    )
+                    data = str(shot.get("data") or "")
+                except Exception:
+                    data = ""
+                finally:
+                    if session is not None:
+                        try:
+                            await asyncio.wait_for(session.detach(), timeout=1.0)
+                        except Exception:
+                            pass
+            if not data and tid:
+                with self._thumb_cache_lock:
+                    data = str(self._cached_thumb_by_target.get(tid) or "")
             out.append({
-                "target_id": snap.get("target_id", ""),
+                "hub_id": self._hub_id,
+                "target_id": tid,
                 "title": snap.get("title", ""),
                 "url": snap.get("url", ""),
                 "ai_owned": bool(snap.get("ai_owned")),
                 "index": idx,
                 "thumb": data,
             })
-        return out
+        if out:
+            self._store_cached_thumbs(out)
+            return out, False
+        if self.is_busy():
+            cached = self._snapshot_cached_thumbs()
+            if cached:
+                return cached, True
+        return [], False
 
     def live_thumbnails(self, *, max_tabs: int = 12, quality: int = 45, scale: float = 0.4) -> dict[str, Any]:
         """Low-fps still screenshot of every open tab for the grid overview."""
-        self._ensure_thread()
+        if self._closed or self._shutdown_requested:
+            return {"ok": True, "tabs": [], "hub_id": self._hub_id}
+        if not self._thread or not self._thread.is_alive() or not self._loop:
+            cached = self._snapshot_cached_thumbs()
+            return {"ok": True, "tabs": cached, "stale": bool(cached), "hub_id": self._hub_id}
         cf = asyncio.run_coroutine_threadsafe(self._thumbnails_inside(max_tabs, quality, scale), self._loop)  # type: ignore[arg-type]
         try:
-            tabs = cf.result(timeout=20)
+            tabs, stale = cf.result(timeout=8)
         except Exception as exc:
-            return {"ok": False, "error": str(exc), "tabs": []}
-        return {"ok": True, "tabs": tabs}
+            cached = self._snapshot_cached_thumbs()
+            if cached:
+                return {"ok": True, "tabs": cached, "stale": True, "warning": str(exc), "hub_id": self._hub_id}
+            return {"ok": False, "error": str(exc), "tabs": [], "hub_id": self._hub_id}
+        return {"ok": True, "tabs": tabs, "stale": stale, "hub_id": self._hub_id}
 
     def start_live_view(
         self,
@@ -1152,17 +1494,18 @@ class BrowserHub:
         """Return the latest screencast frame without hitting the hub loop."""
         with self._live_frame_lock:
             frame = dict(self._live_frame)
-        running = self._live_session is not None
+        running = self._live_session is not None and not _is_page_closed(self._live_page)
         ctrl = _LIVE_CONTROL.snapshot()
         return {
             "ok": True,
+            "hub_id": self._hub_id,
             "running": running,
             "frame": frame.get("data", ""),
             "seq": frame.get("seq", 0),
             "metadata": frame.get("metadata", {}),
             "target_id": self._live_target_id,
             "control": ctrl.get("mode"),
-            "agent_busy": ctrl.get("agent_busy"),
+            "agent_busy": bool(ctrl.get("agent_busy") or self.is_busy()),
             "can_take": ctrl.get("can_take"),
         }
 
@@ -1182,7 +1525,10 @@ class BrowserHub:
         from argusai.core.browser.browser_profiles import profile_summary
 
         return {
+            "hub_id": self._hub_id,
             "alive": connected,
+            "busy": self.is_busy(),
+            "closed": bool(self._closed or self._shutdown_requested),
             "headless": self._headless,
             "engine": self._engine,
             "channel": self._channel,
@@ -1271,15 +1617,27 @@ def active_browser_hub() -> "BrowserHub | None":
         return _ACTIVE_HUB
 
 
-def set_attached_hub(hub: BrowserHub | None) -> None:
-    """Install ``hub`` as the global CDP-attached override (or clear it)."""
+def set_attached_hub(hub: BrowserHub | None, *, shutdown_previous: bool = False) -> BrowserHub | None:
+    """Install ``hub`` as the global CDP-attached override (or clear it).
+
+    When ``shutdown_previous=True`` and replacing an existing attached hub,
+    the swap happens atomically under ``_HUB_LOCK`` before shutting down the
+    previous hub so the Browser panel never sees a transient detached gap.
+    """
     global _ATTACHED_HUB
     with _HUB_LOCK:
+        previous = _ATTACHED_HUB
         _ATTACHED_HUB = hub
     if hub is not None:
         mark_hub_active(hub)
     else:
         notify_browser_ui({"reason": "detached"})
+    if shutdown_previous and previous is not None and previous is not hub:
+        try:
+            previous.shutdown(timeout=3.0)
+        except Exception:
+            pass
+    return previous
 
 
 def get_attached_hub() -> BrowserHub | None:
@@ -1391,9 +1749,16 @@ def watchable_browser_hubs() -> list["BrowserHub"]:
     ordered: list[BrowserHub] = []
     seen: set[int] = set()
     candidates: list[BrowserHub] = []
-    if _ATTACHED_HUB is not None:
-        candidates.append(_ATTACHED_HUB)
-    candidates.extend(list(_HUBS.values()))
+    with _HUB_LOCK:
+        attached = _ATTACHED_HUB
+        cached_hubs = list(_HUBS.values())
+    with _ACTIVE_LOCK:
+        active = _ACTIVE_HUB
+    if attached is not None:
+        candidates.append(attached)
+    if active is not None:
+        candidates.append(active)
+    candidates.extend(cached_hubs)
     for hub in candidates:
         if id(hub) in seen:
             continue
@@ -1402,7 +1767,9 @@ def watchable_browser_hubs() -> list["BrowserHub"]:
             st = hub.status()
         except Exception:
             continue
-        if st.get("attached") or st.get("alive") or st.get("thread_alive") or int(st.get("pages_served") or 0) > 0:
+        if st.get("closed"):
+            continue
+        if st.get("attached") or st.get("alive") or st.get("busy") or st.get("thread_alive") or int(st.get("pages_served") or 0) > 0:
             ordered.append(hub)
     return ordered
 

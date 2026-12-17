@@ -167,7 +167,6 @@ class BrowserMixin:
                         "first_error": launch.get("error", ""),
                     }
 
-            clear_attached_hub(shutdown=True)
             hub = BrowserHub(attached_endpoint=launch["endpoint"])
 
             import asyncio as _asyncio
@@ -185,7 +184,7 @@ class BrowserMixin:
                     "endpoint": launch["endpoint"],
                 }
 
-            set_attached_hub(hub)
+            set_attached_hub(hub, shutdown_previous=True)
             return {
                 "ok": True,
                 "channel": channel,
@@ -240,7 +239,6 @@ class BrowserMixin:
             if not info.get("ok"):
                 return {"ok": False, "error": f"{ep} 没有响应; 浏览器是否带 --remote-debugging-port 启动?"}
 
-            clear_attached_hub(shutdown=True)
             hub = BrowserHub(attached_endpoint=ep)
             import asyncio as _asyncio
 
@@ -252,7 +250,7 @@ class BrowserMixin:
                 except Exception:
                     pass
                 return {"ok": False, "error": f"connect_over_cdp 失败: {e}"}
-            set_attached_hub(hub)
+            set_attached_hub(hub, shutdown_previous=True)
             return {"ok": True, "endpoint": ep, "browser": info.get("browser", ""), "tabs": tabs}
         except Exception as e:
             return {"ok": False, "error": str(e)}
@@ -369,10 +367,33 @@ class BrowserMixin:
 
         return watchable_browser_hubs()
 
+    def _resolve_live_hub(self, *, hub_id: str = "", target_id: str = "", prefer_viewing: bool = True) -> Any:
+        """Resolve the hub to view or control across attached and managed browsers."""
+        hubs = self._live_hubs()
+        if not hubs:
+            return None
+        wanted_hid = str(hub_id or "").strip()
+        if wanted_hid:
+            for hub in hubs:
+                if getattr(hub, "hub_id", "") == wanted_hid:
+                    return hub
+        wanted_tid = str(target_id or "").strip()
+        if wanted_tid:
+            for hub in hubs:
+                knows = getattr(hub, "knows_target", None)
+                if callable(knows) and knows(wanted_tid):
+                    return hub
+        if prefer_viewing:
+            viewing_hid = str(getattr(self, "_live_viewing_hub_id", "") or "").strip()
+            if viewing_hid:
+                for hub in hubs:
+                    if getattr(hub, "hub_id", "") == viewing_hid:
+                        return hub
+        return hubs[0]
+
     def _live_hub(self):
         """Resolve the hub the agent is currently driving (or None)."""
-        hubs = self._live_hubs()
-        return hubs[0] if hubs else None
+        return self._resolve_live_hub(prefer_viewing=True)
 
     def browser_live_status(self) -> dict[str, Any]:
         """Summary for the live-browser panel: is there anything to watch?"""
@@ -383,15 +404,21 @@ class BrowserMixin:
             ctrl = CONTROL.snapshot()
             if not hubs:
                 return {"ok": True, "available": False, "browsers": 0, **ctrl}
-            st = hubs[0].status()
+            primary = self._resolve_live_hub(prefer_viewing=True) or hubs[0]
+            st = primary.status()
+            any_busy = bool(ctrl.get("agent_busy")) or any(
+                callable(getattr(h, "is_busy", None)) and h.is_busy() for h in hubs
+            )
             return {
                 "ok": True,
                 "available": True,
                 "browsers": len(hubs),
+                "hub_id": st.get("hub_id", ""),
                 "attached": any(bool(hub.status().get("attached")) for hub in hubs),
                 "headless": bool(st.get("headless")),
                 "resolved_label": st.get("resolved_label", ""),
                 **ctrl,
+                "agent_busy": any_busy,
             }
         except Exception as e:
             return {"ok": False, "error": str(e)}
@@ -416,28 +443,54 @@ class BrowserMixin:
             if not hubs:
                 return {"ok": True, "available": False, "tabs": []}
             tabs: list[dict[str, Any]] = []
+            any_ok = False
+            any_stale = False
+            last_error = ""
             for hub in hubs:
                 st = hub.status()
+                hid = str(st.get("hub_id") or getattr(hub, "hub_id", "") or "")
                 label = str(st.get("resolved_label") or st.get("attached_endpoint") or st.get("profile_name") or st.get("engine") or "browser")
                 part = hub.live_thumbnails()
+                if part.get("ok"):
+                    any_ok = True
+                elif part.get("error"):
+                    last_error = str(part.get("error"))
+                if part.get("stale"):
+                    any_stale = True
                 for tab in list(part.get("tabs") or []):
                     if isinstance(tab, dict):
                         row = dict(tab)
                         row["browser"] = label
+                        if hid and not row.get("hub_id"):
+                            row["hub_id"] = hid
                         tabs.append(row)
-            return {"ok": True, "available": True, "tabs": tabs, "browsers": len(hubs)}
+            if not any_ok and not tabs and last_error:
+                return {"ok": False, "available": True, "error": last_error, "tabs": [], "browsers": len(hubs)}
+            return {"ok": True, "available": True, "tabs": tabs, "browsers": len(hubs), "stale": any_stale}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
     def browser_live_start(self, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Start streaming a CDP screencast of the agent's browser."""
         try:
-            hub = self._live_hub()
+            p = dict(params or {})
+            target_id = str(p.get("target_id") or "")
+            hub_id = str(p.get("hub_id") or "")
+            hub = self._resolve_live_hub(hub_id=hub_id, target_id=target_id, prefer_viewing=not (hub_id or target_id))
             if hub is None:
                 return {"ok": False, "available": False, "error": "Agent 尚未开始操作浏览器，暂无可观看的会话。"}
-            p = dict(params or {})
+            prev_hid = str(getattr(self, "_live_viewing_hub_id", "") or "")
+            cur_hid = str(getattr(hub, "hub_id", "") or "")
+            if prev_hid and prev_hid != cur_hid:
+                prev_hub = self._resolve_live_hub(hub_id=prev_hid, prefer_viewing=False)
+                if prev_hub is not None and prev_hub is not hub:
+                    try:
+                        prev_hub.stop_live_view()
+                    except Exception:
+                        pass
+            self._live_viewing_hub_id = cur_hid
             return hub.start_live_view(
-                target_id=str(p.get("target_id") or ""),
+                target_id=target_id,
                 index=int(p.get("index", -1)),
                 max_width=int(p.get("max_width", 1280)),
                 max_height=int(p.get("max_height", 900)),
@@ -450,6 +503,7 @@ class BrowserMixin:
     def browser_live_stop(self) -> dict[str, Any]:
         try:
             hub = self._live_hub()
+            self._live_viewing_hub_id = ""
             if hub is None:
                 return {"ok": True}
             return hub.stop_live_view()

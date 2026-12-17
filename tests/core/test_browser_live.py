@@ -172,3 +172,137 @@ def test_dom_button_mapping() -> None:
     assert bl.dom_button_name("weird") == "left"
     assert bl.dom_buttons_mask(5) == 5
     assert bl.dom_buttons_mask(None) == 0
+
+
+def test_managed_hub_parks_latest_meaningful_page_between_calls() -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from argusai.core.browser.browser_pool import BrowserHub
+
+    def _make_page(url: str) -> MagicMock:
+        p = MagicMock()
+        p.url = url
+        closed = {"v": False}
+        p.is_closed = lambda: closed["v"]
+
+        async def _close() -> None:
+            closed["v"] = True
+
+        p.close = AsyncMock(side_effect=_close)
+        return p
+
+    hub = BrowserHub(profile_name="managed-park")
+    page_1 = _make_page("https://target.example/login")
+    page_blank = _make_page("about:blank")
+    page_2 = _make_page("https://target.example/dashboard")
+
+    async def _run() -> None:
+        # First meaningful page is parked instead of closed immediately.
+        await hub._retire_or_park_page_inside_loop(page_1)
+        assert hub._idle_page is page_1
+        assert page_1.close.await_count == 0
+
+        # A throwaway about:blank call closes itself without evicting page_1.
+        await hub._retire_or_park_page_inside_loop(page_blank)
+        assert hub._idle_page is page_1
+        assert page_blank.close.await_count == 1
+        assert page_1.close.await_count == 0
+
+        # Next meaningful page replaces page_1 and closes the old parked page.
+        await hub._retire_or_park_page_inside_loop(page_2)
+        assert hub._idle_page is page_2
+        assert page_1.close.await_count == 1
+        assert page_2.close.await_count == 0
+
+    asyncio.run(_run())
+
+
+def test_attached_hub_still_closes_scratch_page() -> None:
+    import asyncio
+    from unittest.mock import AsyncMock, MagicMock
+    from argusai.core.browser.browser_pool import BrowserHub
+
+    hub = BrowserHub(attached_endpoint="http://127.0.0.1:9222")
+    page = MagicMock()
+    page.url = "https://target.example/"
+    page.is_closed = lambda: False
+    page.close = AsyncMock()
+
+    asyncio.run(hub._retire_or_park_page_inside_loop(page))
+    page.close.assert_awaited_once()
+    assert hub._idle_page is None
+
+
+def test_thumbnails_return_cached_tabs_while_init_lock_or_busy() -> None:
+    import asyncio
+    from argusai.core.browser.browser_pool import BrowserHub
+
+    hub = BrowserHub(profile_name="cache-test")
+    sample = [{"hub_id": hub.hub_id, "target_id": "T1", "title": "App", "url": "https://app.test/", "ai_owned": True, "index": 0, "thumb": "abc"}]
+    hub._store_cached_thumbs(sample)
+
+    async def _run() -> None:
+        hub._init_lock = asyncio.Lock()
+        async with hub._init_lock:
+            tabs, stale = await hub._thumbnails_inside(12, 45, 0.4)
+        assert stale is True
+        assert len(tabs) == 1 and tabs[0]["target_id"] == "T1"
+
+    asyncio.run(_run())
+
+
+def test_set_attached_hub_swaps_atomically_without_detached_event() -> None:
+    from unittest.mock import MagicMock
+    import argusai.core.browser.browser_pool as pool
+
+    events: list[tuple[str, dict]] = []
+    hub_a = pool.BrowserHub(attached_endpoint="http://127.0.0.1:9222")
+    hub_b = pool.BrowserHub(attached_endpoint="http://127.0.0.1:9223")
+    hub_a.shutdown = MagicMock()
+
+    prev_attached = pool._ATTACHED_HUB
+    prev_active = pool._ACTIVE_HUB
+    prev_notify = pool._UI_NOTIFY
+    try:
+        pool.set_browser_ui_notify(lambda ch, payload: events.append((ch, dict(payload))))
+        pool.set_attached_hub(hub_a)
+        events.clear()
+        prev = pool.set_attached_hub(hub_b, shutdown_previous=True)
+        assert prev is hub_a
+        assert pool.get_attached_hub() is hub_b
+        hub_a.shutdown.assert_called_once()
+        assert all(payload.get("reason") != "detached" for _, payload in events)
+        assert hub_b in pool.watchable_browser_hubs()
+    finally:
+        pool.set_browser_ui_notify(prev_notify)
+        pool._ATTACHED_HUB = prev_attached
+        pool._ACTIVE_HUB = prev_active
+
+
+def test_browser_mixin_multi_hub_routing_and_error_preservation() -> None:
+    from unittest.mock import MagicMock
+    from argusai.gui.browser import BrowserMixin
+    from argusai.core.browser.browser_pool import BrowserHub
+
+    hub_a = BrowserHub(profile_name="hub-a")
+    hub_b = BrowserHub(profile_name="hub-b")
+    hub_a._pages_served = 1
+    hub_b._pages_served = 1
+    hub_b._store_cached_thumbs([{"hub_id": hub_b.hub_id, "target_id": "TB1", "title": "B", "url": "https://b.test", "thumb": "xyz"}])
+    hub_a.live_thumbnails = MagicMock(return_value={"ok": False, "error": "timeout", "tabs": []})
+    hub_b.live_thumbnails = MagicMock(return_value={"ok": False, "error": "timeout", "tabs": []})
+    hub_b.start_live_view = MagicMock(return_value={"ok": True, "hub_id": hub_b.hub_id, "target_id": "TB1"})
+
+    mixin = BrowserMixin()
+    mixin._live_hubs = MagicMock(return_value=[hub_a, hub_b])
+
+    # When every hub errors with zero tabs, surface ok=False so UI keeps last good grid.
+    res_err = mixin.browser_live_thumbnails()
+    assert res_err["ok"] is False
+    assert res_err["available"] is True
+
+    # Selecting target TB1 routes start_live_view to hub_b, not hub_a.
+    res_start = mixin.browser_live_start({"target_id": "TB1"})
+    assert res_start["ok"] is True
+    hub_b.start_live_view.assert_called_once()
+    assert mixin._live_hub() is hub_b

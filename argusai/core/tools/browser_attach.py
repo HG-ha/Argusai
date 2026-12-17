@@ -273,7 +273,6 @@ async def browser_attach_existing(
             except Exception:
                 # Stale connection — fall through and rebuild.
                 pass
-    clear_attached_hub(shutdown=True)
     hub = BrowserHub(attached_endpoint=ep)
     try:
         tabs = await hub.alist_pages()
@@ -284,7 +283,7 @@ async def browser_attach_existing(
         except Exception:
             pass
         return {"ok": False, "error": f"connect_over_cdp failed: {e}"}
-    set_attached_hub(hub)
+    set_attached_hub(hub, shutdown_previous=True)
     return {
         "ok": True,
         "reused": False,
