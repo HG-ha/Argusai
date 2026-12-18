@@ -959,11 +959,7 @@ def _run_version(command: list[str], timeout: float = 5.0) -> str:
             timeout=timeout,
             **quiet_subprocess_kwargs(),
         )
-        raw = (r.stdout or b"") + (r.stderr or b"")
-        if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-            text = raw.decode("utf-16", errors="replace")
-        else:
-            text = raw.decode("utf-8", errors="replace")
+        text = _decode_process_output(r.stdout, r.stderr)
         line = text.strip().splitlines()
         return (line[0] if line else "")[:300]
     except Exception as e:
@@ -981,8 +977,88 @@ def _is_wsl_bash_stub(path: str | Path) -> bool:
     return p.endswith("\\system32\\bash.exe") or "\\windowsapps\\bash.exe" in p
 
 
+_BASH_ENV_VARS = ("ARGUSAI_BASH_PATH", "GIT_BASH_PATH", "CLAUDE_CODE_GIT_BASH_PATH", "SHELL")
+
+
+def _bash_from_env_vars() -> str | None:
+    """Honor explicit bash path environment variables first."""
+    for var in _BASH_ENV_VARS:
+        raw = os.environ.get(var, "").strip().strip('"')
+        if not raw:
+            continue
+        p = Path(raw)
+        if p.is_file() and not _is_wsl_bash_stub(p):
+            return str(p)
+    return None
+
+
+def _scan_path_for_bash() -> str | None:
+    """Scan every directory in ``PATH`` for bash/sh, skipping WSL stubs.
+
+    ``shutil.which('bash')`` stops at the first hit, which on Windows is usually
+    ``C:\\Windows\\System32\\bash.exe`` (the WSL stub in System PATH), hiding a
+    real Git Bash / MSYS2 ``bash.exe`` placed later in User PATH.
+    """
+    path_env = os.environ.get("PATH", "")
+    if not path_env:
+        return None
+    names = ("bash.exe", "sh.exe") if platform.system().lower().startswith("win") else ("bash", "sh")
+    for raw_dir in path_env.split(os.pathsep):
+        entry = raw_dir.strip().strip('"')
+        if not entry:
+            continue
+        base = Path(entry)
+        for name in names:
+            cand = base / name
+            if cand.is_file() and not _is_wsl_bash_stub(cand):
+                return str(cand)
+    return None
+
+
 def _git_bash_candidate_paths() -> list[Path]:
     paths: list[Path] = []
+    seen: set[str] = set()
+
+    def _add_root(root: Path) -> None:
+        for rel in (("bin", "bash.exe"), ("usr", "bin", "bash.exe")):
+            cand = root.joinpath(*rel)
+            key = str(cand).replace("/", "\\").lower()
+            if key not in seen:
+                seen.add(key)
+                paths.append(cand)
+
+    # 1. Derive Git root from git.exe on PATH (Git for Windows puts Git\cmd on
+    # PATH by default, not Git\bin, to avoid shadowing Windows find/sort).
+    git_exe = shutil.which("git")
+    if git_exe:
+        try:
+            git_path = Path(git_exe).resolve()
+            for parent in (git_path.parent, git_path.parent.parent, git_path.parent.parent.parent):
+                _add_root(parent)
+        except OSError:
+            pass
+
+    # 2. Windows registry InstallPath fallback (when git itself is not on PATH).
+    if sys.platform.startswith("win"):
+        try:
+            import winreg
+
+            for hive, subkey in (
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\GitForWindows"),
+                (winreg.HKEY_CURRENT_USER, r"SOFTWARE\GitForWindows"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\GitForWindows"),
+            ):
+                try:
+                    with winreg.OpenKey(hive, subkey) as reg_key:
+                        install_path, _ = winreg.QueryValueEx(reg_key, "InstallPath")
+                        if install_path:
+                            _add_root(Path(str(install_path)))
+                except OSError:
+                    continue
+        except Exception:
+            pass
+
+    # 3. Standard install locations & MSYS2 fallbacks.
     for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
         base = os.environ.get(key, "").strip()
         if not base:
@@ -990,28 +1066,31 @@ def _git_bash_candidate_paths() -> list[Path]:
         root = Path(base)
         if key == "LOCALAPPDATA":
             root = root / "Programs"
-        paths.extend(
-            [
-                root / "Git" / "bin" / "bash.exe",
-                root / "Git" / "usr" / "bin" / "bash.exe",
-            ]
-        )
+        _add_root(root / "Git")
     home = os.environ.get("USERPROFILE", "").strip()
     if home:
-        paths.append(Path(home) / "scoop" / "apps" / "git" / "current" / "bin" / "bash.exe")
+        _add_root(Path(home) / "scoop" / "apps" / "git" / "current")
+    for msys_root in (Path(r"C:\msys64"), Path(r"D:\msys64")):
+        cand = msys_root / "usr" / "bin" / "bash.exe"
+        key = str(cand).replace("/", "\\").lower()
+        if key not in seen:
+            seen.add(key)
+            paths.append(cand)
     return paths
 
 
 def find_bash_executable() -> str | None:
-    """Resolve a usable bash binary, preferring Git Bash over WSL stubs on Windows."""
+    """Resolve a usable bash binary: explicit env vars -> full PATH scan -> Git install -> fallbacks."""
+    from_env = _bash_from_env_vars()
+    if from_env:
+        return from_env
     if platform.system().lower().startswith("win"):
+        from_path = _scan_path_for_bash()
+        if from_path:
+            return from_path
         for candidate in _git_bash_candidate_paths():
             if candidate.is_file():
                 return str(candidate)
-        for name in ("bash", "sh"):
-            found = shutil.which(name)
-            if found and not _is_wsl_bash_stub(found):
-                return found
         return None
     for name in ("bash", "sh"):
         found = shutil.which(name)
@@ -1304,11 +1383,15 @@ def _with_python_sitecustomize(root: Path, env: dict[str, str]) -> dict[str, str
     return env
 
 
+def _decode_process_bytes(raw: bytes | None) -> str:
+    """Decode managed-shell stdout/stderr (UTF-8 pipe first, active OS code page for native children, replace as last-resort safety net)."""
+    from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
+    return decode_os_subprocess_bytes(raw, prefer_utf8=True)
+
+
 def _decode_process_output(stdout: bytes | None, stderr: bytes | None) -> str:
-    raw = (stdout or b"") + (stderr or b"")
-    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-        return raw.decode("utf-16", errors="replace")
-    return raw.decode("utf-8", errors="replace")
+    return _decode_process_bytes(stdout) + _decode_process_bytes(stderr)
 
 
 def _platform_subdir() -> str:
@@ -2054,8 +2137,8 @@ async def _run_exec(
             except asyncio.TimeoutError:
                 stdout, stderr = b"", b""
         timed_out = True
-    out = stdout.decode("utf-8", errors="replace") if stdout else ""
-    err = stderr.decode("utf-8", errors="replace") if stderr else ""
+    out = _decode_process_bytes(stdout)
+    err = _decode_process_bytes(stderr)
     result = {
         "ok": proc.returncode == 0 and not timed_out,
         "argv": argv,
@@ -2357,21 +2440,37 @@ async def run_python_script(
     return result
 
 
-def _shell_argv(shell: str, script_path: Path) -> list[str]:
+def _ps_single_quote(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _shell_argv(shell: str, script_path: Path, args: list[str] | tuple[str, ...] = ()) -> list[str]:
     shell = (shell or "").lower()
-    if shell in {"powershell", "windows-powershell"}:
-        exe = shutil.which("powershell") or "powershell"
-        return [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)]
-    if shell in {"pwsh", "powershell7"}:
-        exe = shutil.which("pwsh") or "pwsh"
-        return [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)]
+    argv_args = [str(a) for a in (args or ())]
+    if _is_powershell_shell(shell):
+        exe_name = "powershell" if shell in {"powershell", "windows-powershell"} else "pwsh"
+        exe = shutil.which(exe_name) or exe_name
+        # Set UTF-8 console encoding BEFORE PowerShell parses script_path so
+        # pre-prologue ParserError diagnostics emit UTF-8 instead of OEM/GBK.
+        quoted_args = (" " + " ".join(_ps_single_quote(a) for a in argv_args)) if argv_args else ""
+        cmd = (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+            "[Console]::InputEncoding=[System.Text.Encoding]::UTF8; "
+            "$OutputEncoding=[System.Text.Encoding]::UTF8; "
+            f"& {_ps_single_quote(str(script_path))}{quoted_args}; "
+            "if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE } exit 1 }"
+        )
+        return [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd]
     if shell == "cmd":
         exe = shutil.which("cmd") or "cmd"
-        return [exe, "/c", str(script_path)]
+        return [exe, "/c", str(script_path), *argv_args]
     bash = find_bash_executable()
+    # Always pass POSIX forward-slash paths to bash/sh on Windows so neither
+    # Git Bash nor any POSIX wrapper strips Windows backslashes.
+    script_arg = script_path.as_posix() if platform.system().lower().startswith("win") else str(script_path)
     if shell == "sh":
-        return [bash or shutil.which("sh") or "sh", str(script_path)]
-    return [bash or "bash", str(script_path)]
+        return [bash or shutil.which("sh") or "sh", script_arg, *argv_args]
+    return [bash or "bash", script_arg, *argv_args]
 
 
 def _normalize_bash_newlines(script: str) -> str:
@@ -2429,6 +2528,24 @@ async def run_shell_script(
     if reason:
         return {"ok": False, "error": reason, "path": str(target)}
     shell_name = shell or _default_shell_for_ext(target.suffix)
+    if (
+        shell_name in {"bash", "sh"}
+        and platform.system().lower().startswith("win")
+        and not find_bash_executable()
+    ):
+        return {
+            "ok": False,
+            "error_code": "shell_unavailable",
+            "error": (
+                f"Requested shell `{shell_name}` is not available on Windows "
+                "(only the WSL System32 stub was found, which cannot execute Windows script paths directly)."
+            ),
+            "hint": _BASH_MISSING_HINT,
+            "path": str(target),
+            "relative_path": target.relative_to(root).as_posix(),
+            "shell": shell_name,
+            "retryable": True,
+        }
     # Normalize CRLF for bash/sh scripts written on Windows (heredoc-safe).
     if target.suffix.lower() == ".sh" or shell_name in {"bash", "sh"}:
         normalized = _normalize_bash_newlines(script)
@@ -2457,7 +2574,7 @@ async def run_shell_script(
             "venv_created": bool(venv.get("created")),
             "python_env_injected": True,
         }
-    argv = [*_shell_argv(shell_name, target), *argv_args]
+    argv = _shell_argv(shell_name, target, argv_args)
     result = await _run_exec(
         argv,
         root,
@@ -2634,6 +2751,15 @@ def _resolve_snippet_shell(
             "Script looks like bash (shebang/heredoc/Linux idioms) but bash/sh is "
             "not available. " + _BASH_MISSING_HINT + " Refusing to auto-route bash "
             "scripts to cmd/PowerShell.",
+        )
+
+    if shell_name in {"bash", "sh"} and is_win and not find_bash_executable():
+        return (
+            shell_name,
+            None,
+            f"Requested shell `{shell_name}` is not available on Windows "
+            "(only the WSL System32 stub was found, which strips backslashes from Windows script paths). "
+            + _BASH_MISSING_HINT,
         )
 
     if not is_win or not _is_powershell_shell(shell_name):

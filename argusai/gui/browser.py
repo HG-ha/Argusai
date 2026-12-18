@@ -270,15 +270,19 @@ class BrowserMixin:
         except (RuntimeError, ValueError) as exc:
             return {"ok": False, "error": str(exc), "engine": eng}
         try:
+            from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
             r = subprocess.run(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                text=True,
+                text=False,
                 timeout=900,
                 **quiet_subprocess_kwargs(),
             )
-            output = (r.stdout or "") + ("\n" + r.stderr if r.stderr else "")
+            out_s = decode_os_subprocess_bytes(r.stdout, prefer_utf8=True)
+            err_s = decode_os_subprocess_bytes(r.stderr, prefer_utf8=True)
+            output = out_s + ("\n" + err_s if err_s else "")
             if len(output) > 8000:
                 output = output[:4000] + "\n...\n" + output[-3500:]
             from argusai.core.browser.browser_locator import playwright_bundle_status

@@ -45,11 +45,13 @@ def run_class_dump(
     output_dir.mkdir(parents=True, exist_ok=True)
     started = time.time()
     cmd = [exe, "-H", "-o", str(output_dir), str(binary_path)]
+    from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
     try:
         proc = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            text=False,
             timeout=max(30, min(int(timeout_seconds or _DEFAULT_CLASS_DUMP_TIMEOUT), 3600)),
             check=False,
         )
@@ -63,11 +65,13 @@ def run_class_dump(
         }
     except OSError as exc:
         return {"ok": False, "error": str(exc), "command": cmd}
+    proc_stdout = decode_os_subprocess_bytes(proc.stdout, prefer_utf8=True)
+    proc_stderr = decode_os_subprocess_bytes(proc.stderr, prefer_utf8=True)
 
     headers = sorted(output_dir.glob("*.h"))
     elapsed = round(time.time() - started, 2)
-    stderr = (proc.stderr or "").strip()
-    stdout = (proc.stdout or "").strip()
+    stderr = proc_stderr.strip()
+    stdout = proc_stdout.strip()
     ok = proc.returncode == 0 or bool(headers)
     return {
         "ok": ok,

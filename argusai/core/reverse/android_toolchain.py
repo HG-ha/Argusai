@@ -52,7 +52,7 @@ def _terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
                 capture_output=True,
-                text=True,
+                text=False,
                 timeout=15,
                 check=False,
                 **quiet_subprocess_kwargs(),
@@ -87,12 +87,14 @@ def _run_cli(
     timeout_seconds: int,
     cwd: Path | None = None,
 ) -> dict[str, Any]:
+    from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
     try:
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
+            text=False,
             cwd=str(cwd) if cwd else None,
             start_new_session=sys.platform != "win32",
             **quiet_subprocess_kwargs(),
@@ -108,23 +110,23 @@ def _run_cli(
             "timed_out": False,
         }
     try:
-        stdout, stderr = proc.communicate(timeout=max(1, int(timeout_seconds)))
+        raw_out, raw_err = proc.communicate(timeout=max(1, int(timeout_seconds)))
     except subprocess.TimeoutExpired:
         _terminate_process_tree(proc)
-        stdout, stderr = proc.communicate(timeout=5)
+        raw_out, raw_err = proc.communicate(timeout=5)
         msg = f"command timed out after {timeout_seconds} seconds"
         return {
             "ok": False,
             "command": " ".join(cmd),
             "returncode": -1,
-            "stdout": (stdout or "").strip()[:8000],
-            "stderr": (stderr or "").strip()[:8000],
+            "stdout": decode_os_subprocess_bytes(raw_out, prefer_utf8=True).strip()[:8000],
+            "stderr": decode_os_subprocess_bytes(raw_err, prefer_utf8=True).strip()[:8000],
             "error": msg,
             "timed_out": True,
             "retryable": False,
         }
-    stdout = (stdout or "").strip()
-    stderr = (stderr or "").strip()
+    stdout = decode_os_subprocess_bytes(raw_out, prefer_utf8=True).strip()
+    stderr = decode_os_subprocess_bytes(raw_err, prefer_utf8=True).strip()
     ok = proc.returncode == 0
     return {
         "ok": ok,

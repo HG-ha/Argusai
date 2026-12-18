@@ -583,17 +583,16 @@ def foreground_window() -> dict[str, Any]:
 def _win_powershell(script: str, *, timeout: int = 60) -> tuple[bool, str]:
     import subprocess
 
-    from argusai.core.infra.win_stdio import quiet_subprocess_kwargs
+    from argusai.core.infra.win_stdio import decode_os_subprocess_bytes, quiet_subprocess_kwargs
     try:
-        out = subprocess.check_output(
-            ["powershell", "-NoProfile", "-Command", script],
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+        utf8_script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; " + script
+        raw = subprocess.check_output(
+            ["powershell", "-NoProfile", "-Command", utf8_script],
+            text=False,
             timeout=timeout,
             **quiet_subprocess_kwargs(),
         )
-        return True, out.strip()
+        return True, decode_os_subprocess_bytes(raw, prefer_utf8=True).strip()
     except Exception as e:
         return False, str(e)
 
@@ -1225,16 +1224,20 @@ def running_programs_summary() -> list[dict[str, Any]]:
     try:
         import subprocess
 
-        from argusai.core.infra.win_stdio import quiet_subprocess_kwargs
-        out = subprocess.check_output(
-            ["powershell", "-NoProfile", "-Command",
-             "Get-Process | Where-Object {$_.MainWindowTitle} | Select-Object -First 40 ProcessName,MainWindowTitle | ConvertTo-Json"],
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+        from argusai.core.infra.win_stdio import decode_os_subprocess_bytes, quiet_subprocess_kwargs
+        raw = subprocess.check_output(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                "Get-Process | Where-Object {$_.MainWindowTitle} | Select-Object -First 40 ProcessName,MainWindowTitle | ConvertTo-Json",
+            ],
+            text=False,
             timeout=15,
             **quiet_subprocess_kwargs(),
         )
+        out = decode_os_subprocess_bytes(raw, prefer_utf8=True)
         data = json.loads(out or "[]")
         if isinstance(data, dict):
             data = [data]

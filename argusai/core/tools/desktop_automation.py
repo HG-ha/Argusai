@@ -193,7 +193,7 @@ def desktop_notify(
             proc = subprocess.run(
                 ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
                 capture_output=True,
-                text=True,
+                text=False,
                 timeout=10,
                 env=env,
                 **quiet_subprocess_kwargs(),
@@ -209,16 +209,23 @@ def desktop_notify(
             proc = subprocess.run(
                 [notifier, "--app-name=ArgusAI", safe_title, safe_message],
                 capture_output=True,
-                text=True,
+                text=False,
                 timeout=10,
             )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "error": f"desktop notification failed: {exc}"}
 
     if proc.returncode != 0:
+        from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
+        err_msg = (
+            decode_os_subprocess_bytes(proc.stderr, prefer_utf8=False)
+            or decode_os_subprocess_bytes(proc.stdout, prefer_utf8=False)
+            or "desktop notification command failed"
+        )
         return {
             "ok": False,
-            "error": (proc.stderr or proc.stdout or "desktop notification command failed").strip()[:500],
+            "error": err_msg.strip()[:500],
         }
     return {"ok": True, "sent": True, "title": safe_title, "level": severity}
 
@@ -491,20 +498,25 @@ def desktop_observe(
             if "/" in rel or "\\" in rel:
                 out["screenshot_path"] = rel.replace("\\", "/")
             try:
+                from argusai.core.assistant.image_io import prepare_model_image_attachment
+
                 data = shot_path.read_bytes()
-                if len(data) <= 4_000_000:
-                    mime = str(cap.get("mime") or "image/jpeg")
-                    out["_assistant_attachments"] = [{
-                        "type": "image",
-                        "mime": mime,
-                        "name": shot_path.name,
-                        "data_base64": base64.b64encode(data).decode("ascii"),
-                    }]
+                mime = str(cap.get("mime") or "image/jpeg")
+                att, skip_reason = prepare_model_image_attachment(
+                    data,
+                    name=shot_path.name,
+                    mime=mime,
+                    max_bytes=4_000_000,
+                    path=str(out["screenshot_path"]),
+                    tool_name="desktop_observe",
+                )
+                if att is not None:
+                    out["_assistant_attachments"] = [att]
                     out["attached_to_model"] = True
                 else:
                     out["attached_to_model"] = False
-                    out["attachment_skipped_reason"] = (
-                        f"desktop screenshot too large for model attachment ({len(data)} bytes > 4000000)"
+                    out["attachment_skipped_reason"] = skip_reason.replace(
+                        "screenshot too large", "desktop screenshot too large"
                     )
             except Exception as e:
                 out["attached_to_model"] = False

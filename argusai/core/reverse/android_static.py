@@ -52,18 +52,23 @@ def _run_aapt_badging(path: Path) -> dict[str, Any] | None:
     info = detect_tool("aapt")
     if not info.get("available"):
         return None
+    from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
     try:
         proc = subprocess.run(
             [info["path"], "dump", "badging", str(path)],
             capture_output=True,
-            text=True,
+            text=False,
             timeout=30,
             check=False,
             **quiet_subprocess_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    text = (proc.stdout or proc.stderr or "").strip()
+    text = (
+        decode_os_subprocess_bytes(proc.stdout, prefer_utf8=True)
+        or decode_os_subprocess_bytes(proc.stderr, prefer_utf8=True)
+    ).strip()
     if not text or proc.returncode != 0:
         return {"ok": False, "error": text[:500] or "aapt failed"}
     package = ""

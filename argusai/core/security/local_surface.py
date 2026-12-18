@@ -12,16 +12,19 @@ from typing import Any
 
 def _run(cmd: list[str], timeout: int = 20) -> tuple[bool, str]:
     try:
+        from argusai.core.infra.win_stdio import decode_os_subprocess_bytes, quiet_subprocess_kwargs
+
         proc = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            text=False,
             timeout=timeout,
             check=False,
+            **quiet_subprocess_kwargs(),
         )
-        out = (proc.stdout or "") + (("\n" + proc.stderr) if proc.stderr else "")
+        stdout = decode_os_subprocess_bytes(proc.stdout, prefer_utf8=False)
+        stderr = decode_os_subprocess_bytes(proc.stderr, prefer_utf8=False)
+        out = stdout + (("\n" + stderr) if stderr else "")
         return proc.returncode == 0, out.strip()
     except Exception as exc:
         return False, str(exc)

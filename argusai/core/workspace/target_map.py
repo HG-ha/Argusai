@@ -911,10 +911,12 @@ def run_case_codec_hook(
         return {"ok": False, "applied": False, "error": f"codec script missing: {rel}", "data": payload}
     try:
         proc = subprocess.run(
-            [sys.executable, "-I", "-c", _CODEC_RUNNER],
+            [sys.executable, "-I", "-X", "utf8", "-c", _CODEC_RUNNER],
             input=json.dumps({"script_path": str(script_path), "fn_name": fn_name, "data": payload}),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=max(1.0, min(float(timeout or 8.0), 30.0)),
             check=False,
         )

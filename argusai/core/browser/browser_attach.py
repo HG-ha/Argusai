@@ -222,24 +222,36 @@ def kill_browser_processes(channel: str, timeout: float = 5.0) -> dict[str, Any]
     for name in names:
         try:
             if _os_key() == "win":
+                from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
                 r = subprocess.run(
                     ["taskkill", "/F", "/IM", name, "/T"],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
-                    text=True,
+                    text=False,
                     timeout=timeout,
                     **quiet_subprocess_kwargs(),
                 )
                 if r.returncode == 0:
                     killed.append(name)
                 else:
-                    msg = (r.stdout + r.stderr).strip()
+                    msg = (
+                        decode_os_subprocess_bytes(r.stdout, prefer_utf8=False)
+                        + decode_os_subprocess_bytes(r.stderr, prefer_utf8=False)
+                    ).strip()
                     # taskkill returns 128 when no process matched; that
                     # is fine — nothing to kill.
-                    if "not found" not in msg.lower() and "找不到" not in msg:
+                    if (
+                        r.returncode != 128
+                        and "not found" not in msg.lower()
+                        and "找不到" not in msg
+                        and "没有找到" not in msg
+                    ):
                         errors.append(f"{name}: {msg[:120]}")
             else:
-                r = subprocess.run(["pkill", "-x", name], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+                from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
+                r = subprocess.run(["pkill", "-x", name], stdin=subprocess.DEVNULL, capture_output=True, text=False, timeout=timeout)
                 if r.returncode in (0, 1):  # 1 = no processes matched
                     killed.append(name)
                 else:

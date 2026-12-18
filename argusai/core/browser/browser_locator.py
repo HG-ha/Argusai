@@ -177,12 +177,14 @@ def _probe_version(exe: Path) -> str:
         try:
             # Use PowerShell to query the file version. Cheap, no subprocess
             # exec of the browser itself which would actually launch it.
+            from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
             r = subprocess.run(
                 [
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    f"(Get-Item '{exe}').VersionInfo.ProductVersion",
+                    f"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; (Get-Item '{exe}').VersionInfo.ProductVersion",
                 ],
                 stdin=subprocess.DEVNULL,
                 capture_output=False,
@@ -192,25 +194,28 @@ def _probe_version(exe: Path) -> str:
                 stderr=subprocess.PIPE,
                 **quiet_subprocess_kwargs(),
             )
-            raw = (r.stdout or b"") + (r.stderr or b"")
-            if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
-                text = raw.decode("utf-16", errors="replace")
-            else:
-                text = raw.decode("utf-8", errors="replace")
+            text = decode_os_subprocess_bytes(r.stdout, prefer_utf8=True) + decode_os_subprocess_bytes(
+                r.stderr, prefer_utf8=True
+            )
             ver = text.strip().splitlines()
             return ver[0].strip() if ver else ""
         except Exception:
             return ""
     try:
+        from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
         r = subprocess.run(
             [str(exe), "--version"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
-            text=True,
+            text=False,
             timeout=4,
             **quiet_subprocess_kwargs(),
         )
-        line = (r.stdout or r.stderr or "").strip().splitlines()
+        out_text = decode_os_subprocess_bytes(r.stdout, prefer_utf8=True) or decode_os_subprocess_bytes(
+            r.stderr, prefer_utf8=True
+        )
+        line = out_text.strip().splitlines()
         if not line:
             return ""
         m = re.search(r"\d+\.\d+\.\d+\.\d+", line[0])
@@ -295,20 +300,22 @@ def _usable_node(path: Path) -> bool:
     if not path.is_file():
         return False
     try:
+        from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
         proc = subprocess.run(
             [str(path), "--version"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=10,
-            text=True,
+            text=False,
             **quiet_subprocess_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return False
     if proc.returncode != 0:
         return False
-    match = re.search(r"v?(\d+)", proc.stdout or "")
+    match = re.search(r"v?(\d+)", decode_os_subprocess_bytes(proc.stdout, prefer_utf8=True))
     return bool(match) and int(match.group(1)) >= 18
 
 

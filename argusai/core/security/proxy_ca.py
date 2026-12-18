@@ -102,6 +102,15 @@ def macos_login_keychain() -> Path:
     return modern
 
 
+def _decode_subprocess_output(stdout: bytes | str | None, stderr: bytes | str | None) -> str:
+    """Decode OS certificate-tool output using the current OS encoding directly."""
+    from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
+    return decode_os_subprocess_bytes(stdout, prefer_utf8=False) + decode_os_subprocess_bytes(
+        stderr, prefer_utf8=False
+    )
+
+
 def is_ca_trusted(cert_path: Path) -> bool:
     """Best-effort check whether the ArgusAI CA is in the user trust store."""
     if not cert_path.is_file():
@@ -119,12 +128,11 @@ def is_ca_trusted(cert_path: Path) -> bool:
             proc = subprocess.run(
                 ["certutil", "-user", "-store", "Root"],
                 capture_output=True,
-                text=True,
                 timeout=30,
                 check=False,
                 **quiet_subprocess_kwargs(),
             )
-            blob = (proc.stdout or "") + (proc.stderr or "")
+            blob = _decode_subprocess_output(proc.stdout, proc.stderr)
             trusted = CA_COMMON_NAME in blob or fp in blob.replace(" ", "").lower()
         elif sys_name == "darwin":
             # Presence in a keychain is not trust. ``verify-cert`` checks the
@@ -132,7 +140,6 @@ def is_ca_trusted(cert_path: Path) -> bool:
             proc = subprocess.run(
                 ["security", "verify-cert", "-c", str(cert_path)],
                 capture_output=True,
-                text=True,
                 timeout=30,
                 check=False,
             )
@@ -154,12 +161,11 @@ def install_ca_to_user_store(cert_path: Path) -> dict:
             proc = subprocess.run(
                 ["certutil", "-user", "-addstore", "Root", str(cert_path)],
                 capture_output=True,
-                text=True,
                 timeout=60,
                 check=False,
                 **quiet_subprocess_kwargs(),
             )
-            out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            out = _decode_subprocess_output(proc.stdout, proc.stderr).strip()
             if proc.returncode != 0 and "already in store" not in out.lower():
                 return {"ok": False, "error": out or f"certutil exit {proc.returncode}"}
             return {"ok": True, "message": out or "CA installed to Current User \\ Root"}
@@ -182,11 +188,10 @@ def install_ca_to_user_store(cert_path: Path) -> dict:
                     str(cert_path),
                 ],
                 capture_output=True,
-                text=True,
                 timeout=60,
                 check=False,
             )
-            out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            out = _decode_subprocess_output(proc.stdout, proc.stderr).strip()
             if proc.returncode != 0:
                 invalidate_trust_cache()
                 if is_ca_trusted(cert_path):
@@ -231,10 +236,10 @@ def uninstall_ca_from_user_store(cert_path: Path) -> dict:
             last_out = ""
             for cmd in attempts:
                 proc = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=60, check=False,
+                    cmd, capture_output=True, timeout=60, check=False,
                     **quiet_subprocess_kwargs(),
                 )
-                out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+                out = _decode_subprocess_output(proc.stdout, proc.stderr).strip()
                 last_out = out
                 lower = out.lower()
                 if proc.returncode == 0:
@@ -258,9 +263,9 @@ def uninstall_ca_from_user_store(cert_path: Path) -> dict:
             last_out = ""
             for cmd in attempts:
                 proc = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=60, check=False,
+                    cmd, capture_output=True, timeout=60, check=False,
                 )
-                out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+                out = _decode_subprocess_output(proc.stdout, proc.stderr).strip()
                 last_out = out
                 if proc.returncode == 0:
                     return {"ok": True, "message": out or "CA removed from login keychain"}

@@ -183,11 +183,13 @@ def _resolve_probe_path(probe: ToolProbe) -> str | None:
 
 
 def _run_version(path: str, args: tuple[str, ...]) -> tuple[str, str]:
+    from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
     try:
         proc = subprocess.run(
             [path, *args],
             capture_output=True,
-            text=True,
+            text=False,
             timeout=8,
             check=False,
             env=os.environ,
@@ -195,7 +197,10 @@ def _run_version(path: str, args: tuple[str, ...]) -> tuple[str, str]:
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return "", str(exc)
-    out = (proc.stdout or proc.stderr or "").strip()
+    out = (
+        decode_os_subprocess_bytes(proc.stdout, prefer_utf8=True)
+        or decode_os_subprocess_bytes(proc.stderr, prefer_utf8=True)
+    ).strip()
     first = out.splitlines()[0] if out else ""
     return first[:200], ""
 

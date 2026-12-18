@@ -492,3 +492,201 @@ def devnull_stdin_fd() -> int | None:
         return os.open(os.devnull, os.O_RDONLY)
     except OSError:
         return None
+
+
+def _normalize_codepage_name(name: str) -> str:
+    raw = str(name or "").strip().lower()
+    if not raw:
+        return ""
+    if raw in {"cp65001", "65001", "utf8", "utf_8"}:
+        return "utf-8"
+    return raw
+
+
+def os_native_encodings() -> tuple[str, ...]:
+    """Read the OS's real active console/ANSI encodings (unaffected by Python UTF-8 Mode).
+
+    Under ``PYTHONUTF8=1`` / ``-X utf8``, ``locale.getpreferredencoding(False)`` is
+    overridden to ``'utf-8'`` even when Win32 console utilities (``certutil``,
+    ``ipconfig``, ``cmd``, etc. spawned with ``CREATE_NO_WINDOW``) still write in
+    the active Windows OEM/ANSI code page. We query Win32 ``GetOEMCP()`` /
+    ``GetACP()`` and PEP 686 ``locale.getencoding()`` directly.
+    """
+    import locale
+
+    found: list[str] = []
+
+    def _add(enc: str) -> None:
+        norm = _normalize_codepage_name(enc)
+        if norm and norm not in found:
+            found.append(norm)
+
+    if sys.platform.startswith("win"):
+        try:
+            import ctypes
+
+            k32 = ctypes.windll.kernel32
+            for cp in (int(k32.GetOEMCP() or 0), int(k32.GetACP() or 0)):
+                if cp > 0:
+                    _add(f"cp{cp}")
+        except Exception:
+            pass
+
+    get_enc = getattr(locale, "getencoding", None)
+    if callable(get_enc):
+        try:
+            _add(get_enc())
+        except Exception:
+            pass
+    try:
+        _add(locale.getpreferredencoding(False))
+    except Exception:
+        pass
+    return tuple(found) or ("utf-8",)
+
+
+def _decode_single_segment(
+    raw: bytes,
+    order: list[str],
+    primary: str,
+) -> str:
+    seen: set[str] = set()
+    for enc in order:
+        key = _normalize_codepage_name(enc)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        try:
+            return raw.decode(key, errors="strict")
+        except (UnicodeDecodeError, LookupError):
+            continue
+    try:
+        return raw.decode(primary, errors="replace")
+    except LookupError:
+        return raw.decode("utf-8", errors="replace")
+
+
+def decode_os_subprocess_bytes(
+    raw: bytes | str | None,
+    *,
+    prefer_utf8: bool = False,
+) -> str:
+    """Decode subprocess bytes using the active encoding first, with fallback only as safety net.
+
+    - ``prefer_utf8=False`` (native OS tools such as ``certutil`` / ``taskkill``):
+      decode with the current OS encoding from :func:`os_native_encodings` first;
+      fall back to strict UTF-8 and finally ``errors='replace'`` only if strict decoding fails.
+    - ``prefer_utf8=True`` (managed shells where ArgusAI sets UTF-8 output):
+      decode as UTF-8 first; if mixed output (e.g. merged ``STDOUT`` log containing both
+      UTF-8 shell lines and native Win32 child code-page lines) fails strict UTF-8,
+      decode line-by-line so UTF-8 lines stay intact while native lines use
+      :func:`os_native_encodings`, with ``errors='replace'`` strictly as last resort.
+    """
+    if not raw:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        body = raw[3:]
+        try:
+            return body.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return decode_os_subprocess_bytes(body, prefer_utf8=True)
+
+    native = list(os_native_encodings())
+    order = ["utf-8", *native] if prefer_utf8 else [*native, "utf-8"]
+    primary = _normalize_codepage_name(order[0]) if order else "utf-8"
+
+    if prefer_utf8:
+        try:
+            return raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            if b"\n" in raw:
+                return "".join(
+                    _decode_single_segment(line, order, primary)
+                    for line in raw.splitlines(keepends=True)
+                )
+    return _decode_single_segment(raw, order, primary)
+
+
+def _trim_incomplete_multibyte_tail(raw: bytes, *, prefer_utf8: bool = True) -> bytes:
+    """Drop an incomplete trailing UTF-8 / DBCS sequence at a non-EOF chunk boundary."""
+    n = len(raw)
+    if n < 2:
+        return raw
+    # Check for an incomplete trailing 2..4 byte UTF-8 codepoint.
+    cont = 0
+    while cont < 3 and cont < n and 0x80 <= raw[n - 1 - cont] <= 0xBF:
+        cont += 1
+    lead_idx = n - 1 - cont
+    if lead_idx > 0:
+        lead = raw[lead_idx]
+        expected_cont = -1
+        if 0xC2 <= lead <= 0xDF:
+            expected_cont = 1
+        elif 0xE0 <= lead <= 0xEF:
+            expected_cont = 2
+        elif 0xF0 <= lead <= 0xF4:
+            expected_cont = 3
+        if expected_cont > 0 and cont < expected_cont:
+            # Confirm the preceding line prefix is valid UTF-8 so we don't trim valid DBCS pairs.
+            line_start = raw.rfind(b"\n", 0, lead_idx) + 1
+            try:
+                raw[line_start:lead_idx].decode("utf-8", errors="strict")
+                return raw[:lead_idx]
+            except UnicodeDecodeError:
+                pass
+    # Check for an incomplete trailing 2-byte OS native DBCS lead byte (e.g. cp936 / cp932).
+    for enc in os_native_encodings():
+        if enc == "utf-8":
+            continue
+        line_start = raw.rfind(b"\n") + 1
+        tail_line = raw[line_start:]
+        if len(tail_line) >= 2:
+            try:
+                tail_line.decode(enc, errors="strict")
+            except (UnicodeDecodeError, LookupError):
+                try:
+                    tail_line[:-1].decode(enc, errors="strict")
+                    return raw[:-1]
+                except (UnicodeDecodeError, LookupError):
+                    pass
+    return raw
+
+
+def decode_incremental_subprocess_chunk(
+    raw: bytes,
+    *,
+    max_chars: int,
+    at_eof: bool = True,
+    prefer_utf8: bool = True,
+) -> tuple[str, int]:
+    """Decode up to ``max_chars`` from a byte slice and return ``(text, consumed_bytes)``."""
+    if not raw or max_chars <= 0:
+        return "", 0
+    work = raw if at_eof else _trim_incomplete_multibyte_tail(raw, prefer_utf8=prefer_utf8)
+    if not work:
+        # Pathological tiny buffer (<4 bytes mid-codepoint): consume raw at replace boundary.
+        work = raw
+    text = decode_os_subprocess_bytes(work, prefer_utf8=prefer_utf8)
+    if len(text) <= max_chars:
+        return text, len(work)
+
+    # Binary-search exact raw byte boundary whose decoded length fits <= max_chars.
+    lo, hi = 1, len(work)
+    best_bytes = 1
+    best_text = text[:max_chars]
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate_raw = _trim_incomplete_multibyte_tail(work[:mid], prefer_utf8=prefer_utf8) or work[:mid]
+        candidate_text = decode_os_subprocess_bytes(candidate_raw, prefer_utf8=prefer_utf8)
+        if len(candidate_text) <= max_chars:
+            if candidate_text:
+                best_bytes = len(candidate_raw)
+                best_text = candidate_text
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return best_text, best_bytes

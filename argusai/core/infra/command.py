@@ -53,6 +53,10 @@ def host_from_target(target: str) -> str:
     raw = (target or "").strip()
     if not raw:
         return ""
+    try:
+        return str(ipaddress.ip_address(raw.strip("[]"))).lower()
+    except ValueError:
+        pass
     parsed = urlparse(raw if "://" in raw else f"//{raw}")
     host = parsed.hostname or raw.split("/")[0].split(":")[0]
     return host.strip("[]").lower()
@@ -64,8 +68,16 @@ def in_scope(target: str, scope: list[str]) -> bool:
         return False
     if not scope:
         return True
-    for item in scope:
-        item = item.lower().lstrip("*.").strip()
+    for raw_item in scope:
+        cleaned = str(raw_item or "").strip().lower()
+        if not cleaned:
+            continue
+        if cleaned == "*":
+            return True
+        item = host_from_target(cleaned)
+        if item == "*":
+            return True
+        item = item.lstrip("*.").strip()
         if not item:
             continue
         if host == item or host.endswith("." + item):
@@ -184,9 +196,11 @@ class CommandRunner:
         else:
             timed_out = False
 
+        from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
         duration_ms = int((time.time() - started) * 1000)
-        out = stdout.decode("utf-8", errors="replace")
-        err = stderr.decode("utf-8", errors="replace")
+        out = decode_os_subprocess_bytes(stdout, prefer_utf8=True)
+        err = decode_os_subprocess_bytes(stderr, prefer_utf8=True)
         if timed_out:
             log.warning(
                 "command.run_timeout command=%s target=%s duration_ms=%d stderr_head=%r",

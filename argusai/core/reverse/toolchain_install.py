@@ -186,12 +186,14 @@ def _download(url: str, dest: Path, *, timeout: int = 120) -> None:
 
 
 def _run(argv: list[str], *, cwd: Path | None = None, timeout: int = 600) -> dict[str, Any]:
+    from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
     try:
         proc = subprocess.run(
             argv,
             cwd=str(cwd) if cwd else None,
             capture_output=True,
-            text=True,
+            text=False,
             timeout=timeout,
             check=False,
             **quiet_subprocess_kwargs(),
@@ -201,8 +203,8 @@ def _run(argv: list[str], *, cwd: Path | None = None, timeout: int = 600) -> dic
     return {
         "ok": proc.returncode == 0,
         "returncode": proc.returncode,
-        "stdout": (proc.stdout or "")[:8000],
-        "stderr": (proc.stderr or "")[:8000],
+        "stdout": decode_os_subprocess_bytes(proc.stdout, prefer_utf8=True)[:8000],
+        "stderr": decode_os_subprocess_bytes(proc.stderr, prefer_utf8=True)[:8000],
         "argv": argv,
     }
 

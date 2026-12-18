@@ -158,6 +158,16 @@ class ShellSessionManager:
                 driver_path.write_bytes(b"\xef\xbb\xbf" + payload)
 
         argv = _interactive_argv(shell_name, driver_path)
+        if not argv:
+            return {
+                "ok": False,
+                "error": (
+                    f"Requested interactive shell `{shell_name}` is not available on Windows "
+                    "(install Git for Windows or use shell='powershell')."
+                ),
+                "error_code": "shell_unavailable",
+                "shell": shell_name,
+            }
 
         from argusai.core.infra.shell_proxy_inject import (
             apply_shell_proxy_injection,
@@ -175,7 +185,8 @@ class ShellSessionManager:
             child_env: dict[str, str] | None = _with_python_sitecustomize(root, injected_env)
             spawn_argv = wrap_argv_with_strict_net_sandbox(argv, proxy_meta)
         else:
-            child_env = env
+            child_env = dict(env if env is not None else os.environ)
+            child_env.setdefault("PYTHONIOENCODING", "utf-8")
             spawn_argv = argv
 
         ensure_valid_stdio()
@@ -666,18 +677,25 @@ def _read_log(path: Path, offset: int, max_chars: int) -> tuple[str, int]:
     if not path.exists():
         return "", offset
     try:
+        file_size = path.stat().st_size
+        start = max(0, offset)
         with path.open("rb") as fh:
-            fh.seek(max(0, offset))
-            raw = fh.read(max_chars * 4)
-            next_off = fh.tell()
+            fh.seek(start)
+            raw = fh.read(max(4, max_chars * 4))
+            at_eof = fh.tell() >= file_size
     except OSError:
         return "", offset
-    text = raw.decode("utf-8", errors="replace")
-    if len(text) > max_chars:
-        text = text[:max_chars]
-        # Keep next_offset consistent with what we return (approx).
-        next_off = offset + len(text.encode("utf-8", errors="replace"))
-    return text, next_off
+    if not raw:
+        return "", start
+    from argusai.core.infra.win_stdio import decode_incremental_subprocess_chunk
+
+    text, consumed = decode_incremental_subprocess_chunk(
+        raw,
+        max_chars=max_chars,
+        at_eof=at_eof,
+        prefer_utf8=True,
+    )
+    return text, start + consumed
 
 
 def _close_session_handles(session: ShellSession) -> None:
@@ -822,11 +840,18 @@ def _interactive_argv(shell_name: str, driver_path: Path) -> list[str]:
         # Use PowerShell driver under the hood — cmd has no clean stdin REPL.
         exe = shutil.which("powershell") or "powershell"
         return [exe, "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(driver_path)]
+    from argusai.core.workspace.session_sandbox import find_bash_executable
+
+    is_win = platform.system().lower().startswith("win")
+    driver_arg = driver_path.as_posix() if is_win else str(driver_path)
+    bash_exe = find_bash_executable()
+    if is_win and not bash_exe:
+        return []
     if shell_name == "sh":
-        exe = shutil.which("sh") or "sh"
-        return [exe, str(driver_path)]
-    exe = shutil.which("bash") or "bash"
-    return [exe, str(driver_path)]
+        exe = bash_exe or shutil.which("sh") or "sh"
+        return [exe, driver_arg]
+    exe = bash_exe or shutil.which("bash") or "bash"
+    return [exe, driver_arg]
 
 
 __all__ = [

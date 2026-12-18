@@ -351,21 +351,23 @@ def _run_readonly(
     argv: list[str],
     *,
     timeout_seconds: int,
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    runner: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
 ) -> dict[str, Any]:
+    from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
     try:
         proc = runner(
             argv,
             capture_output=True,
-            text=True,
+            text=False,
             timeout=max(1, min(int(timeout_seconds or 15), 60)),
             check=False,
             **quiet_subprocess_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "blocked": True, "error": str(exc)}
-    stdout = proc.stdout or ""
-    stderr = proc.stderr or ""
+    stdout = decode_os_subprocess_bytes(proc.stdout, prefer_utf8=False)
+    stderr = decode_os_subprocess_bytes(proc.stderr, prefer_utf8=False)
     combined = f"{stdout}\n{stderr}".lower()
     blocked_signals = (
         "access is denied",

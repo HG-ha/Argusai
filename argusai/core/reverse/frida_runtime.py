@@ -190,11 +190,13 @@ def _stop_session(session: FridaSession) -> dict[str, Any]:
 def _read_log_file(path: Path) -> tuple[str, bool]:
     if not path.exists():
         return "", False
+    from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
     data = path.read_bytes()
     truncated = len(data) > _MAX_LOG_BYTES
     if truncated:
         data = data[:_MAX_LOG_BYTES]
-    text = data.decode("utf-8", errors="replace")
+    text = decode_os_subprocess_bytes(data, prefer_utf8=True)
     preview = text if len(text) <= _PREVIEW_CHARS else text[:_PREVIEW_CHARS] + "\n…"
     return preview, truncated
 
@@ -263,15 +265,17 @@ def run_frida(
 
     timeout = max(1, min(int(timeout_seconds or 30), 600))
 
+    from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
     try:
-        log_handle = log_file.open("w", encoding="utf-8")
-        session._log_handle = log_handle
         if background:
+            log_handle = log_file.open("wb")
+            session._log_handle = log_handle
             proc = subprocess.Popen(
                 cmd,
                 stdout=log_handle,
                 stderr=subprocess.STDOUT,
-                text=True,
+                text=False,
                 **quiet_subprocess_kwargs(),
             )
             session.proc = proc
@@ -287,18 +291,22 @@ def run_frida(
                 "toolchain": toolchain,
             }
 
+        log_handle = log_file.open("w", encoding="utf-8", errors="replace")
+        session._log_handle = log_handle
         proc = subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            text=False,
             timeout=timeout,
             check=False,
             **quiet_subprocess_kwargs(),
         )
-        log_handle.write(proc.stdout or "")
-        if proc.stderr:
+        out_text = decode_os_subprocess_bytes(proc.stdout, prefer_utf8=True)
+        err_text = decode_os_subprocess_bytes(proc.stderr, prefer_utf8=True)
+        log_handle.write(out_text)
+        if err_text:
             log_handle.write("\n--- stderr ---\n")
-            log_handle.write(proc.stderr)
+            log_handle.write(err_text)
         log_handle.close()
         session._log_handle = None
         session.state = "stopped" if proc.returncode == 0 else "failed"

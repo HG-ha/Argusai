@@ -1209,16 +1209,18 @@ def installer_unpack(
         argv += ["--password", str(password).strip()]
     argv.append(str(sample))
 
+    from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
     try:
         proc = subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout_seconds,
+            argv, capture_output=True, text=False, timeout=timeout_seconds,
             check=False, **quiet_subprocess_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "error": f"innoextract failed: {exc}"}
 
-    stdout = proc.stdout or ""
-    stderr = proc.stderr or ""
+    stdout = decode_os_subprocess_bytes(proc.stdout, prefer_utf8=True)
+    stderr = decode_os_subprocess_bytes(proc.stderr, prefer_utf8=True)
     lower = (stderr + "\n" + stdout).lower()
 
     if proc.returncode != 0:
@@ -1768,14 +1770,19 @@ def frida_list_devices(api: Any, **kwargs: Any) -> dict[str, Any]:
     else:
         cmd = [info["path"]]
         label = "frida-ls-devices"
+    from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=15, check=False,
+            cmd, capture_output=True, text=False, timeout=15, check=False,
             **quiet_subprocess_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "error": str(exc)}
-    text = (proc.stdout or proc.stderr or "").strip()
+    text = (
+        decode_os_subprocess_bytes(proc.stdout, prefer_utf8=True)
+        or decode_os_subprocess_bytes(proc.stderr, prefer_utf8=True)
+    ).strip()
     return {"ok": proc.returncode == 0, "command": label, "devices_text": text[:8000], "toolchain": info}
 
 
@@ -1791,14 +1798,19 @@ def frida_list_processes(
     cmd = [info["path"]]
     if device:
         cmd.extend(["-D", str(device)])
+    from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
+
     try:
         proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=20, check=False,
+            cmd, capture_output=True, text=False, timeout=20, check=False,
             **quiet_subprocess_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"ok": False, "error": str(exc)}
-    text = (proc.stdout or proc.stderr or "").strip()
+    text = (
+        decode_os_subprocess_bytes(proc.stdout, prefer_utf8=True)
+        or decode_os_subprocess_bytes(proc.stderr, prefer_utf8=True)
+    ).strip()
     return {"ok": proc.returncode == 0, "processes_text": text[:12000], "device": device or "local", "toolchain": info}
 
 

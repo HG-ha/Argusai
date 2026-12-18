@@ -561,3 +561,35 @@ def test_desktop_notify_suppresses_channel_turns_and_focused_gui() -> None:
 
     assert channel == {"ok": True, "sent": False, "reason": "channel_turn"}
     assert focused == {"ok": True, "sent": False, "reason": "app_focused"}
+
+
+def test_desktop_observe_downscales_model_attachment(monkeypatch, tmp_path) -> None:
+    from PIL import Image
+
+    class Settings:
+        data_root = str(tmp_path)
+
+    class SettingsMgr:
+        def get(self) -> Settings:
+            return Settings()
+
+    class Api:
+        settings_mgr = SettingsMgr()
+
+    def fake_capture(path, *, monitor=None, max_width=1920, jpeg_quality=90):  # noqa: ARG001
+        path.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (2400, 1600), (10, 20, 30)).save(path, format="PNG")
+        return {"ok": True, "path": str(path), "mime": "image/png", "size": path.stat().st_size}
+
+    monkeypatch.setattr(dc, "list_monitors", lambda: [{
+        "index": 0, "primary": True, "left": 0, "top": 0, "width": 2400, "height": 1600, "right": 2400, "bottom": 1600,
+    }])
+    monkeypatch.setattr(dc, "foreground_window", lambda: {"ok": True, "title": "ArgusAI"})
+    monkeypatch.setattr(dc, "capture_screenshot", fake_capture)
+
+    out = da.desktop_observe(Api(), mode="foreground", screenshot=True, _session_id="sess-downscale")
+    assert out["attached_to_model"] is True
+    att = out["_assistant_attachments"][0]
+    assert att["mime"] == "image/jpeg"
+    assert att["width"] == 1568
+    assert att["tool"] == "desktop_observe"
