@@ -181,17 +181,47 @@ if [[ -n "$ICNS_SRC" && -f "$ICNS_SRC" ]]; then
 fi
 
 # HFS+ keeps Finder background pictures more reliably than APFS disk images.
-hdiutil create \
-    -volname "$VOL_NAME" \
-    -srcfolder "$STAGE" \
-    -ov \
-    -fs HFS+ \
-    -format UDRW \
-    "$RW_DMG" >/dev/null
+# Retry only transient disk-arbitration / Spotlight contention on headless CI runners.
+for attempt in 1 2 3; do
+    if LC_ALL=C hdiutil create \
+        -volname "$VOL_NAME" \
+        -srcfolder "$STAGE" \
+        -ov \
+        -fs HFS+ \
+        -format UDRW \
+        "$RW_DMG" >/dev/null 2>"$WORK/create.stderr"; then
+        break
+    else
+        status=$?
+    fi
+    cat "$WORK/create.stderr" >&2
+    if [[ "$attempt" == 3 ]] || \
+        grep -Eiq 'No space left|not enough space|invalid argument|invalid option|unrecognized option|permission denied|read-only file system' "$WORK/create.stderr" || \
+        ! grep -Eiq 'Resource temporarily unavailable|Resource busy|Device or resource busy' "$WORK/create.stderr"; then
+        exit "$status"
+    fi
+    echo "Temporary image creation contention; retrying ($attempt/3)." >&2
+    rm -f "$RW_DMG"
+    sleep "$attempt"
+done
 
 # A private mount point also lets simultaneous builds use the same volume name.
 ATTACH_STARTED=1
-hdiutil attach -readwrite -noverify -noautoopen -mountpoint "$MOUNT" "$RW_DMG" >"$WORK/attach.stdout"
+for attempt in 1 2 3; do
+    if LC_ALL=C hdiutil attach -readwrite -noverify -noautoopen -mountpoint "$MOUNT" "$RW_DMG" >"$WORK/attach.stdout" 2>"$WORK/attach.stderr"; then
+        break
+    else
+        status=$?
+    fi
+    cat "$WORK/attach.stderr" >&2
+    if [[ "$attempt" == 3 ]] || \
+        grep -Eiq 'No space left|not enough space|invalid argument|invalid option|unrecognized option|permission denied|read-only file system' "$WORK/attach.stderr" || \
+        ! grep -Eiq 'Resource temporarily unavailable|Resource busy|Device or resource busy' "$WORK/attach.stderr"; then
+        exit "$status"
+    fi
+    echo "Temporary image attach contention; retrying ($attempt/3)." >&2
+    sleep "$attempt"
+done
 image_attached && mountpoint_active || { echo "failed to mount $RW_DMG at $MOUNT" >&2; exit 1; }
 
 if command -v SetFile >/dev/null 2>&1; then

@@ -508,6 +508,9 @@ jobs:
           # GNU ld can exhaust AArch64's +/-128 MiB CALL26/JUMP26 range for
           # this large Nuitka binary. lld inserts range-extension thunks.
           LDFLAGS: ${{ matrix.runtime == 'linux-arm64' && '-fuse-ld=lld' || '' }}
+          # Free macos-15 runners have 3 vCPU / 7 GB RAM; keeping Nuitka single-job
+          # avoids clang memory spikes that cause runner heartbeat timeouts.
+          ARGUSAI_BUILD_JOBS: ${{ matrix.runtime == 'macos-arm64' && '1' || env.ARGUSAI_BUILD_JOBS }}
         run: uv run --locked --group build python build.py ${{ matrix.build_args }} --skip-webui
       - name: Smoke-test packaged CLI and version
         shell: python
@@ -624,6 +627,7 @@ jobs:
       - name: Build Shell portable package
         env:
           LDFLAGS: ${{ matrix.runtime == 'linux-arm64' && '-fuse-ld=lld' || '' }}
+          ARGUSAI_BUILD_JOBS: ${{ matrix.runtime == 'macos-arm64' && '1' || env.ARGUSAI_BUILD_JOBS }}
         run: uv run --locked --group build python build.py --edition shell --output-dir dist-shell
       - name: Smoke-test packaged Shell services
         shell: python
