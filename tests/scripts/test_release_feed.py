@@ -161,7 +161,13 @@ def test_release_feed_sync_waits_for_publish_and_preserves_main():
     assert job["steps"][0]["with"]["ref"] == "main"
     sync = next(step["run"] for step in job["steps"] if step.get("name", "").startswith("Generate metadata"))
     assert '"HEAD:main"' in sync and '"--force"' not in sync
-    assert "--verify-live" in job["steps"][-1]["run"]
+    hook = next(step for step in job["steps"] if step.get("name", "").startswith("Request Pages deployment"))
+    verify = next(step for step in job["steps"] if step.get("name", "").startswith("Verify the public feed"))
+    assert hook["continue-on-error"] == "true"
+    assert verify["continue-on-error"] == "true"
+    assert "--verify-live" in verify["run"]
+    assert "CLOUDFLARE_PAGES_DEPLOY_HOOK" in job.get("env", {})
+    assert job["steps"][-1]["name"] == "Record website synchronization"
 
 
 def test_native_update_regressions_run_after_tools_and_before_compilation():

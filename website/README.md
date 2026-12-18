@@ -50,9 +50,7 @@ v0.1.3 更新日志已补录；从 v0.1.4 开始，更新日志中的生成区�
 
 `Release packages` 工作流在五个平台打包、源码归档和 Release 上传均成功后，才运行官网同步任务。它重新核验正式 Release、Git tag 的源提交、六个包与各自的校验文件，以及发布说明是否与源提交一致；随后在最新 `main` 上生成清单和更新日志，采用普通快进推送。主分支同期有新提交时会重新生成，稳定版不能回退，已发布版本的清单不能原地替换。
 
-官网继续使用现有 Pages Git 集成。也可在 Pages 控制台为 `main` 创建 Deploy Hook，把完整 URL 保存到仓库 Actions Secret `CLOUDFLARE_PAGES_DEPLOY_HOOK`；发布流程会在提交官网变更后主动触发它。Hook URL 是凭据，不要写入源码。该方式不需要向客户端提供 GitHub Token 或 CF 凭据。
-
-最后一步会轮询公网清单，确认部署内容与已验证 Release 一致。若 Git 集成未触发或部署失败，该步骤会失败，提示检查 Pages，而不会把“已提交源码”视为“已上线”。GitHub Token 产生的事件不会递归触发普通 Actions 工作流；Pages 是独立的 Git 集成，仍需以上线核验为准。
+官网继续使用现有 Pages Git 集成。发布流程先把版本清单和更新日志提交到 `main`，再尝试触发 Deploy Hook 并校验公网清单；Cloudflare 配额、Hook 或公网校验失败不会阻止 GitHub Release 发布。官网是否已经上线，可在 Cloudflare Pages 控制台查看。
 
 本地维护或补同步一个已经完整发布的版本：
 

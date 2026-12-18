@@ -947,6 +947,7 @@ jobs:
                   raise SystemExit("Could not fast-forward the website update; no force push was attempted")
               time.sleep(3)
       - name: Request Pages deployment when a deploy hook is configured
+        continue-on-error: true
         shell: python
         run: |
           import os
@@ -966,6 +967,11 @@ jobs:
               except (HTTPError, URLError, TimeoutError):
                   raise SystemExit("Cloudflare Pages deploy hook failed; inspect the Pages dashboard") from None
           else:
-              print("Using the existing Cloudflare Pages Git integration; verifying the deployed feed next.")
+              print("Using the existing Cloudflare Pages Git integration.")
       - name: Verify the public feed after deployment
+        continue-on-error: true
         run: python scripts/release_feed.py --tag "$RELEASE_TAG" --commit "$SOURCE_COMMIT" --verify-live
+      - name: Record website synchronization
+        run: |
+          echo "Generated website update files were pushed to main."
+          echo "Static-site deployment is managed separately by the configured site host."
