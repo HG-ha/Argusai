@@ -1923,14 +1923,31 @@ function formatToolElapsed(startedAt, now, limitSeconds) {
 
 let suppressWindowScroll = false
 let scrollWindowRaf = 0
+let lastObservedScrollTop = -1
 
 function resetRenderWindowForTail(tab) {
   if (!tab) return
+  lastObservedScrollTop = -1
   const len = Array.isArray(tab.messages) ? tab.messages.length : 0
   tab.showAllMessages = false
   tab.renderWindowEnd = null
   tab.unseenWhileReading = 0
-  tab.renderWindowStart = len > RENDER_WINDOW_TRIGGER ? Math.max(0, len - RENDER_WINDOW_SIZE) : 0
+  if (len <= RENDER_WINDOW_TRIGGER) {
+    tab.renderWindowStart = 0
+    return
+  }
+  // Count backwards by visible messages so tool-heavy sessions (with many hidden
+  // or 1-line collapsed steps) start with enough real scrollable height above bottom.
+  let idx = len
+  let visibleCount = 0
+  const maxRawScan = RENDER_WINDOW_MAX
+  while (idx > 0 && visibleCount < RENDER_WINDOW_SIZE && (len - idx) < maxRawScan) {
+    idx -= 1
+    if (hasVisibleMessagePayload(tab.messages[idx], idx)) {
+      visibleCount += 1
+    }
+  }
+  tab.renderWindowStart = Math.max(0, idx)
 }
 
 function adjustRenderWindowAfterAppendTab(tab, { role = '' } = {}) {
@@ -1964,6 +1981,17 @@ function adjustRenderWindowAfterAppendTab(tab, { role = '' } = {}) {
   tab.renderWindowEnd = null
 }
 
+function findAnchorMessageNode(container, targetUid) {
+  if (!container || !targetUid) return null
+  const nodes = container.querySelectorAll('.msg[data-msg-uid]')
+  for (const node of nodes) {
+    if (node.getAttribute('data-msg-uid') === targetUid && !node.classList.contains('hidden')) {
+      return node
+    }
+  }
+  return null
+}
+
 function captureVisibleScrollAnchor(nextStart, nextEnd) {
   const el = msgContainer.value
   if (!el) return null
@@ -1979,9 +2007,11 @@ function captureVisibleScrollAnchor(nextStart, nextEnd) {
   }
   let fallback = null
   for (const node of nodes) {
+    if (node.classList.contains('hidden')) continue
     const uid = node.getAttribute('data-msg-uid')
     if (!uid || !allowedUids.has(uid)) continue
     const rect = node.getBoundingClientRect()
+    if (rect.height <= 0) continue
     if (!fallback) fallback = { uid, offsetTop: rect.top - containerRect.top }
     if (rect.bottom > containerRect.top + 8) {
       return {
@@ -2007,6 +2037,21 @@ function captureVisibleScrollAnchor(nextStart, nextEnd) {
   }
 }
 
+function restoreScrollAnchorOnContainer(container, anchor) {
+  if (!container || !anchor) return false
+  if (anchor.uid) {
+    const target = findAnchorMessageNode(container, anchor.uid)
+    if (target) {
+      const delta = (target.getBoundingClientRect().top - container.getBoundingClientRect().top) - anchor.offsetTop
+      if (Math.abs(delta) > 0.5) {
+        container.scrollTop += delta
+      }
+      return true
+    }
+  }
+  return false
+}
+
 function applyRenderWindowWithAnchor(nextStart, nextEnd) {
   const el = msgContainer.value
   const anchor = captureVisibleScrollAnchor(nextStart, nextEnd)
@@ -2019,33 +2064,22 @@ function applyRenderWindowWithAnchor(nextStart, nextEnd) {
   nextTick(() => {
     const container = msgContainer.value || el
     if (container && anchor) {
-      let restored = false
-      if (anchor.uid) {
-        const target = container.querySelector(`.msg[data-msg-uid="${anchor.uid}"]`)
-        if (target) {
-          const delta = (target.getBoundingClientRect().top - container.getBoundingClientRect().top) - anchor.offsetTop
-          if (Math.abs(delta) > 0.5) {
-            container.scrollTop += delta
-          }
-          restored = true
-        }
-      }
+      const restored = restoreScrollAnchorOnContainer(container, anchor)
       if (!restored) {
         const dh = container.scrollHeight - anchor.prevScrollHeight
         if (Math.abs(dh) > 0.5) {
           container.scrollTop = Math.max(0, anchor.prevScrollTop + dh)
         }
       }
+      lastObservedScrollTop = container.scrollTop
     }
     requestAnimationFrame(() => {
-      suppressWindowScroll = false
-      // If user dragged the scrollbar thumb all the way to the edge and more
-      // history still sits beyond the prefetched slice, keep sliding smoothly.
-      const c = msgContainer.value
-      if (!c) return
-      if (c.scrollTop < 48 && hiddenEarlierCount.value > 0 && !autoFollowScroll.value) {
-        loadEarlierMessages()
+      const c = msgContainer.value || container
+      if (c && anchor) {
+        restoreScrollAnchorOnContainer(c, anchor)
+        lastObservedScrollTop = c.scrollTop
       }
+      suppressWindowScroll = false
     })
   })
 }
@@ -2054,17 +2088,37 @@ function ensureScrollableTailWindow() {
   nextTick(() => {
     const el = msgContainer.value
     if (!el || hiddenEarlierCount.value <= 0) return
-    // If most tail messages are compact/folded so the viewport isn't even
-    // scrollable yet, pull earlier messages automatically so scrolling up works.
-    if (el.scrollHeight <= el.clientHeight + 120) {
-      const nextStart = Math.max(0, renderWindowStart.value - RENDER_WINDOW_STEP)
+    // Keep at least ~1 extra viewport of real scrollable history buffered above
+    // bottom so minor upward wheel scrolls never trigger immediate DOM prepends.
+    const minBufferPx = Math.max(640, Math.round(el.clientHeight * 0.85))
+    if (el.scrollHeight <= el.clientHeight + minBufferPx) {
+      const nextStart = stepEarlierWindowIndex(renderWindowStart.value)
       if (nextStart < renderWindowStart.value) {
         renderWindowStart.value = nextStart
-        if (autoFollowScroll.value) scrollToBottomNow()
+        if (autoFollowScroll.value) {
+          scrollToBottomNow()
+          lastObservedScrollTop = el.scrollTop
+        }
         ensureScrollableTailWindow()
       }
     }
   })
+}
+
+function stepEarlierWindowIndex(currentStart) {
+  const all = messages.value
+  let idx = Math.max(0, Number(currentStart) || 0)
+  let visibleAdded = 0
+  let rawAdded = 0
+  const maxRawStep = RENDER_WINDOW_STEP * 3
+  while (idx > 0 && visibleAdded < RENDER_WINDOW_STEP && rawAdded < maxRawStep) {
+    idx -= 1
+    rawAdded += 1
+    if (hasVisibleMessagePayload(all[idx], idx)) {
+      visibleAdded += 1
+    }
+  }
+  return idx
 }
 
 function loadEarlierMessages() {
@@ -2073,10 +2127,11 @@ function loadEarlierMessages() {
   autoFollowScroll.value = false
   showAllMessages.value = false
   const curEnd = renderWindowEnd.value == null ? total : Math.min(total, renderWindowEnd.value)
-  const nextStart = Math.max(0, renderWindowStart.value - RENDER_WINDOW_STEP)
+  const nextStart = stepEarlierWindowIndex(renderWindowStart.value)
+  if (nextStart >= renderWindowStart.value) return
   let nextEnd = renderWindowEnd.value
-  // Dynamically fold messages far below the viewport so DOM count stays bounded
-  // even when scrolling up through hundreds of turns.
+  // Dynamically fold messages far below the viewport only when the active DOM
+  // slice exceeds RENDER_WINDOW_MAX.
   if (curEnd - nextStart > RENDER_WINDOW_MAX) {
     nextEnd = Math.min(total, nextStart + RENDER_WINDOW_MAX)
     if (nextEnd >= total) nextEnd = null
@@ -5286,6 +5341,15 @@ function isNearBottom(threshold = 80) {
   return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold
 }
 
+function onMessageWheel(ev) {
+  if (suppressWindowScroll || !ev || ev.deltaY >= 0) return
+  const el = msgContainer.value
+  if (!el) return
+  if (el.scrollTop <= 4 && hiddenEarlierCount.value > 0) {
+    loadEarlierMessages()
+  }
+}
+
 function onMessageScroll() {
   if (suppressWindowScroll) return
   if (scrollWindowRaf) return
@@ -5293,36 +5357,39 @@ function onMessageScroll() {
     scrollWindowRaf = 0
     const el = msgContainer.value
     if (!el || suppressWindowScroll) return
-    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    const curScrollTop = el.scrollTop
+    const prevScrollTop = lastObservedScrollTop
+    lastObservedScrollTop = curScrollTop
+    const scrolledUp = prevScrollTop < 0 || curScrollTop < prevScrollTop - 0.5
+    const scrolledDown = prevScrollTop >= 0 && curScrollTop > prevScrollTop + 0.5
+    const distFromBottom = el.scrollHeight - curScrollTop - el.clientHeight
     const nearBottom = distFromBottom <= 80
     const atLiveTail = nearBottom && hiddenLaterCount.value === 0
     autoFollowScroll.value = atLiveTail
     if (atLiveTail) {
       unseenWhileReading.value = 0
-      // Returned to live bottom: dynamically collapse far-above history back
-      // to a lean tail window so long sessions stay crisp and fast.
+      // Returned to live bottom: only collapse far-above history when the open
+      // DOM window actually exceeded RENDER_WINDOW_MAX, preventing scroll bounce.
       const total = messages.value.length
-      if (!showAllMessages.value && total > RENDER_WINDOW_TRIGGER) {
-        const desiredStart = Math.max(0, total - RENDER_WINDOW_SIZE)
-        if (desiredStart > renderWindowStart.value + Math.floor(RENDER_WINDOW_STEP / 2)) {
-          suppressWindowScroll = true
-          renderWindowStart.value = desiredStart
-          renderWindowEnd.value = null
-          nextTick(() => {
-            scrollToBottomNow()
-            requestAnimationFrame(() => {
-              suppressWindowScroll = false
-            })
+      if (!showAllMessages.value && (total - renderWindowStart.value) > RENDER_WINDOW_MAX) {
+        suppressWindowScroll = true
+        resetRenderWindowForTail(activeTab.value)
+        nextTick(() => {
+          scrollToBottomNow()
+          ensureScrollableTailWindow()
+          requestAnimationFrame(() => {
+            if (msgContainer.value) lastObservedScrollTop = msgContainer.value.scrollTop
+            suppressWindowScroll = false
           })
-        }
+        })
       }
       return
     }
-    if (el.scrollTop < RENDER_EDGE_PREFETCH_PX && hiddenEarlierCount.value > 0) {
+    if (scrolledUp && curScrollTop < RENDER_EDGE_PREFETCH_PX && hiddenEarlierCount.value > 0) {
       loadEarlierMessages()
       return
     }
-    if (distFromBottom < RENDER_EDGE_PREFETCH_PX && hiddenLaterCount.value > 0) {
+    if (scrolledDown && distFromBottom < RENDER_EDGE_PREFETCH_PX && hiddenLaterCount.value > 0) {
       loadLaterMessages()
     }
   })
@@ -8390,7 +8457,7 @@ watch(input, (newVal) => {
 
       <!-- Messages -->
       <div class="assistant-body-wrap">
-      <div class="assistant-body" ref="msgContainer" @scroll.passive="onMessageScroll">
+      <div class="assistant-body" ref="msgContainer" @scroll.passive="onMessageScroll" @wheel.passive="onMessageWheel">
         <div v-if="!messages.length" class="muted" style="text-align:center;padding:40px 20px">
           {{ t('assistant.placeholder') }}
         </div>
@@ -12452,10 +12519,12 @@ button.composer-control:focus-visible {
   align-items: flex-start;
   gap: 9px;
 }
-.msg.is-sealed:not(.hidden) {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
-}
+/* Do NOT put content-visibility: auto with a guessed 120px intrinsic height on
+   .msg.is-sealed inside an overflow-anchor: none windowed scroller: off-screen
+   prepended rows report fake 120px heights during nextTick anchor restoration and
+   then snap to their real heights (32px collapsed steps vs 600px prose) as the
+   user scrolls up, shifting the reading position violently. DOM size is already
+   bounded by renderedMessages + v-memo. */
 .msg.hidden {
   display: none;
 }

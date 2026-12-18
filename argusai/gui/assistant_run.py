@@ -1014,11 +1014,32 @@ class AssistantRunMixin:
             if _acp_cancel_requested():
                 handle.request_cancel()
 
-        def _checkpoint() -> None:
+        acp_ckpt_state = {"first_done": False, "last_mono": 0.0}
+
+        def _checkpoint(*, force: bool = False) -> None:
             if not branch_committed:
                 return
+            now_mono = time.monotonic()
+            if (
+                not force
+                and acp_ckpt_state["first_done"]
+                and not getattr(session, "_pending", None)
+                and len(getattr(session, "history", ()) or ()) >= 120
+                and (now_mono - acp_ckpt_state["last_mono"]) < 1.5
+            ):
+                return
             try:
-                self._save_session(session_path, session, "" if preserve_session_name else session_name)
+                try:
+                    self._save_session(
+                        session_path,
+                        session,
+                        "" if preserve_session_name else session_name,
+                        persist_index=force or not acp_ckpt_state["first_done"],
+                    )
+                except TypeError:
+                    self._save_session(session_path, session, "" if preserve_session_name else session_name)
+                acp_ckpt_state["first_done"] = True
+                acp_ckpt_state["last_mono"] = now_mono
             except Exception as exc:
                 debug_log(f"acp_session_checkpoint_failed session_id={session_id} error={exc}")
 
@@ -1161,7 +1182,7 @@ class AssistantRunMixin:
         except Exception as exc:
             if not branch_committed:
                 return {"ok": False, "error": str(exc), "status": "ai_error", "regenerate_rolled_back": True}
-            _checkpoint()
+            _checkpoint(force=True)
             raise
         finally:
             self._active_acp_turns.pop(session_id, None)
@@ -1293,7 +1314,7 @@ class AssistantRunMixin:
                     final_blocks.extend(found)
                     break
 
-        _checkpoint()
+        _checkpoint(force=True)
         if preserve_session_name:
             has_saved_name, saved_name = _persisted_session_name(session_path)
             session_name = saved_name if has_saved_name else "新会话"
@@ -1616,19 +1637,40 @@ class AssistantRunMixin:
                     return label[:30] + ("..." if len(label) > 30 else "")
             return "新会话"
 
-        def _persist_session_now() -> None:
-            """Flush the in-memory session to disk RIGHT NOW.
+        ckpt_state = {"first_done": False, "last_mono": 0.0}
+
+        def _persist_session_now(*, force: bool = False) -> None:
+            """Flush the in-memory session to disk (coalesced mid-turn on large transcripts, synchronous on boundaries).
 
             Wired up as the session's ``on_checkpoint`` callback (Fix A)
-            and also called from the ``finally`` block (Fix B) so any
-            exception path still leaves an up-to-date snapshot. Failures
-            here are intentionally swallowed — losing a single
-            checkpoint must not kill the whole assistant turn.
+            and also called with ``force=True`` from the ``finally`` block
+            (Fix B) so any completion, cancellation, confirmation pause, or
+            exception path leaves a 100% up-to-date snapshot and index.
             """
+            now_mono = time.monotonic()
+            if (
+                not force
+                and ckpt_state["first_done"]
+                and not getattr(session, "_pending", None)
+                and len(getattr(session, "history", ()) or ()) >= 120
+                and (now_mono - ckpt_state["last_mono"]) < 1.5
+            ):
+                return
             try:
                 # Keep the title read and write inside _save_session's lock.
                 name = "" if preserve_session_name else _resolve_session_name()
-                self._save_session(session_path, session, name)
+                try:
+                    self._save_session(
+                        session_path,
+                        session,
+                        name,
+                        persist_index=force or not ckpt_state["first_done"],
+                    )
+                except TypeError:
+                    # Test doubles overriding _save_session(path, session, name) without keyword args.
+                    self._save_session(session_path, session, name)
+                ckpt_state["first_done"] = True
+                ckpt_state["last_mono"] = now_mono
             except Exception as save_err:
                 debug_log(f"assistant_checkpoint_failed session_id={session_id} error={save_err}")
 
@@ -1734,7 +1776,7 @@ class AssistantRunMixin:
                 # if ``session.chat`` re-raised. Without this a network
                 # blowup in round 47 of an 80-round agent loop would
                 # silently revert the user's history to round 0.
-                _persist_session_now()
+                _persist_session_now(force=True)
                 # Release the turn's pooled HTTP client. The provider is
                 # rebuilt from current settings on every turn (above), so the
                 # one we used here is discarded — close it on this turn's loop

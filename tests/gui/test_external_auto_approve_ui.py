@@ -84,6 +84,7 @@ const services = {
   showToast: (...args) => toasts.push(args),
   applySessionThinking() {}, clearActiveTool() {}, recomputeBadge() {}, persistTabs() {},
   mcpPermissionKey: () => '', isPendingUserDecisionBlock: () => false,
+  visibleMessageText: (message) => String(message?.text || '').trim(),
   handleCardAction: (...args) => streamCalls.push(args),
   buildContextSnapshot: async () => ({}), props: { page: 'assistant' },
   autoFollowScroll: ref(false),
@@ -95,8 +96,8 @@ const names = ['plainJson', 'clearPendingTools', 'setPendingFromResponse',
   'applySessionAssistantPolicy', 'findPendingUserDecisionBlock', 'autoPickDecisionResponse',
   'drainPendingAfterAutoApprove', 'toggleAutoApproveMode', 'isExternalPendingTool',
   'canResolvePendingWhileSending', 'markExternalConfirmationResolved',
-  'applyExternalConfirmationReceipt', 'hydrateExternalPendingBlock', 'appendStreamBlock',
-  'startTrackedAssistantTurn', 'submitPendingBatch'];
+  'applyExternalConfirmationReceipt', 'hydrateExternalPendingBlock', 'isModelAuthoredBlock',
+  'appendStreamBlock', 'startTrackedAssistantTurn', 'submitPendingBatch'];
 const present = names.filter(name => extract(name));
 const ui = new Function('services', 'with (services) {\n'
   + present.map(name => extract(name)).join('\n')

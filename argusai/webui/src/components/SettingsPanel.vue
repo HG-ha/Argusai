@@ -114,6 +114,8 @@ const settings = reactive({
     max_toolless_continue_decisions: 0,
     max_budget_restarts: 10,
     round_signature_hard_stop: 4,
+    auto_compact_ratio: 0.6,
+    compact_llm_checkpoint: false,
     tool_result_keep_last: 20,
     tool_result_summary_cap: 500,
     turn_deadline_seconds: 604800,
@@ -254,6 +256,54 @@ const assistantTurnDeadlineOptions = computed(() => {
   }
   return base
 })
+
+let lastPositiveAutoCompactRatio = 0.6
+const assistantAutoCompactPresets = [50, 60, 75, 85]
+const assistantToolPolicyTab = ref('always_allow')
+
+function applyAutoCompactPreset(pct) {
+  assistantAutoCompactPercent.value = pct
+}
+
+function normalizeAutoCompactRatio(raw) {
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return 0.6
+  const num = Number(raw)
+  if (!Number.isFinite(num)) return 0.6
+  if (num <= 0) return 0
+  return Math.round(Math.max(30, Math.min(95, num * 100))) / 100
+}
+
+const assistantAutoCompactPercent = computed({
+  get() {
+    const ratio = Number(settings.assistant?.auto_compact_ratio)
+    if (!Number.isFinite(ratio) || ratio <= 0) {
+      return Math.round(lastPositiveAutoCompactRatio * 100)
+    }
+    return Math.round(Math.max(30, Math.min(95, ratio * 100)))
+  },
+  set(val) {
+    if (val === null || val === undefined || val === '') return
+    const num = Number(val)
+    if (!Number.isFinite(num)) return
+    if (num <= 0) {
+      settings.assistant.auto_compact_ratio = 0
+      return
+    }
+    const normalized = Math.round(Math.max(30, Math.min(95, num))) / 100
+    lastPositiveAutoCompactRatio = normalized
+    settings.assistant.auto_compact_ratio = normalized
+  },
+})
+
+function toggleAssistantAutoCompact(enabled) {
+  if (enabled) {
+    settings.assistant.auto_compact_ratio = lastPositiveAutoCompactRatio || 0.6
+  } else {
+    const cur = normalizeAutoCompactRatio(settings.assistant?.auto_compact_ratio)
+    if (cur > 0) lastPositiveAutoCompactRatio = cur
+    settings.assistant.auto_compact_ratio = 0
+  }
+}
 
 // Derived sub-paths surfaced by the backend (read-only preview).
 // Updated every time settings reload or data_root changes locally.
@@ -836,6 +886,8 @@ async function load() {
       max_toolless_continue_decisions: 0,
       max_budget_restarts: 10,
       round_signature_hard_stop: 4,
+      auto_compact_ratio: 0.6,
+    compact_llm_checkpoint: false,
       tool_result_keep_last: 20,
       tool_result_summary_cap: 500,
       turn_deadline_seconds: 604800,
@@ -860,6 +912,10 @@ async function load() {
       settings.assistant.tool_always_allow = [...DEFAULT_TOOL_ALWAYS_ALLOW]
     }
     settings.assistant.auto_approve = settings.assistant.auto_approve === true
+    const loadedAutoCompact = normalizeAutoCompactRatio(settings.assistant.auto_compact_ratio)
+    settings.assistant.auto_compact_ratio = loadedAutoCompact
+    settings.assistant.compact_llm_checkpoint = settings.assistant.compact_llm_checkpoint === true
+    if (loadedAutoCompact > 0) lastPositiveAutoCompactRatio = loadedAutoCompact
     settings.user_habits = {
       speaking_style: '',
       task_focus: '',
@@ -1620,6 +1676,8 @@ function buildSettingsPayload({ commitDrafts = false } = {}) {
   const rawDeadline = Number(settings.assistant?.turn_deadline_seconds)
   const assistant = {
     ...settings.assistant,
+    auto_compact_ratio: normalizeAutoCompactRatio(settings.assistant?.auto_compact_ratio),
+    compact_llm_checkpoint: settings.assistant?.compact_llm_checkpoint === true,
     turn_deadline_seconds: Number.isFinite(rawDeadline)
       ? Math.max(0, Math.min(604800, Math.trunc(rawDeadline)))
       : 604800,
@@ -3868,171 +3926,308 @@ watch(() => route.params.section, (section) => {
           <span class="settings-scope">{{ t('settings.aiScopeGlobal') }}</span>
         </div>
       </div>
-      <div class="settings-section-content">
-      <div class="form-row">
-        <div class="form-col">
-          <label>{{ t('settings.assistantAutoApprove') }}</label>
-          <div style="display:flex;align-items:center;min-height:34px">
-            <NSwitch v-model:value="settings.assistant.auto_approve" />
-          </div>
-          <div class="hint">{{ t('settings.assistantAutoApproveHint') }}</div>
-        </div>
-        <div class="form-col">
-          <label>{{ t('settings.teamMaxParallel') }}</label>
-          <NInputNumber
-            v-model:value="settings.assistant.team_max_parallel"
-            :min="1"
-            :max="64"
-            :step="1"
-            style="width:140px"
-          />
-          <div class="hint">{{ t('settings.teamMaxParallelHint') }}</div>
-        </div>
-      </div>
-      <div class="form-row">
-        <div class="form-col">
-          <label>{{ t('settings.assistantTurnDeadline') }}</label>
-          <NSelect
-            v-model:value="settings.assistant.turn_deadline_seconds"
-            :options="assistantTurnDeadlineOptions"
-          />
-          <div class="hint">{{ t('settings.assistantTurnDeadlineHint') }}</div>
-        </div>
-        <div class="form-col">
-          <label>{{ t('settings.assistantDesktopNotifications') }}</label>
-          <div style="display:flex;align-items:center;min-height:34px">
-            <NSwitch v-model:value="settings.assistant.desktop_notifications" @update:value="enableDesktopNotifications" />
-            <button v-if="state.platform === 'darwin'" class="ghost tiny" type="button" @click="selectSettingsSection('macos_permissions')">{{ t('macosPermissions.title') }}</button>
-          </div>
-          <div class="hint">{{ t('settings.assistantDesktopNotificationsHint') }}</div>
-        </div>
-      </div>
-      <div class="form-row">
-        <div class="form-col">
-          <label>{{ t('settings.assistantCronWebhookHost') }}</label>
-          <input v-model="settings.assistant.cron_webhook_host" type="text" placeholder="127.0.0.1" />
-          <div class="hint">{{ t('settings.assistantCronWebhookHostHint') }}</div>
-        </div>
-        <div class="form-col">
-          <label>{{ t('settings.assistantCronWebhookPort') }}</label>
-          <input v-model.number="settings.assistant.cron_webhook_port" type="number" min="1" max="65535" />
-          <div class="hint">{{ t('settings.assistantCronWebhookPortHint') }}</div>
-        </div>
-      </div>
-      <div class="form-row">
-        <div class="form-col">
-          <label>{{ t('settings.assistantThinkingEffort') }}</label>
-          <NSelect
-            v-model:value="settings.assistant.thinking_effort"
-            :options="assistantThinkingEffortOptions"
-          />
-          <div class="hint">{{ t('settings.assistantThinkingEffortHint') }}</div>
-        </div>
-        <div class="form-col">
-          <label>{{ t('settings.assistantDefaultShell') }}</label>
-          <NSelect
-            v-model:value="settings.assistant.default_shell"
-            :options="defaultShellOptions"
-          />
-          <div class="hint">{{ t('settings.assistantDefaultShellHint') }}</div>
-        </div>
-      </div>
-      <div class="form-row">
-        <div class="form-col-full">
-          <label>{{ t('settings.assistantAutoArchiveTools') }}</label>
-          <div class="assistant-tool-actions">
-            <NButton size="tiny" @click="setAssistantArchiveRecommended">{{ t('settings.assistantArchiveRecommended') }}</NButton>
-            <NButton size="tiny" quaternary @click="addAssistantArchiveByKind('http')">{{ t('settings.assistantArchiveAddHttp') }}</NButton>
-            <NButton size="tiny" quaternary @click="addAssistantArchiveByKind('browser')">{{ t('settings.assistantArchiveAddBrowser') }}</NButton>
-            <NButton size="tiny" quaternary @click="addAssistantArchiveByKind('sqli')">{{ t('settings.assistantArchiveAddSqli') }}</NButton>
-            <NButton size="tiny" quaternary @click="selectAllAssistantArchiveTools">{{ t('settings.assistantArchiveSelectAll') }}</NButton>
-            <NButton size="tiny" quaternary @click="clearAssistantArchiveTools">{{ t('settings.assistantArchiveClear') }}</NButton>
-            <span class="hint">{{ t('settings.assistantArchiveSelected', { count: (settings.assistant.auto_archive_tools || []).length }) }}</span>
-          </div>
-          <ListToolbar
-            v-model="archiveToolQuery"
-            :placeholder="t('settings.assistantAutoArchiveToolsPlaceholder')"
-            @focusin="loadAssistantToolOptions"
-          />
-          <div class="assistant-tool-panel" @focusin="loadAssistantToolOptions">
-            <label
-              v-for="tool in archiveToolPageItems"
-              :key="tool.value"
-              class="assistant-tool-row"
-              :class="{ selected: assistantToolSelected(tool.value) }"
-            >
-              <input
-                type="checkbox"
-                :name="'assistant-archive-' + tool.value"
-                :aria-label="tool.name || tool.value"
-                :checked="assistantToolSelected(tool.value)"
-                @change="toggleAssistantArchiveTool(tool.value, $event.target.checked)"
-              />
-              <span class="assistant-tool-main">
-                <span class="assistant-tool-name">{{ tool.name || tool.value }}</span>
-                <span v-if="tool.description" class="assistant-tool-desc">{{ tool.description }}</span>
-              </span>
-              <NTag v-if="tool.risk" size="small" :bordered="false" :type="tool.risk === 'high' ? 'error' : tool.risk === 'medium' ? 'warning' : 'default'">
-                {{ tool.risk }}
-              </NTag>
-            </label>
-            <div v-if="!archiveToolTotal" class="assistant-tool-empty">
-              {{ t('settings.assistantArchiveNoTools') }}
+      <div class="settings-section-content assistant-settings-body">
+        <!-- Group 1: Execution & Safety -->
+        <section class="settings-group">
+          <div class="settings-group-head">
+            <div>
+              <h3>{{ t('settings.assistantGroupExecutionTitle') }}</h3>
+              <p>{{ t('settings.assistantGroupExecutionHint') }}</p>
             </div>
           </div>
-          <ListPager
-            v-model:page="archiveToolPage"
-            v-model:page-size="archiveToolPageSize"
-            :page-count="archiveToolPageCount"
-            :total="archiveToolTotal"
-          />
-          <div class="hint">{{ t('settings.assistantAutoArchiveToolsHint') }}</div>
-        </div>
-      </div>
-      <div class="form-row">
-        <div class="form-col-full">
-          <label>{{ t('settings.assistantToolAlwaysAllow') }}</label>
-          <div class="assistant-tool-actions">
-            <NButton size="tiny" @click="setAssistantAlwaysAllowRecommended">{{ t('settings.assistantAlwaysAllowRecommended') }}</NButton>
-            <span class="hint">{{ t('settings.assistantAlwaysAllowSelected', { count: (settings.assistant.tool_always_allow || []).length }) }}</span>
-          </div>
-          <ListToolbar
-            v-model="alwaysAllowToolQuery"
-            :placeholder="t('settings.assistantAutoArchiveToolsPlaceholder')"
-            @focusin="loadAssistantToolOptions"
-          />
-          <div class="assistant-tool-panel" @focusin="loadAssistantToolOptions">
-            <label
-              v-for="tool in alwaysAllowToolPageItems"
-              :key="'allow-' + tool.value"
-              class="assistant-tool-row"
-              :class="{ selected: assistantAlwaysAllowSelected(tool.value) }"
-            >
-              <input
-                type="checkbox"
-                :name="'assistant-always-allow-' + tool.value"
-                :aria-label="tool.name || tool.value"
-                :checked="assistantAlwaysAllowSelected(tool.value)"
-                @change="toggleAssistantAlwaysAllowTool(tool.value, $event.target.checked)"
-              />
-              <span class="assistant-tool-main">
-                <span class="assistant-tool-name">{{ tool.name || tool.value }}</span>
-                <span v-if="tool.description" class="assistant-tool-desc">{{ tool.description }}</span>
-              </span>
-            </label>
-            <div v-if="!alwaysAllowToolTotal" class="assistant-tool-empty">
-              {{ t('settings.assistantArchiveNoTools') }}
+          <div class="assistant-toggle-list">
+            <div class="assistant-setting-row">
+              <div class="assistant-setting-copy">
+                <label>{{ t('settings.assistantAutoApprove') }}</label>
+                <div class="hint">{{ t('settings.assistantAutoApproveHint') }}</div>
+              </div>
+              <div class="assistant-setting-control">
+                <NSwitch v-model:value="settings.assistant.auto_approve" />
+              </div>
+            </div>
+            <div class="assistant-setting-row">
+              <div class="assistant-setting-copy">
+                <label>{{ t('settings.assistantDesktopNotifications') }}</label>
+                <div class="hint">{{ t('settings.assistantDesktopNotificationsHint') }}</div>
+              </div>
+              <div class="assistant-setting-control">
+                <button
+                  v-if="state.platform === 'darwin'"
+                  class="ghost tiny"
+                  type="button"
+                  @click="selectSettingsSection('macos_permissions')"
+                >
+                  {{ t('macosPermissions.title') }}
+                </button>
+                <NSwitch v-model:value="settings.assistant.desktop_notifications" @update:value="enableDesktopNotifications" />
+              </div>
             </div>
           </div>
-          <ListPager
-            v-model:page="alwaysAllowToolPage"
-            v-model:page-size="alwaysAllowToolPageSize"
-            :page-count="alwaysAllowToolPageCount"
-            :total="alwaysAllowToolTotal"
-          />
-          <div class="hint">{{ t('settings.assistantToolAlwaysAllowHint') }}</div>
-        </div>
-      </div>
+          <div class="form-row assistant-grid-row">
+            <div class="form-col">
+              <label>{{ t('settings.assistantThinkingEffort') }}</label>
+              <NSelect
+                v-model:value="settings.assistant.thinking_effort"
+                :options="assistantThinkingEffortOptions"
+              />
+              <div class="hint">{{ t('settings.assistantThinkingEffortHint') }}</div>
+            </div>
+            <div class="form-col">
+              <label>{{ t('settings.assistantDefaultShell') }}</label>
+              <NSelect
+                v-model:value="settings.assistant.default_shell"
+                :options="defaultShellOptions"
+              />
+              <div class="hint">{{ t('settings.assistantDefaultShellHint') }}</div>
+            </div>
+          </div>
+          <div class="form-row assistant-grid-row">
+            <div class="form-col">
+              <label>{{ t('settings.assistantTurnDeadline') }}</label>
+              <NSelect
+                v-model:value="settings.assistant.turn_deadline_seconds"
+                :options="assistantTurnDeadlineOptions"
+              />
+              <div class="hint">{{ t('settings.assistantTurnDeadlineHint') }}</div>
+            </div>
+            <div class="form-col">
+              <label>{{ t('settings.teamMaxParallel') }}</label>
+              <NInputNumber
+                v-model:value="settings.assistant.team_max_parallel"
+                :min="1"
+                :max="64"
+                :step="1"
+                style="width:100%"
+              />
+              <div class="hint">{{ t('settings.teamMaxParallelHint') }}</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Group 2: Context Compaction & Memory -->
+        <section class="settings-group">
+          <div class="settings-group-head">
+            <div>
+              <h3>{{ t('settings.assistantGroupContextTitle') }}</h3>
+              <p>{{ t('settings.assistantGroupContextHint') }}</p>
+            </div>
+          </div>
+          <div class="assistant-toggle-list">
+            <div class="assistant-setting-row">
+              <div class="assistant-setting-copy">
+                <label>{{ t('settings.assistantAutoCompactRatio') }}</label>
+                <div class="hint">{{ t('settings.assistantAutoCompactRatioHint') }}</div>
+                <div v-if="Number(settings.assistant.auto_compact_ratio) > 0" class="assistant-compact-presets">
+                  <button
+                    v-for="pct in assistantAutoCompactPresets"
+                    :key="pct"
+                    type="button"
+                    class="assistant-preset-chip"
+                    :class="{ active: assistantAutoCompactPercent === pct }"
+                    @click="applyAutoCompactPreset(pct)"
+                  >
+                    {{ pct }}%
+                  </button>
+                </div>
+              </div>
+              <div class="assistant-setting-control assistant-compact-control">
+                <NTag v-if="Number(settings.assistant.auto_compact_ratio) <= 0" size="small" :bordered="false">
+                  {{ t('settings.assistantAutoCompactDisabled') }}
+                </NTag>
+                <NInputNumber
+                  v-else
+                  v-model:value="assistantAutoCompactPercent"
+                  :aria-label="t('settings.assistantAutoCompactRatio')"
+                  :min="30"
+                  :max="95"
+                  :step="5"
+                  size="small"
+                  style="width:110px"
+                >
+                  <template #suffix>%</template>
+                </NInputNumber>
+                <NSwitch
+                  :value="Number(settings.assistant.auto_compact_ratio) > 0"
+                  :aria-label="t('settings.assistantAutoCompactRatio')"
+                  @update:value="toggleAssistantAutoCompact"
+                />
+              </div>
+            </div>
+            <div
+              class="assistant-setting-row"
+              :class="{ disabled: Number(settings.assistant.auto_compact_ratio) <= 0 }"
+            >
+              <div class="assistant-setting-copy">
+                <label>{{ t('settings.assistantCompactLlmCheckpoint') }}</label>
+                <div class="hint">{{ t('settings.assistantCompactLlmCheckpointHint') }}</div>
+              </div>
+              <div class="assistant-setting-control">
+                <NSwitch
+                  v-model:value="settings.assistant.compact_llm_checkpoint"
+                  :disabled="Number(settings.assistant.auto_compact_ratio) <= 0"
+                  :aria-label="t('settings.assistantCompactLlmCheckpoint')"
+                />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Group 3: Tool Permissions & Result Archiving -->
+        <section class="settings-group">
+          <div class="settings-group-head">
+            <div>
+              <h3>{{ t('settings.assistantGroupToolsTitle') }}</h3>
+              <p>{{ t('settings.assistantGroupToolsHint') }}</p>
+            </div>
+            <div class="assistant-tool-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                class="assistant-tool-tab"
+                :class="{ active: assistantToolPolicyTab === 'always_allow' }"
+                :aria-selected="assistantToolPolicyTab === 'always_allow'"
+                @click="assistantToolPolicyTab = 'always_allow'; loadAssistantToolOptions()"
+              >
+                <span>{{ t('settings.assistantToolAlwaysAllow') }}</span>
+                <span class="assistant-tool-tab-count">{{ (settings.assistant.tool_always_allow || []).length }}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="assistant-tool-tab"
+                :class="{ active: assistantToolPolicyTab === 'archive' }"
+                :aria-selected="assistantToolPolicyTab === 'archive'"
+                @click="assistantToolPolicyTab = 'archive'; loadAssistantToolOptions()"
+              >
+                <span>{{ t('settings.assistantAutoArchiveTools') }}</span>
+                <span class="assistant-tool-tab-count">{{ (settings.assistant.auto_archive_tools || []).length }}</span>
+              </button>
+            </div>
+          </div>
+
+          <div v-if="assistantToolPolicyTab === 'always_allow'" class="assistant-tool-tab-pane">
+            <div class="assistant-tool-actions">
+              <NButton size="tiny" @click="setAssistantAlwaysAllowRecommended">{{ t('settings.assistantAlwaysAllowRecommended') }}</NButton>
+              <span class="hint">{{ t('settings.assistantAlwaysAllowSelected', { count: (settings.assistant.tool_always_allow || []).length }) }}</span>
+            </div>
+            <ListToolbar
+              v-model="alwaysAllowToolQuery"
+              :placeholder="t('settings.assistantAutoArchiveToolsPlaceholder')"
+              @focusin="loadAssistantToolOptions"
+            />
+            <div class="assistant-tool-panel" @focusin="loadAssistantToolOptions">
+              <label
+                v-for="tool in alwaysAllowToolPageItems"
+                :key="'allow-' + tool.value"
+                class="assistant-tool-row"
+                :class="{ selected: assistantAlwaysAllowSelected(tool.value) }"
+              >
+                <input
+                  type="checkbox"
+                  :name="'assistant-always-allow-' + tool.value"
+                  :aria-label="tool.name || tool.value"
+                  :checked="assistantAlwaysAllowSelected(tool.value)"
+                  @change="toggleAssistantAlwaysAllowTool(tool.value, $event.target.checked)"
+                />
+                <span class="assistant-tool-main">
+                  <span class="assistant-tool-name">{{ tool.name || tool.value }}</span>
+                  <span v-if="tool.description" class="assistant-tool-desc">{{ tool.description }}</span>
+                </span>
+              </label>
+              <div v-if="!alwaysAllowToolTotal" class="assistant-tool-empty">
+                {{ t('settings.assistantArchiveNoTools') }}
+              </div>
+            </div>
+            <ListPager
+              v-model:page="alwaysAllowToolPage"
+              v-model:page-size="alwaysAllowToolPageSize"
+              :page-count="alwaysAllowToolPageCount"
+              :total="alwaysAllowToolTotal"
+            />
+            <div class="hint">{{ t('settings.assistantToolAlwaysAllowHint') }}</div>
+          </div>
+
+          <div v-else class="assistant-tool-tab-pane">
+            <div class="assistant-tool-actions">
+              <NButton size="tiny" @click="setAssistantArchiveRecommended">{{ t('settings.assistantArchiveRecommended') }}</NButton>
+              <NButton size="tiny" quaternary @click="addAssistantArchiveByKind('http')">{{ t('settings.assistantArchiveAddHttp') }}</NButton>
+              <NButton size="tiny" quaternary @click="addAssistantArchiveByKind('browser')">{{ t('settings.assistantArchiveAddBrowser') }}</NButton>
+              <NButton size="tiny" quaternary @click="addAssistantArchiveByKind('sqli')">{{ t('settings.assistantArchiveAddSqli') }}</NButton>
+              <NButton size="tiny" quaternary @click="selectAllAssistantArchiveTools">{{ t('settings.assistantArchiveSelectAll') }}</NButton>
+              <NButton size="tiny" quaternary @click="clearAssistantArchiveTools">{{ t('settings.assistantArchiveClear') }}</NButton>
+              <span class="hint">{{ t('settings.assistantArchiveSelected', { count: (settings.assistant.auto_archive_tools || []).length }) }}</span>
+            </div>
+            <ListToolbar
+              v-model="archiveToolQuery"
+              :placeholder="t('settings.assistantAutoArchiveToolsPlaceholder')"
+              @focusin="loadAssistantToolOptions"
+            />
+            <div class="assistant-tool-panel" @focusin="loadAssistantToolOptions">
+              <label
+                v-for="tool in archiveToolPageItems"
+                :key="tool.value"
+                class="assistant-tool-row"
+                :class="{ selected: assistantToolSelected(tool.value) }"
+              >
+                <input
+                  type="checkbox"
+                  :name="'assistant-archive-' + tool.value"
+                  :aria-label="tool.name || tool.value"
+                  :checked="assistantToolSelected(tool.value)"
+                  @change="toggleAssistantArchiveTool(tool.value, $event.target.checked)"
+                />
+                <span class="assistant-tool-main">
+                  <span class="assistant-tool-name">{{ tool.name || tool.value }}</span>
+                  <span v-if="tool.description" class="assistant-tool-desc">{{ tool.description }}</span>
+                </span>
+                <NTag v-if="tool.risk" size="small" :bordered="false" :type="tool.risk === 'high' ? 'error' : tool.risk === 'medium' ? 'warning' : 'default'">
+                  {{ tool.risk }}
+                </NTag>
+              </label>
+              <div v-if="!archiveToolTotal" class="assistant-tool-empty">
+                {{ t('settings.assistantArchiveNoTools') }}
+              </div>
+            </div>
+            <ListPager
+              v-model:page="archiveToolPage"
+              v-model:page-size="archiveToolPageSize"
+              :page-count="archiveToolPageCount"
+              :total="archiveToolTotal"
+            />
+            <div class="hint">{{ t('settings.assistantAutoArchiveToolsHint') }}</div>
+          </div>
+        </section>
+
+        <!-- Group 4: Scheduled Task Webhook -->
+        <section class="settings-group">
+          <div class="settings-group-head">
+            <div>
+              <h3>{{ t('settings.assistantGroupWebhookTitle') }}</h3>
+              <p>{{ t('settings.assistantGroupWebhookHint') }}</p>
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="form-col">
+              <label>{{ t('settings.assistantCronWebhookHost') }}</label>
+              <NInput
+                v-model:value="settings.assistant.cron_webhook_host"
+                placeholder="127.0.0.1"
+              />
+              <div class="hint">{{ t('settings.assistantCronWebhookHostHint') }}</div>
+            </div>
+            <div class="form-col">
+              <label>{{ t('settings.assistantCronWebhookPort') }}</label>
+              <NInputNumber
+                v-model:value="settings.assistant.cron_webhook_port"
+                :min="1"
+                :max="65535"
+                :show-button="false"
+                style="width:100%"
+              />
+              <div class="hint">{{ t('settings.assistantCronWebhookPortHint') }}</div>
+            </div>
+          </div>
+        </section>
       </div>
     </section>
 
@@ -6249,6 +6444,135 @@ watch(() => route.params.section, (section) => {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 6px;
+}
+.assistant-settings-body {
+  display: flex;
+  flex-direction: column;
+}
+.assistant-toggle-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--panel-2) 55%, var(--panel));
+  overflow: hidden;
+}
+.assistant-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 13px 16px;
+  transition: opacity 0.15s;
+}
+.assistant-setting-row + .assistant-setting-row {
+  border-top: 1px solid var(--border);
+}
+.assistant-setting-row.disabled {
+  opacity: 0.55;
+}
+.assistant-setting-copy {
+  min-width: 0;
+  flex: 1;
+}
+.assistant-setting-copy label {
+  display: block;
+  color: var(--fg-strong);
+  font-size: 13px;
+  font-weight: 500;
+  margin-bottom: 2px;
+}
+.assistant-setting-copy .hint {
+  margin-top: 2px;
+}
+.assistant-setting-control {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.assistant-grid-row {
+  margin-top: 14px;
+}
+.assistant-compact-presets {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+.assistant-preset-chip {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 11px;
+  font-family: var(--mono-font, ui-monospace, monospace);
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+.assistant-preset-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--fg);
+}
+.assistant-preset-chip.active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.assistant-tool-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-2);
+  flex-shrink: 0;
+}
+.assistant-tool-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 11px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.assistant-tool-tab:hover {
+  color: var(--fg);
+}
+.assistant-tool-tab.active {
+  background: var(--panel);
+  color: var(--fg-strong);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+.assistant-tool-tab-count {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-size: 11px;
+  font-family: var(--mono-font, ui-monospace, monospace);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.assistant-tool-tab-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 .assistant-tool-row {
   display: flex;

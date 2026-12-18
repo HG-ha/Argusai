@@ -21,6 +21,169 @@ _CONTEXT_MAX_MESSAGE_CHARS = 100_000
 _CONTEXT_MAX_TOTAL_CHARS = 2_000_000
 _CONTEXT_IMPORT_MAX_BYTES = 5 * 1024 * 1024
 _SESSION_PERSIST_LOCK = threading.RLock()
+_SESSIONS_INDEX_FILENAME = ".sessions_index.v1"
+_COMPACT_JSON_HISTORY_THRESHOLD = 200
+
+
+def _is_hidden_confirmation_msg(message: dict[str, Any]) -> bool:
+    if message.get("role") != "user":
+        return False
+    if message.get("ui_hidden") or message.get("hidden"):
+        return True
+    return str(message.get("source") or "").strip().lower() == "confirmation"
+
+
+def _is_cron_trigger_msg(message: dict[str, Any]) -> bool:
+    if message.get("role") != "user":
+        return False
+    if message.get("ui_hidden") or message.get("hidden"):
+        return True
+    if str(message.get("source") or "").strip().lower() == "cron":
+        return True
+    content = str(message.get("content") or "").strip()
+    return content.lower().startswith("[cron:")
+
+
+def _compute_session_display_name(data: dict[str, Any], fallback: str = "") -> str:
+    raw = str(data.get("name") or "").strip()
+    if raw not in _DEFAULT_ASSISTANT_SESSION_NAMES:
+        return raw
+    for msg in data.get("history") or []:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") != "user" or msg.get("hidden") or msg.get("ui_hidden"):
+            continue
+        if _is_hidden_confirmation_msg(msg) or _is_cron_trigger_msg(msg):
+            continue
+        text = str(msg.get("content") or "").strip()
+        if text:
+            return text[:30] + ("..." if len(text) > 30 else "")
+    return raw or fallback
+
+
+def _build_session_list_base_row(session_id: str, data: dict[str, Any]) -> dict[str, Any] | None:
+    if session_id.startswith("cron-") or session_id.startswith("team-"):
+        return None
+    from argusai.core.agent_runtimes import normalize_session_runtime_binding
+
+    binding = normalize_session_runtime_binding(data.get("runtime"))
+    history = data.get("history") if isinstance(data.get("history"), list) else []
+    visible_count = 0
+    first_origin = ""
+    found_first_origin = False
+    for m in history:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        if m.get("hidden") or m.get("ui_hidden"):
+            continue
+        if role == "user" and not found_first_origin:
+            first_origin = str(m.get("source") or "")
+            found_first_origin = True
+        if _is_hidden_confirmation_msg(m) or _is_cron_trigger_msg(m):
+            continue
+        visible_count += 1
+    if visible_count <= 0:
+        return None
+    origin = "channel" if first_origin in {"channel", "channel_decision"} else "gui"
+    session_type = (
+        "channel"
+        if origin == "channel"
+        else (
+            "local_agent"
+            if binding.runtime_id not in {"", "native", "argusai-native"}
+            else "native"
+        )
+    )
+    return {
+        "id": session_id,
+        "name": _compute_session_display_name(data, session_id),
+        "note": str(data.get("note") or ""),
+        "msg_count": visible_count,
+        "message_count": visible_count,
+        "updated_at": data.get("updated_at", 0),
+        "runtime_id": binding.runtime_id,
+        "workspace_mode": binding.workspace_mode,
+        "acp_system_prompt_mode": binding.acp_system_prompt_mode,
+        "project_dir": binding.project_dir,
+        "current_case_id": str(data.get("current_case_id") or ""),
+        "origin": origin,
+        "session_type": session_type,
+    }
+
+
+def _ensure_session_row_cache(owner: Any, sessions_dir: Path) -> dict[str, dict[str, Any]]:
+    resolved_dir = str(sessions_dir.resolve())
+    row_cache = getattr(owner, "_assistant_session_list_row_cache", None)
+    cached_dir = getattr(owner, "_assistant_session_list_cache_dir", None)
+    if isinstance(row_cache, dict) and cached_dir == resolved_dir:
+        return row_cache
+
+    loaded: dict[str, dict[str, Any]] = {}
+    idx_path = sessions_dir / _SESSIONS_INDEX_FILENAME
+    if idx_path.is_file():
+        try:
+            payload = json.loads(idx_path.read_text(encoding="utf-8"))
+            entries = payload.get("entries") if isinstance(payload, dict) else None
+            if isinstance(entries, dict):
+                for sid, item in entries.items():
+                    if not isinstance(sid, str) or not isinstance(item, dict):
+                        continue
+                    fk = item.get("file_key")
+                    if (
+                        isinstance(fk, (list, tuple))
+                        and len(fk) == 2
+                        and isinstance(fk[0], int)
+                        and isinstance(fk[1], int)
+                    ):
+                        row = item.get("row")
+                        loaded[sid] = {
+                            "file_key": (int(fk[0]), int(fk[1])),
+                            "raw_name": str(item.get("raw_name") or ""),
+                            "note": str(item.get("note") or "")[:4000],
+                            "row": dict(row) if isinstance(row, dict) else None,
+                        }
+        except Exception:
+            loaded = {}
+    try:
+        owner._assistant_session_list_row_cache = loaded
+        owner._assistant_session_list_cache_dir = resolved_dir
+    except Exception:
+        pass
+    return loaded
+
+
+def _persist_session_row_cache(sessions_dir: Path, row_cache: dict[str, dict[str, Any]]) -> None:
+    idx_path = sessions_dir / _SESSIONS_INDEX_FILENAME
+    serializable: dict[str, Any] = {}
+    for sid, entry in row_cache.items():
+        if not isinstance(sid, str) or not isinstance(entry, dict):
+            continue
+        fk = entry.get("file_key")
+        if not isinstance(fk, (list, tuple)) or len(fk) != 2:
+            continue
+        serializable[sid] = {
+            "file_key": [int(fk[0]), int(fk[1])],
+            "raw_name": str(entry.get("raw_name") or ""),
+            "note": str(entry.get("note") or "")[:4000],
+            "row": entry.get("row") if isinstance(entry.get("row"), dict) else None,
+        }
+    try:
+        _atomic_write_session_text(
+            idx_path,
+            json.dumps({"version": 1, "entries": serializable}, ensure_ascii=False, separators=(",", ":")),
+        )
+    except Exception:
+        pass
+
+
+def _serialize_session_json(data: dict[str, Any]) -> str:
+    history = data.get("history")
+    if isinstance(history, list) and len(history) >= _COMPACT_JSON_HISTORY_THRESHOLD:
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(data, ensure_ascii=False, indent=2)
 
 
 class AssistantSessionsMixin:
@@ -106,7 +269,14 @@ class AssistantSessionsMixin:
         return binding
 
 
-    def _save_session(self, path: Path, session: AssistantSession, name: str) -> None:
+    def _save_session(
+        self,
+        path: Path,
+        session: AssistantSession,
+        name: str,
+        *,
+        persist_index: bool = True,
+    ) -> None:
         """Persist one conversation. An empty ``name`` means "keep the old one".
 
         Callers that only touch runtime state (a model switch, a live-mode
@@ -117,43 +287,67 @@ class AssistantSessionsMixin:
         # Serialize the whole read/merge/snapshot/write transaction, including
         # metadata edits, and let readers observe only complete JSON snapshots.
         with _SESSION_PERSIST_LOCK:
+            sessions_dir = path.parent
+            session_id = path.stem
+            row_cache = _ensure_session_row_cache(self, sessions_dir)
             old_note = ""
             old_name = ""
             if path.exists():
+                used_cached_meta = False
                 try:
-                    old = json.loads(path.read_text(encoding="utf-8"))
-                    old_note = str(old.get("note") or "")[:4000]
-                    old_name = str(old.get("name") or "")
-                except Exception:
-                    old_note = ""
-                    old_name = ""
+                    old_st = path.stat()
+                    old_key = (int(old_st.st_mtime_ns), int(old_st.st_size))
+                    cached = row_cache.get(session_id)
+                    if (
+                        isinstance(cached, dict)
+                        and cached.get("file_key") == old_key
+                        and "raw_name" in cached
+                    ):
+                        old_name = str(cached.get("raw_name") or "")
+                        old_note = str(cached.get("note") or "")[:4000]
+                        used_cached_meta = True
+                except OSError:
+                    used_cached_meta = False
+                if not used_cached_meta:
+                    try:
+                        old = json.loads(path.read_text(encoding="utf-8"))
+                        old_note = str(old.get("note") or "")[:4000]
+                        old_name = str(old.get("name") or "")
+                    except Exception:
+                        old_note = ""
+                        old_name = ""
             data = session.to_dict()
-            data["name"] = str(name or "") or old_name
+            final_name = str(name or "") or old_name
+            data["name"] = final_name
             if old_note:
                 data["note"] = old_note
             data["updated_at"] = time.time()
-            _atomic_write_session_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+            _atomic_write_session_text(path, _serialize_session_json(data))
+            try:
+                new_st = path.stat()
+                new_key = (int(new_st.st_mtime_ns), int(new_st.st_size))
+                if session_id.startswith("cron-") or session_id.startswith("team-"):
+                    row_cache.pop(session_id, None)
+                else:
+                    row_cache[session_id] = {
+                        "file_key": new_key,
+                        "raw_name": final_name,
+                        "note": old_note,
+                        "row": _build_session_list_base_row(session_id, data),
+                    }
+                    if persist_index:
+                        _persist_session_row_cache(sessions_dir, row_cache)
+            except Exception:
+                pass
 
 
     def _looks_like_hidden_confirmation(self, message: dict[str, Any]) -> bool:
         """Hide tool-confirm replies via typed attributes only."""
-        if message.get("role") != "user":
-            return False
-        if message.get("ui_hidden") or message.get("hidden"):
-            return True
-        return str(message.get("source") or "").strip().lower() == "confirmation"
+        return _is_hidden_confirmation_msg(message)
 
     def _looks_like_cron_trigger(self, message: dict[str, Any]) -> bool:
         """Scheduler-injected user prompts — typed via ``source`` / ``ui_hidden``."""
-        if message.get("role") != "user":
-            return False
-        if message.get("ui_hidden") or message.get("hidden"):
-            return True
-        if str(message.get("source") or "").strip().lower() == "cron":
-            return True
-        # Legacy rows before source=cron existed.
-        content = str(message.get("content") or "").strip()
-        return content.lower().startswith("[cron:")
+        return _is_cron_trigger_msg(message)
 
     def _apply_session_auto_approve_policy(self, session: Any, settings: Any = None) -> None:
         """Seed a new/legacy conversation once; keep its persisted preference."""
@@ -451,78 +645,68 @@ class AssistantSessionsMixin:
     def list_assistant_sessions(self) -> list[dict[str, Any]]:
         debug_log("list_assistant_sessions")
         sessions: list[dict[str, Any]] = []
+        sessions_dir = self._sessions_dir
         file_entries: list[tuple[Path, Any]] = []
-        for path in self._sessions_dir.glob("*.json"):
+        for path in sessions_dir.glob("*.json"):
             try:
                 file_entries.append((path, path.stat()))
             except OSError:
                 continue
         file_entries.sort(key=lambda item: -item[1].st_mtime)
 
-        row_cache = getattr(self, "_assistant_session_list_row_cache", None)
-        if not isinstance(row_cache, dict):
-            row_cache = {}
-            self._assistant_session_list_row_cache = row_cache
-        seen_ids: set[str] = set()
+        with _SESSION_PERSIST_LOCK:
+            row_cache = _ensure_session_row_cache(self, sessions_dir)
+            seen_ids: set[str] = set()
+            index_dirty = False
 
-        for f, stat in file_entries:
-            session_id = f.stem
-            seen_ids.add(session_id)
-            # Cron-owned per-run and dedicated conversations are navigated from
-            # Scheduled tasks -> Run history. Keep them out of every ordinary
-            # assistant/session picker while preserving direct get/open by id.
-            # A job bound to an existing user conversation keeps that original
-            # non-cron id and therefore remains visible.
-            if session_id.startswith("cron-") or session_id.startswith("team-"):
-                row_cache.pop(session_id, None)
-                continue
-            file_key = (int(stat.st_mtime_ns), int(stat.st_size))
-            cached = row_cache.get(session_id)
-            base_row: dict[str, Any] | None
-            if isinstance(cached, dict) and cached.get("file_key") == file_key:
-                cached_row = cached.get("row")
-                base_row = dict(cached_row) if isinstance(cached_row, dict) else None
-            else:
-                try:
-                    data = json.loads(f.read_text(encoding="utf-8"))
-                    from argusai.core.agent_runtimes import normalize_session_runtime_binding
-
-                    binding = normalize_session_runtime_binding(data.get("runtime"))
-                    visible_history = [
-                        m for m in data.get("history", [])
-                        if m.get("role") in ("user", "assistant")
-                        and not m.get("hidden")
-                        and not m.get("ui_hidden")
-                        and not self._looks_like_hidden_confirmation(m)
-                        and not self._looks_like_cron_trigger(m)
-                    ]
-                    # A conversation's surface is determined by where its
-                    # first authored user turn came from. Using the *latest*
-                    # source made a desktop conversation flip to "channel"
-                    # after a paired remote follow-up (and vice versa), which
-                    # then let the main Agent UI restore the wrong surface on
-                    # restart.
-                    first_origin = next(
-                        (
-                            str(m.get("source") or "")
-                            for m in data.get("history", [])
-                            if m.get("role") == "user"
-                            and not m.get("hidden")
-                            and not m.get("ui_hidden")
-                        ),
-                        "",
-                    )
-                    origin = (
+            for f, stat in file_entries:
+                session_id = f.stem
+                seen_ids.add(session_id)
+                # Cron-owned per-run and dedicated conversations are navigated from
+                # Scheduled tasks -> Run history. Keep them out of every ordinary
+                # assistant/session picker while preserving direct get/open by id.
+                if session_id.startswith("cron-") or session_id.startswith("team-"):
+                    if row_cache.pop(session_id, None) is not None:
+                        index_dirty = True
+                    continue
+                file_key = (int(stat.st_mtime_ns), int(stat.st_size))
+                cached = row_cache.get(session_id)
+                base_row: dict[str, Any] | None
+                if isinstance(cached, dict) and cached.get("file_key") == file_key:
+                    cached_row = cached.get("row")
+                    base_row = dict(cached_row) if isinstance(cached_row, dict) else None
+                else:
+                    try:
+                        data = json.loads(f.read_text(encoding="utf-8"))
+                        base_row = _build_session_list_base_row(session_id, data)
+                        if base_row is not None:
+                            base_row["name"] = self._assistant_session_display_name(data, session_id)
+                        row_cache[session_id] = {
+                            "file_key": file_key,
+                            "raw_name": str(data.get("name") or ""),
+                            "note": str(data.get("note") or "")[:4000],
+                            "row": dict(base_row) if isinstance(base_row, dict) else None,
+                        }
+                        index_dirty = True
+                    except Exception:
+                        if row_cache.pop(session_id, None) is not None:
+                            index_dirty = True
+                        continue
+                if base_row is None:
+                    continue
+                if base_row.get("origin") not in {"gui", "channel"}:
+                    base_row["origin"] = "gui"
+                if base_row.get("session_type") not in {
+                    "native",
+                    "local_agent",
+                    "channel",
+                }:
+                    base_row["session_type"] = (
                         "channel"
-                        if first_origin in {"channel", "channel_decision"}
-                        else "gui"
-                    )
-                    session_type = (
-                        "channel"
-                        if origin == "channel"
+                        if base_row.get("origin") == "channel"
                         else (
                             "local_agent"
-                            if binding.runtime_id not in {
+                            if str(base_row.get("runtime_id") or "") not in {
                                 "",
                                 "native",
                                 "argusai-native",
@@ -530,88 +714,44 @@ class AssistantSessionsMixin:
                             else "native"
                         )
                     )
-                    base_row = None
-                    if visible_history:
-                        count = len(visible_history)
-                        base_row = {
-                            "id": session_id,
-                            "name": self._assistant_session_display_name(data, session_id),
-                            "note": str(data.get("note") or ""),
-                            "msg_count": count,
-                            # Channel gateway /sessions reads message_count.
-                            "message_count": count,
-                            "updated_at": data.get("updated_at", 0),
-                            "runtime_id": binding.runtime_id,
-                            "workspace_mode": binding.workspace_mode,
-                            "acp_system_prompt_mode": binding.acp_system_prompt_mode,
-                            "project_dir": binding.project_dir,
-                            "current_case_id": str(data.get("current_case_id") or ""),
-                            "origin": origin,
-                            "session_type": session_type,
-                        }
-                    row_cache[session_id] = {"file_key": file_key, "row": base_row}
-                except Exception:
-                    row_cache.pop(session_id, None)
-                    continue
-            if base_row is None:
-                continue
-            if base_row.get("origin") not in {"gui", "channel"}:
-                base_row["origin"] = "gui"
-            if base_row.get("session_type") not in {
-                "native",
-                "local_agent",
-                "channel",
-            }:
-                base_row["session_type"] = (
-                    "channel"
-                    if base_row.get("origin") == "channel"
-                    else (
-                        "local_agent"
-                        if str(base_row.get("runtime_id") or "") not in {
-                            "",
-                            "native",
-                            "argusai-native",
-                        }
-                        else "native"
-                    )
-                )
 
-            runtime = self._assistant_sessions.get(session_id)
-            pending_count = 0
-            if runtime is not None:
+                runtime = self._assistant_sessions.get(session_id)
+                pending_count = 0
+                if runtime is not None:
+                    try:
+                        projection = runtime.pending_confirmation_projection()
+                        pending_count = len(projection.get("pending_tools") or [])
+                        if not pending_count and projection.get("pending_tool"):
+                            pending_count = 1
+                    except Exception:
+                        pending_count = 0
+                is_running = False
                 try:
-                    projection = runtime.pending_confirmation_projection()
-                    pending_count = len(projection.get("pending_tools") or [])
-                    if not pending_count and projection.get("pending_tool"):
-                        pending_count = 1
-                except Exception:
-                    pending_count = 0
-            is_running = False
-            try:
-                with self._assistant_run_lock:
-                    is_running = session_id in self._assistant_running_sessions
-            except Exception:
-                pass
-            if not is_running:
-                try:
-                    is_running = any(
-                        stream.get("session_id") == session_id and not stream.get("done")
-                        for stream in self._assistant_streams.values()
-                    )
+                    with self._assistant_run_lock:
+                        is_running = session_id in self._assistant_running_sessions
                 except Exception:
                     pass
-            sessions.append({
-                **base_row,
-                "is_running": bool(is_running),
-                "pending_count": pending_count,
-                "has_sandbox": (self._sessions_dir / f"{session_id}.sandbox").is_dir(),
-            })
+                if not is_running:
+                    try:
+                        is_running = any(
+                            stream.get("session_id") == session_id and not stream.get("done")
+                            for stream in self._assistant_streams.values()
+                        )
+                    except Exception:
+                        pass
+                sessions.append({
+                    **base_row,
+                    "is_running": bool(is_running),
+                    "pending_count": pending_count,
+                    "has_sandbox": (sessions_dir / f"{session_id}.sandbox").is_dir(),
+                })
 
-        for cached_id in set(row_cache) - seen_ids:
-            try:
+            stale_ids = set(row_cache) - seen_ids
+            for cached_id in stale_ids:
                 row_cache.pop(cached_id, None)
-            except Exception:
-                pass
+                index_dirty = True
+            if index_dirty:
+                _persist_session_row_cache(sessions_dir, row_cache)
         return sessions
 
 
@@ -680,6 +820,11 @@ class AssistantSessionsMixin:
         except Exception:
             pass
         removed = self._remove_session_storage(session_id)
+        with _SESSION_PERSIST_LOCK:
+            sessions_dir = self._sessions_dir
+            row_cache = _ensure_session_row_cache(self, sessions_dir)
+            if row_cache.pop(session_id, None) is not None:
+                _persist_session_row_cache(sessions_dir, row_cache)
         return {
             "ok": True,
             "session_id": session_id,
@@ -709,6 +854,13 @@ class AssistantSessionsMixin:
                 })
             except Exception as e:
                 errors.append({"session_id": sid, "error": str(e)})
+        if not errors:
+            with _SESSION_PERSIST_LOCK:
+                sessions_dir = self._sessions_dir
+                row_cache = _ensure_session_row_cache(self, sessions_dir)
+                if row_cache:
+                    row_cache.clear()
+                    _persist_session_row_cache(sessions_dir, row_cache)
         return {
             "ok": not errors,
             "deleted_count": len(deleted),
@@ -740,7 +892,22 @@ class AssistantSessionsMixin:
                     note = str(patch.get("note") or "").strip()
                     data["note"] = note[:4000]
                 data["updated_at"] = time.time()
-                _atomic_write_session_text(p, json.dumps(data, ensure_ascii=False, indent=2))
+                _atomic_write_session_text(p, _serialize_session_json(data))
+                try:
+                    row_cache = _ensure_session_row_cache(self, p.parent)
+                    new_st = p.stat()
+                    base_row = _build_session_list_base_row(session_id, data)
+                    if base_row is not None:
+                        base_row["name"] = self._assistant_session_display_name(data, session_id)
+                    row_cache[session_id] = {
+                        "file_key": (int(new_st.st_mtime_ns), int(new_st.st_size)),
+                        "raw_name": str(data.get("name") or ""),
+                        "note": str(data.get("note") or "")[:4000],
+                        "row": base_row,
+                    }
+                    _persist_session_row_cache(p.parent, row_cache)
+                except Exception:
+                    pass
             return {
                 "ok": True,
                 "session": {
@@ -892,6 +1059,9 @@ class AssistantSessionsMixin:
             session.memory_summary = ""
             session.memory_index = []
             session._memory_fingerprint = None
+            reset_compaction = getattr(session, "_reset_compaction_state", None)
+            if callable(reset_compaction):
+                reset_compaction()
             session.last_prompt_tokens_est = 0
             session.last_prompt_bytes = 0
             session.last_prompt_history_bytes = 0
