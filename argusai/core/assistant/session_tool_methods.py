@@ -1818,8 +1818,10 @@ class SessionToolMethodsMixin:
                 "options": clean_options,
             })
             return {
-                "ok": True,
+                "ok": False,
+                "error_code": "auto_approve_no_user",
                 "stopped": False,
+                "delivered_to_user": False,
                 "auto_continued": True,
                 "agent_must_choose": True,
                 "question": clean_question,
@@ -1829,7 +1831,8 @@ class SessionToolMethodsMixin:
                 "input_placeholder": clean_input_placeholder,
                 "input_required": False,
                 "hint": (
-                    "自动审批已开启：不要等待用户，也不要再调用 stop_for_user_decision。"
+                    "自动审批已开启：本次没有向用户展示决定卡片（delivered_to_user=false）。"
+                    "不要等待用户，也不要再调用 stop_for_user_decision。"
                     "请根据当前证据自行选定一项，在回复里写明选择，然后立刻继续执行。"
                     "不要因为某项排在第一就选它，除非那就是你的判断。"
                 ),
@@ -1859,6 +1862,7 @@ class SessionToolMethodsMixin:
             return {
                 "ok": True,
                 "stopped": False,
+                "delivered_to_user": False,
                 "auto_continued": True,
                 "question": clean_question,
                 "options": clean_options,
@@ -1876,12 +1880,13 @@ class SessionToolMethodsMixin:
         return {
             "ok": True,
             "stopped": True,
+            "delivered_to_user": True,
             "question": clean_question,
             "options": clean_options,
             "context": clean_context,
             "input_placeholder": clean_input_placeholder,
             "input_required": bool(input_required),
-                "recommended": clean_recommended,
+            "recommended": clean_recommended,
             "hint": (
                 "Card fields must stay short: question ≤ ~2 sentences, options = "
                 "concrete choices. Put long explanations only in assistant prose, "
@@ -1955,8 +1960,10 @@ class SessionToolMethodsMixin:
                 "reasons": {str(q.get("id") or ""): "agent_self_decide" for q in clean_questions},
             })
             return {
-                "ok": True,
+                "ok": False,
+                "error_code": "auto_approve_no_user",
                 "stopped": False,
+                "delivered_to_user": False,
                 "auto_continued": True,
                 "agent_must_choose": True,
                 "title": clean_title,
@@ -1964,8 +1971,9 @@ class SessionToolMethodsMixin:
                 "answers": {},
                 "context": clean_context,
                 "hint": (
-                    "自动审批已开启：不要等待用户。请根据证据自行回答每一个问题，"
-                    "写明选择后立刻继续执行。不要默认选每题第一项。"
+                    "自动审批已开启：本次没有向用户展示决定卡片（delivered_to_user=false）。"
+                    "不要等待用户，也不要再调用 stop_for_user_decision_batch。"
+                    "请根据证据自行回答每一个问题，写明选择后立刻继续执行。不要默认选每题第一项。"
                 ),
             }
         unattended = getattr(self, "_is_unattended_runtime", lambda: False)()
@@ -1995,6 +2003,7 @@ class SessionToolMethodsMixin:
             return {
                 "ok": True,
                 "stopped": False,
+                "delivered_to_user": False,
                 "auto_continued": True,
                 "title": clean_title,
                 "questions": clean_questions,
@@ -2007,6 +2016,7 @@ class SessionToolMethodsMixin:
         return {
             "ok": True,
             "stopped": True,
+            "delivered_to_user": True,
             "title": clean_title,
             "questions": clean_questions,
             "context": clean_context,

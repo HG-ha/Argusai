@@ -380,3 +380,25 @@ def test_project_keeps_chat_core_and_discovers_extra_file_tools(tmp_path) -> Non
     }, registry=registry)
     assert restored._turn_prompt_tool_names() == project
     assert restored._frozen_system_catalog(project) == registry.catalog(project)
+
+
+@pytest.mark.parametrize("query", ["browser", "shell", "file", "network", ""])
+def test_tool_search_default_call_stays_under_total_cap(query: str) -> None:
+    registry = build_tool_registry(None)
+    tool = registry.get("tool_search")
+    assert tool is not None
+    # Schema default remains unchanged per AGENTS.md §3.8.
+    assert tool.parameters["limit"]["default"] == 20
+
+    res = tool.fn(query=query)
+    assert res["ok"] is True
+    assert len(res["tools"]) <= 8
+    for idx, item in enumerate(res["tools"]):
+        if idx < 3:
+            assert "parameters" in item
+        else:
+            assert "parameters" not in item
+            assert len(item["description"]) <= 160
+            assert "required" in item and "risk" in item
+    serialized = json.dumps(res, ensure_ascii=False)
+    assert len(serialized) < 16384, f"query={query!r} exceeded 16384: {len(serialized)}"

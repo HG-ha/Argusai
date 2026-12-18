@@ -185,16 +185,53 @@ def artifact_add(
         return {"ok": False, "error": str(e)}
 
 
+def _resolve_session_from_context(api: Any, kwargs: dict[str, Any] | None = None) -> Any:
+    payload = kwargs if isinstance(kwargs, dict) else {}
+    session = payload.get("_session")
+    if session is not None:
+        return session
+    if api is not None:
+        sid = str(payload.get("_session_id") or "default")
+        try:
+            session = (getattr(api, "_assistant_sessions", None) or {}).get(sid)
+        except Exception:
+            session = None
+        if session is not None:
+            return session
+    try:
+        from argusai.core.assistant.tools import tool_session_obj_override
+
+        return tool_session_obj_override.get()
+    except Exception:
+        return None
+
+
 def artifact_read(api: Any, case_id: str = "", artifact_id: str = "", max_chars: int = 32768, offset: int = 0, **kwargs: Any) -> dict[str, Any]:
     """Read a case artifact by stable reference."""
+    effective_artifact_id = str(artifact_id or "").strip()
+    if not effective_artifact_id:
+        effective_artifact_id = str(kwargs.get("artifact_ref") or "").strip()
+    if not effective_artifact_id:
+        refs = kwargs.get("artifact_refs")
+        if isinstance(refs, (list, tuple)) and refs:
+            effective_artifact_id = str(refs[0] or "").strip()
+        elif isinstance(refs, str) and refs.strip():
+            effective_artifact_id = refs.split(",", 1)[0].strip()
+
+    effective_case_id = str(case_id or "").strip()
+    if not effective_case_id:
+        sess = _resolve_session_from_context(api, kwargs)
+        if sess is not None:
+            effective_case_id = str(getattr(sess, "current_case_id", "") or "").strip()
+
     try:
         data = _resolve_case_store(api).read_artifact(
-            str(case_id or ""),
-            str(artifact_id or ""),
+            effective_case_id,
+            effective_artifact_id,
             max_chars=_safe_int(max_chars, 32768, 256, 200000),
             offset=_safe_int(offset, 0, 0, 100000000),
         )
-        return {"ok": True, "case_id": case_id, **data}
+        return {"ok": True, "case_id": effective_case_id, **data}
     except FileNotFoundError as e:
         return {"ok": False, "error": str(e)}
 

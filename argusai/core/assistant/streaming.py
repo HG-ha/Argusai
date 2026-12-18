@@ -1081,17 +1081,19 @@ def parse_tool_call_arguments(raw: Any) -> dict[str, Any]:
     text = raw if isinstance(raw, str) else ""
     if not text.strip():
         return {}
-    for candidate in (text, repair_llm_json(text)):
-        if not candidate:
-            continue
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        repaired = repair_llm_json(text)
+        if not repaired:
+            return {TOOL_ARGUMENTS_ERROR_KEY: "arguments were not valid JSON"}
         try:
-            parsed = json.loads(candidate)
+            parsed = json.loads(repaired)
         except (json.JSONDecodeError, ValueError):
-            continue
-        if isinstance(parsed, dict):
-            return parsed
-        return {TOOL_ARGUMENTS_ERROR_KEY: "arguments must be a JSON object"}
-    return {TOOL_ARGUMENTS_ERROR_KEY: "arguments were not valid JSON"}
+            return {TOOL_ARGUMENTS_ERROR_KEY: "arguments were not valid JSON"}
+    if isinstance(parsed, dict):
+        return parsed
+    return {TOOL_ARGUMENTS_ERROR_KEY: "arguments must be a JSON object"}
 
 
 _NO_AUTO_APPROVE_TOOLS = {

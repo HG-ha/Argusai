@@ -295,6 +295,32 @@ def normalize_default_shell(value: Any) -> str:
     return "auto"
 
 
+DEFAULT_AUTO_COMPACT_RATIO = 0.60
+MIN_AUTO_COMPACT_RATIO = 0.30
+MAX_AUTO_COMPACT_RATIO = 0.95
+
+
+def normalize_auto_compact_ratio(
+    value: Any,
+    *,
+    default: float = DEFAULT_AUTO_COMPACT_RATIO,
+) -> float:
+    """Clamp ``assistant.auto_compact_ratio`` to 0 (disabled) or ``0.30..0.95``."""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, str) and not value.strip():
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    if num <= 0.0:
+        return 0.0
+    return round(max(MIN_AUTO_COMPACT_RATIO, min(MAX_AUTO_COMPACT_RATIO, num)), 4)
+
+
 def _subdir(root: str, name: str) -> str:
     """Return ``<root>/<name>`` as a normalised string path."""
     return str(Path(root) / name)
@@ -477,10 +503,13 @@ class AppSettings:
     # an authenticated reverse proxy and an explicit settings change.
     assistant_cron_webhook_host: str = "127.0.0.1"
     assistant_cron_webhook_port: int = 8765
-    # Loom22 §12.6 — proactive digest-before-drop when prompt estimate exceeds
-    # this fraction of the context window. 0 = only hard budget triggers.
-    assistant_auto_compact_ratio: float = 0.8
-    # Legacy persisted values; retention is derived from the active context.
+    # Single watermark compaction trigger as a fraction of context window
+    # (0.30–0.95). 0 disables proactive compaction (only the hard safety net remains).
+    assistant_auto_compact_ratio: float = DEFAULT_AUTO_COMPACT_RATIO
+    # Optional one-shot LLM checkpoint synthesis when a watermark fold drops old turns.
+    assistant_compact_llm_checkpoint: bool = False
+    # Number of recent tool results kept un-elided behind the compaction tail;
+    # 0 falls back to a budget-derived count.
     assistant_tool_result_keep_last: int = 20
     assistant_tool_result_summary_cap: int = 500
     assistant_enable_web_search: bool = True
@@ -623,6 +652,7 @@ class AppSettings:
                 ),
                 "cron_webhook_port": int(self.assistant_cron_webhook_port),
                 "auto_compact_ratio": float(self.assistant_auto_compact_ratio),
+                "compact_llm_checkpoint": bool(self.assistant_compact_llm_checkpoint),
                 "tool_result_keep_last": int(self.assistant_tool_result_keep_last),
                 "tool_result_summary_cap": int(self.assistant_tool_result_summary_cap),
                 "enable_web_search": bool(self.assistant_enable_web_search),
@@ -706,6 +736,8 @@ def _default_content() -> dict[str, Any]:
             "max_auto_continue": 10,
             "max_toolless_continue_decisions": 0,
             "max_budget_restarts": 10,
+            "auto_compact_ratio": DEFAULT_AUTO_COMPACT_RATIO,
+            "compact_llm_checkpoint": False,
             "tool_result_keep_last": 20,
             "tool_result_summary_cap": 500,
             "enable_web_search": True,
@@ -884,9 +916,11 @@ def _parse(raw: dict[str, Any]) -> AppSettings:
             lo=1,
             hi=65535,
         ),
-        assistant_auto_compact_ratio=max(
-            0.0,
-            min(1.0, float(assistant.get("auto_compact_ratio", 0.8) or 0.0)),
+        assistant_auto_compact_ratio=normalize_auto_compact_ratio(
+            assistant.get("auto_compact_ratio"),
+        ),
+        assistant_compact_llm_checkpoint=bool(
+            assistant.get("compact_llm_checkpoint", False)
         ),
         assistant_tool_result_keep_last=_clamp_int(assistant.get("tool_result_keep_last"), default=20, lo=0, hi=200),
         assistant_tool_result_summary_cap=_clamp_int(assistant.get("tool_result_summary_cap"), default=500, lo=0, hi=20000),

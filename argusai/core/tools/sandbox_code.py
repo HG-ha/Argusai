@@ -2771,14 +2771,7 @@ async def codebase_run_shell_script(
         return {"ok": False, "error": reason}
     shell_name = shell or sb._default_shell_for_ext(target.suffix)
     argv_args = sb._parse_args(args)
-    # Build argv like run_shell_script but with cwd=root and no sandbox venv PATH.
-    if sb._is_powershell_shell(shell_name):
-        exe = "powershell" if shell_name in {"powershell", "windows-powershell"} else (shell_name or "pwsh")
-        argv = [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(target), *argv_args]
-    elif shell_name == "cmd":
-        argv = ["cmd", "/c", str(target), *argv_args]
-    else:
-        argv = [shell_name or "bash", str(target), *argv_args]
+    argv = sb._shell_argv(shell_name, target, argv_args)
     audit = _codebase_run_audit_root()
     result = await sb._run_exec(
         argv,
@@ -2853,13 +2846,7 @@ async def codebase_run_shell_snippet(
             payload = b"\xef\xbb\xbf" + payload
     script_path.write_bytes(payload)
 
-    if sb._is_powershell_shell(shell_name):
-        exe = "powershell" if shell_name in {"powershell", "windows-powershell"} else (shell_name or "pwsh")
-        argv = [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)]
-    elif shell_name == "cmd":
-        argv = ["cmd", "/c", str(script_path)]
-    else:
-        argv = [shell_name or "bash", str(script_path)]
+    argv = sb._shell_argv(shell_name, script_path)
     result = await sb._run_exec(
         argv,
         root,

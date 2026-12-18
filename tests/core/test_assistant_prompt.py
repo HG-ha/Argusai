@@ -80,6 +80,9 @@ def test_system_prompt_auto_approve_tells_agent_to_decide() -> None:
     assert "AUTO-APPROVE is on" in on
     assert "agent_must_choose" in on
     assert "必须使用 `stop_for_user_decision`" not in on
+    assert "UI-block first is mandatory for blocking questions" not in on
+    assert "Always call the decision tool instead" not in on
+    assert "Confirmation questions are hard stops" not in on
 
 
 def test_system_prompt_requires_proactive_delegation_and_question_discipline() -> None:

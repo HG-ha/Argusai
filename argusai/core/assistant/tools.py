@@ -19,7 +19,7 @@ import yaml
 
 log = logging.getLogger("argusai.assistant")
 
-__all__ = ['_tool_risk', 'Tool', 'ToolRegistry', 'build_tool_registry', '_build_tool_search_text', '_score_tool_search', 'unknown_tool_result', '_default_tool_metadata', 'INVOKE_CATALOGUE_TOOL', 'unwrap_catalogue_invoke', 'resolve_session_tool_call']
+__all__ = ['_tool_risk', 'Tool', 'ToolRegistry', 'build_tool_registry', '_build_tool_search_text', '_score_tool_search', 'unknown_tool_result', '_default_tool_metadata', 'INVOKE_CATALOGUE_TOOL', 'unwrap_catalogue_invoke', 'resolve_session_tool_call', 'tool_session_obj_override']
 
 from argusai.core.tools import EXECUTORS
 
@@ -262,13 +262,98 @@ def unwrap_catalogue_invoke(
     return inner, dict(raw)
 
 
+_TOOL_ARGUMENT_ALIASES: dict[str, tuple[tuple[str, str], ...]] = {
+    "run_shell_snippet": (("code", "script"), ("command", "script"), ("cmd", "script")),
+    "codebase_run_shell_snippet": (("code", "script"), ("command", "script"), ("cmd", "script")),
+    "run_python_snippet": (("script", "code"),),
+    "codebase_run_python_snippet": (("script", "code"),),
+    "run_host_python_snippet": (("script", "code"),),
+    "patch_text_file": (
+        ("file_path", "path"),
+        ("filename", "path"),
+        ("oldString", "old_string"),
+        ("old", "old_string"),
+        ("newString", "new_string"),
+        ("new", "new_string"),
+    ),
+    "sandbox_patch_file": (
+        ("file_path", "path"),
+        ("filename", "path"),
+        ("oldString", "old_string"),
+        ("old", "old_string"),
+        ("newString", "new_string"),
+        ("new", "new_string"),
+    ),
+    "codebase_patch_file": (
+        ("file_path", "path"),
+        ("filename", "path"),
+        ("oldString", "old_string"),
+        ("old", "old_string"),
+        ("newString", "new_string"),
+        ("new", "new_string"),
+    ),
+    "sandbox_write_file": (("file_path", "path"), ("filename", "path")),
+    "write_text_file": (("file_path", "path"), ("filename", "path")),
+    "codebase_write_file": (("file_path", "path"), ("filename", "path")),
+    "read_text_file": (("file_path", "path"), ("filename", "path")),
+    "stat_text_file": (("file_path", "path"), ("filename", "path")),
+    "sandbox_read_file": (("file_path", "path"), ("filename", "path")),
+    "sandbox_stat_file": (("file_path", "path"), ("filename", "path")),
+    "codebase_read": (("file_path", "path"), ("filename", "path")),
+    "codebase_stat_file": (("file_path", "path"), ("filename", "path")),
+    "artifact_read": (("artifact_ref", "artifact_id"),),
+}
+
+
+def _normalize_tool_arguments(
+    name: str,
+    arguments: dict[str, Any],
+    tool: "Tool | None" = None,
+) -> dict[str, Any]:
+    """Normalize additive parameter aliases and nested ``arguments`` wrappers."""
+    args = dict(arguments)
+    params = (tool.parameters or {}) if tool is not None else {}
+    if (
+        name != INVOKE_CATALOGUE_TOOL
+        and set(args.keys()) == {"arguments"}
+        and isinstance(args["arguments"], dict)
+        and "arguments" not in params
+    ):
+        args = dict(args["arguments"])
+    for alias, canonical in _TOOL_ARGUMENT_ALIASES.get(str(name or ""), ()):
+        if (canonical not in args or args[canonical] is None) and alias in args and args[alias] is not None:
+            if alias not in params:
+                args[canonical] = args.pop(alias)
+            else:
+                args[canonical] = args[alias]
+    if "edits" in params and isinstance(args.get("edits"), list):
+        normalized_edits: list[Any] = []
+        for item in args["edits"]:
+            if not isinstance(item, dict):
+                normalized_edits.append(item)
+                continue
+            entry = dict(item)
+            for alias, canonical in (
+                ("oldString", "old_string"),
+                ("old", "old_string"),
+                ("newString", "new_string"),
+                ("new", "new_string"),
+            ):
+                if (canonical not in entry or entry[canonical] is None) and alias in entry and entry[alias] is not None:
+                    entry[canonical] = entry.pop(alias)
+            normalized_edits.append(entry)
+        args["edits"] = normalized_edits
+    return args
+
+
 def resolve_session_tool_call(tool_call: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     fn = tool_call.get("function") if isinstance(tool_call, dict) else None
     if not isinstance(fn, dict):
         return "", {}
     name = str(fn.get("name") or "")
     args = parse_tool_call_arguments(fn.get("arguments"))
-    return unwrap_catalogue_invoke(name, args)
+    resolved_name, resolved_args = unwrap_catalogue_invoke(name, args)
+    return resolved_name, _normalize_tool_arguments(resolved_name, resolved_args)
 
 
 def unknown_tool_result(registry: "ToolRegistry", name: str) -> dict[str, Any]:
@@ -458,6 +543,10 @@ tool_session_override: ContextVar[str | None] = ContextVar(
     "argusai_tool_session_override",
     default=None,
 )
+tool_session_obj_override: ContextVar[Any | None] = ContextVar(
+    "argusai_tool_session_obj_override",
+    default=None,
+)
 
 
 def bind_tool_session_id(kwargs: dict[str, Any], registry_session_id: str | None) -> None:
@@ -525,6 +614,7 @@ class ToolRegistry:
                 "error": "tool arguments must be a JSON object",
                 "retryable": True,
             }
+        arguments = _normalize_tool_arguments(name, arguments, tool)
         missing = [key for key in tool.required if key not in arguments or arguments[key] is None]
         if missing:
             return {
@@ -532,6 +622,13 @@ class ToolRegistry:
                 "error_code": "invalid_arguments",
                 "error": f"missing required tool arguments: {', '.join(missing)}",
                 "missing_arguments": missing,
+                "expected_parameters": {
+                    "properties": {
+                        pname: str((spec.get("type") if isinstance(spec, dict) else "") or "string")
+                        for pname, spec in (tool.parameters or {}).items()
+                    },
+                    "required": list(tool.required),
+                },
                 "retryable": True,
             }
         non_empty_fields = {
@@ -743,13 +840,13 @@ def build_tool_registry(api: Any, session_id: str | None = None, allow_web_searc
         group: str = "",
         risk: str = "",
         confirmable: bool | None = None,
-        limit: int = 20,
+        limit: int | None = None,
     ) -> dict[str, Any]:
         """Search the full assistant tool catalogue by purpose or name."""
         q = str(query or "").strip().lower()
         group_name = str(group or "").strip()
         risk_filter = str(risk or "").strip().lower()
-        max_items = max(1, min(int(limit or 20), 80))
+        max_items = max(1, min(int(8 if limit is None else (limit or 8)), 80))
 
         group_members: set[str] | None = None
         fallback_from_group = ""
@@ -817,7 +914,24 @@ def build_tool_registry(api: Any, session_id: str | None = None, allow_web_searc
         matches.sort(key=lambda item: (-item["_score"], item["name"]))
         for item in matches:
             item.pop("_score", None)
-        visible = matches[:max_items]
+        visible: list[dict[str, Any]] = []
+        for idx, item in enumerate(matches[:max_items]):
+            if idx < 3:
+                visible.append(item)
+            else:
+                desc_text = str(item.get("description") or "")
+                if len(desc_text) > 160:
+                    desc_text = desc_text[:157] + "..."
+                compact = {
+                    "name": item["name"],
+                    "description": desc_text,
+                    "risk": item["risk"],
+                    "needs_confirmation": item["needs_confirmation"],
+                    "requires_double_confirm": item["requires_double_confirm"],
+                    "required": item["required"],
+                    "groups": item["groups"],
+                }
+                visible.append(compact)
         activation_tools = (
             [str(item["name"]) for item in visible[:8]]
             if q

@@ -3566,39 +3566,36 @@ def _build_system_prompt(
             [
                 "- **AUTO-APPROVE is on and overrides the rest of this section.** "
                 "You decide and keep working. Do not call `stop_for_user_decision` / "
-                "`stop_for_user_decision_batch` to wait for a click. If a tool result has "
-                "`agent_must_choose`, pick from the listed options using the evidence, state "
-                "the choice, and continue. Do not default to the first option. "
+                "`stop_for_user_decision_batch` to wait for a click. Never end a response "
+                "with a prose question or an A/B/C / 1/2/3 option list waiting for the user "
+                "to pick — make a safe, evidence-backed decision yourself and proceed directly. "
+                "If a tool result has `agent_must_choose`, pick from the listed options using "
+                "the evidence, state the choice, and continue. Do not default to the first option. "
                 "Tool authorizations are already granted — do not ask whether you may run a tool.",
             ]
-            if agent_self_decide
-            else []
-        ),
-        *(
-            []
             if agent_self_decide
             else [
                 "- 所有的询问，当存在选择时，必须使用 `stop_for_user_decision` 工具来获取用户选择。",
                 "- When a real human choice is needed, call `stop_for_user_decision` / `stop_for_user_decision_batch` alone (no other tools in the same batch), then stop.",
+                "- UI-block first is mandatory for blocking questions: use `stop_for_user_decision` for one question and "
+                "`stop_for_user_decision_batch` for several related questions. Never end a response with a prose question, "
+                "numbered option list, or \"which one should I do?\" when the answer is required to continue. Brief prose may "
+                "explain why the decision matters, but the question and options belong only in the UI block.",
+                "- **Remote channels (Feishu / Telegram / Discord / Slack / …)**: the user can only click buttons from a "
+                "`user_decision` card. Never ask them to type `1` / `A` / `B` / `C`. Put every mutually exclusive choice "
+                "(strategy, scope, confirm-before-SSH, which change to apply, …) into `stop_for_user_decision` options; "
+                "keep the essay in assistant prose only.",
+                "- Forbidden patterns: ending with \"你选哪个？\" / \"Which one?\" plus an A/B/C or 1/2/3 Markdown list; "
+                "writing options in prose and waiting for a typed reply. Always call the decision tool instead.",
+                "- A real human choice means a materially different outcome with no safe reversible default, missing authorization/"
+                "scope/credentials, an irreversible external effect, or a mandatory confirmation boundary. Task complexity, effort, "
+                "ordering, internal implementation details, and ordinary uncertainty do not qualify.",
+                "- Batch related necessary questions into one decision card. Never repeat a question already answered by the user "
+                "or current context, and never ask \"should I continue?\" after the user approved the task or Todo plan.",
+                "- **Card vs prose (Loom22 §9.6)**: put the explanation in assistant prose only. The card `question` is a short control prompt (1–2 sentences); `options` are concrete clicks; `context` is at most one short why-line. Never paste the prior essay / install guide into `question` or `context`.",
+                "- Confirmation questions are hard stops. If you ask whether to proceed, wait for the user.",
             ]
         ),
-        "- UI-block first is mandatory for blocking questions: use `stop_for_user_decision` for one question and "
-        "`stop_for_user_decision_batch` for several related questions. Never end a response with a prose question, "
-        "numbered option list, or \"which one should I do?\" when the answer is required to continue. Brief prose may "
-        "explain why the decision matters, but the question and options belong only in the UI block.",
-        "- **Remote channels (Feishu / Telegram / Discord / Slack / …)**: the user can only click buttons from a "
-        "`user_decision` card. Never ask them to type `1` / `A` / `B` / `C`. Put every mutually exclusive choice "
-        "(strategy, scope, confirm-before-SSH, which change to apply, …) into `stop_for_user_decision` options; "
-        "keep the essay in assistant prose only.",
-        "- Forbidden patterns: ending with \"你选哪个？\" / \"Which one?\" plus an A/B/C or 1/2/3 Markdown list; "
-        "writing options in prose and waiting for a typed reply. Always call the decision tool instead.",
-        "- A real human choice means a materially different outcome with no safe reversible default, missing authorization/"
-        "scope/credentials, an irreversible external effect, or a mandatory confirmation boundary. Task complexity, effort, "
-        "ordering, internal implementation details, and ordinary uncertainty do not qualify.",
-        "- Batch related necessary questions into one decision card. Never repeat a question already answered by the user "
-        "or current context, and never ask \"should I continue?\" after the user approved the task or Todo plan.",
-        "- **Card vs prose (Loom22 §9.6)**: put the explanation in assistant prose only. The card `question` is a short control prompt (1–2 sentences); `options` are concrete clicks; `context` is at most one short why-line. Never paste the prior essay / install guide into `question` or `context`.",
-        "- Confirmation questions are hard stops. If you ask whether to proceed, wait for the user.",
         "- Never offer `create_scan` as a carrier for software-development work. Scan tasks are security-scan lifecycle only.",
         "",
         "## Context and Files",

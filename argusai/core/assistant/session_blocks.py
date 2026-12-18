@@ -621,7 +621,7 @@ class SessionBlocksMixin:
             "name": name,
             "arguments": arguments,
             "result": result,
-            "ok": not (isinstance(result, dict) and result.get("error")),
+            "ok": not (isinstance(result, dict) and (result.get("error") or result.get("ok") is False)),
         }
 
 
@@ -1241,7 +1241,11 @@ class SessionBlocksMixin:
                 # waiting. Do not paint a pending card onto the final
                 # transcript — that freezes the composer after the runtime
                 # already continued.
-                if result.get("auto_continued") or result.get("stopped") is False:
+                if (
+                    result.get("auto_continued")
+                    or result.get("stopped") is False
+                    or result.get("delivered_to_user") is False
+                ):
                     continue
                 block = {
                     "type": "user_decision",
@@ -1255,7 +1259,11 @@ class SessionBlocksMixin:
                 sanitizer = getattr(self, "_sanitize_user_decision_block", None)
                 blocks.append(sanitizer(block) if callable(sanitizer) else block)
             elif name == "stop_for_user_decision_batch" and isinstance(result, dict):
-                if result.get("auto_continued") or result.get("stopped") is False:
+                if (
+                    result.get("auto_continued")
+                    or result.get("stopped") is False
+                    or result.get("delivered_to_user") is False
+                ):
                     continue
                 blocks.append({
                     "type": "user_decision_batch",

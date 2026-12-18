@@ -45,13 +45,19 @@ def test_user_auto_approve_mode_lets_agent_decide() -> None:
         recommended="先打包",
     )
     assert picked["stopped"] is False
+    assert picked["delivered_to_user"] is False
+    assert picked["ok"] is False
+    assert picked["error_code"] == "auto_approve_no_user"
     assert picked["auto_continued"] is True
     assert picked["agent_must_choose"] is True
     assert not picked.get("chosen")
     assert session._user_decision_requested is False
+    assert session._trace("stop_for_user_decision", {}, picked)["ok"] is False
 
     first = session.stop_for_user_decision("继续？", options=["是", "否"])
     assert first["agent_must_choose"] is True
+    assert first["ok"] is False
+    assert first["delivered_to_user"] is False
     assert not first.get("chosen")
 
     batch = session.stop_for_user_decision_batch(
@@ -61,6 +67,9 @@ def test_user_auto_approve_mode_lets_agent_decide() -> None:
         ],
     )
     assert batch["stopped"] is False
+    assert batch["delivered_to_user"] is False
+    assert batch["ok"] is False
+    assert batch["error_code"] == "auto_approve_no_user"
     assert batch["agent_must_choose"] is True
     assert batch["answers"] == {}
 

@@ -402,3 +402,57 @@ def test_record_stores_ok_flag():
     _record(h, "sandbox_write_file", {"path": "a.py"}, {"ok": True, "id": 1})
     assert h._recent_tool_outcomes[0]["ok"] is False
     assert h._recent_tool_outcomes[1]["ok"] is True
+
+
+def test_internal_nudges_always_carry_in_turn_and_preserve_real_user_turn() -> None:
+    import asyncio
+    from argusai.core.assistant.session import AssistantSession
+
+    h = _DetectorHarness(poll=2, ping=2, same_fail=2, mut_rep=2)
+    messages: list[dict] = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "真实的长期目标"},
+    ]
+    h._inject_duplicate_skip_hint(messages)
+    h._inject_poll_no_progress_hint(messages, "poll_tool", 2)
+    h._inject_ping_pong_hint(messages, "tool_a", "tool_b", 2)
+    h._inject_same_tool_failure_hint(messages, "fail_tool", 2)
+    h._inject_mutating_repetition_hint(messages, "write_tool", 2)
+
+    injected = [m for m in messages[2:] if m.get("role") == "user"]
+    assert len(injected) == 5
+    assert all(m.get("_in_turn") is True for m in injected)
+
+    sess = AssistantSession()
+    sess.set_todos([{"id": "val.1", "title": "v", "kind": "validation", "status": "completed"}])
+    # Trigger repair prompt injection via acceptance closed loop
+    sess._acceptance_needed = lambda: True  # type: ignore[assignment]
+    res = asyncio.run(sess._run_acceptance_closed_loop(
+        result="done",
+        response={},
+        messages=messages,
+        tool_calls_made=[],
+        blocks=[],
+        ts=1.0,
+    ))
+    assert res == {"continue": True}
+    assert messages[-1]["role"] == "user" and messages[-1].get("_in_turn") is True
+
+    # Budgeter must treat the real user + all internal injections as ONE turn.
+    chunks = sess._conversation_chunk_ranges(messages)
+    assert len(chunks) == 1
+    assert chunks[0] == (1, len(messages))
+
+
+def test_static_no_bare_internal_user_append_in_assistant_loops() -> None:
+    """Every internal user-role append in loop control / chat loop / memory carries _in_turn."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2] / "argusai" / "core" / "assistant"
+    for fname in ("session_loop_control.py", "session_chat_loop.py", "session_memory.py"):
+        src = (root / fname).read_text(encoding="utf-8")
+        for lineno, line in enumerate(src.splitlines(), 1):
+            stripped = line.strip()
+            if ".append({" in stripped and '"role": "user"' in stripped and "ChatMessage" not in stripped:
+                # Only the runtime-result single-turn framing in session_chat_loop is allowed without _in_turn.
+                assert '"_in_turn": True' in stripped, f"{fname}:{lineno} lacks _in_turn: {stripped}"

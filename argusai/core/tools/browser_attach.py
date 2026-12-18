@@ -881,21 +881,29 @@ async def browser_screenshot(
         **result,
         "note": "Screenshot saved as PNG. Use file_resource_view or sandbox_open_file to preview it.",
     }
-    # Keep the prompt lean: only route reasonably-sized screenshots through
-    # the model's multimodal attachment rail. The full PNG remains on disk.
+    # Keep the prompt lean: downscale and compress the copy sent on the
+    # model's multimodal attachment rail while keeping the full PNG on disk.
     max_attach_bytes = 4_000_000
-    if attach_to_model and size <= max_attach_bytes:
-        response["_assistant_attachments"] = [{
-            "type": "image",
-            "mime": "image/png",
-            "name": target.name,
-            "data_base64": base64.b64encode(bytes(data)).decode("ascii"),
-        }]
-        response["attached_to_model"] = True
+    if attach_to_model:
+        from argusai.core.assistant.image_io import prepare_model_image_attachment
+
+        att, skip_reason = prepare_model_image_attachment(
+            bytes(data),
+            name=target.name,
+            mime="image/png",
+            max_bytes=max_attach_bytes,
+            path=rel_path or str(target),
+            url=str(result.get("url") or nav_url or ""),
+            tool_name="browser_screenshot",
+        )
+        if att is not None:
+            response["_assistant_attachments"] = [att]
+            response["attached_to_model"] = True
+        else:
+            response["attached_to_model"] = False
+            response["attachment_skipped_reason"] = skip_reason
     else:
         response["attached_to_model"] = False
-        if attach_to_model:
-            response["attachment_skipped_reason"] = f"screenshot too large for model attachment ({size} bytes > {max_attach_bytes})"
     return response
 
 

@@ -88,17 +88,14 @@ class AssistantSession(
     SessionLoopControlMixin,
     SessionToolMethodsMixin,
 ):
-    # ``MAX_HISTORY`` is the soft ceiling of recent messages we replay to the AI
-    # every turn. Each agent round in a single turn adds 2 entries to history
-    # (assistant w/ tool_calls + tool result), so an 80-round turn alone can
-    # produce ~160 entries. If MAX_HISTORY is smaller than that, the EARLY part
-    # of the same turn (including the original user goal, the initial planning,
-    # and the first batch of findings) silently disappears from the model's
-    # context, which feels like memory loss. Keep this >= ``2 * max_agent_rounds``
-    # plus a comfortable cushion for the user/assistant messages from earlier
-    # turns of the same session. ``rebuild_memory`` still summarises the very
-    # old tail so we never grow unboundedly.
+    # ``MAX_HISTORY`` is kept for external/test attribute compatibility only;
+    # prompt construction no longer slices by raw message count (which broke
+    # prompt prefixes and truncated single long turns).  Context size is
+    # governed by token-based watermark compaction, with ``_HISTORY_SAFETY_CAP``
+    # acting as a high-water turn-aligned performance backstop.
     MAX_HISTORY = 200
+    _HISTORY_SAFETY_CAP = 5000
+    _HISTORY_SAFETY_LOW_WATER = 3000
     MEMORY_INDEX_LIMIT = 600
 
     def __init__(
@@ -273,6 +270,15 @@ class AssistantSession(
         # still matches — long turns checkpoint ~10x and the finally-flush /
         # repeated searches would otherwise rebuild over unchanged history.
         self._memory_fingerprint: tuple[int, float, int, int, int] | None = None
+        # Unified watermark-based compaction state persisted across turns/reloads
+        # so the prompt prefix stays byte-identical between compaction events.
+        # ``_elided_tool_call_ids`` mirrors ``_compaction_state["elided_tool_call_ids"]``.
+        self._compaction_state: dict[str, Any] = self._empty_compaction_state()
+        self._elided_tool_call_ids: set[str] = set()
+        # Tool call IDs whose results were elided/truncated/dropped in the most
+        # recent request sent to the provider (prevents dedup deadlock).
+        self._last_request_invisible_tool_call_ids: set[str] = set()
+        self._executed_key_call_ids: dict[str, str] = {}
         # Durable background job ledger (Loom22 §16.7). Created lazily on first
         # ``completion=background`` dispatch so sessions that never park a job
         # pay zero cost.
@@ -327,6 +333,7 @@ class AssistantSession(
 
     def to_dict(self) -> dict[str, Any]:
         self.rebuild_memory()
+        compaction_state = self._serialize_compaction_state()
         return {
             "history": [m.to_dict() for m in self.history],
             "events": list(self.events[-2000:]),
@@ -367,6 +374,11 @@ class AssistantSession(
             "prompt_tool_flex_lru": list(self._prompt_tool_flex_lru or []),
             "prompt_tool_flex_used": sorted(self._prompt_tool_flex_used or []),
             "prompt_system_catalog": self._prompt_system_catalog,
+            **(
+                {"compaction_state": compaction_state}
+                if compaction_state
+                else {}
+            ),
         }
 
     @classmethod
@@ -459,9 +471,14 @@ class AssistantSession(
             ]
         s._restore_prompt_tool_partition(d)
         # A restored session may have a different core after an upgrade.
-        # Rebuild its catalogue once so deferred tools are not advertised as attached.
-        if raw_names == s._prompt_tool_names:
+        # Rebuild its catalogue once so deferred tools are not advertised as attached;
+        # keep an explicit catalogue when no prior tool partition had been frozen yet.
+        if not raw_names or raw_names == s._prompt_tool_names:
             s._prompt_system_catalog = str(d.get("prompt_system_catalog") or "")
+        s._load_compaction_state(
+            d.get("compaction_state"),
+            legacy_elided_ids=d.get("elided_tool_call_ids"),
+        )
         raw_usage = d.get("token_usage_total")
         if isinstance(raw_usage, dict):
             for key in _TOKEN_USAGE_FIELDS:
@@ -1020,7 +1037,11 @@ class AssistantSession(
             if runtime_install:
                 receipt["runtime_install"] = runtime_install
             return receipt
-        result = await self.registry.dispatch(name, args)
+        sess_token = tool_session_obj_override.set(self)
+        try:
+            result = await self.registry.dispatch(name, args)
+        finally:
+            tool_session_obj_override.reset(sess_token)
         if runtime_install and isinstance(result, dict):
             result.setdefault("runtime_install", runtime_install)
         return result

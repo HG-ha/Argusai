@@ -23,20 +23,36 @@ log = logging.getLogger("argusai.assistant")
 # months later. Excluded from the derived summary/index projections only.
 _MEMORY_EXCLUDED_SOURCES = {"cron_result", "agent_completion_notice"}
 
+# Meta/recall tool outputs are derived views of the session/catalogue itself;
+# indexing them in memory_index causes nested self-echo loops.
+_MEMORY_EXCLUDED_TOOLS = frozenset({
+    "search_memory",
+    "search_all_memory",
+    "tool_search",
+    "skill_search",
+    "list_session_messages",
+    "read_session_message",
+    "read_assistant_session",
+})
+
 
 class SessionMemoryMixin:
-    def _history_fingerprint(self) -> tuple[int, float, int, int, int]:
-        """Cheap signal for "did history change since the last rebuild".
+    def _history_fingerprint(self) -> tuple[int, float, int, int, int, int]:
+        """Cheap signal for "did history or compaction state change since last rebuild".
 
         History is append-formed (messages are constructed fully, then
         appended) and truncated wholesale on regenerate, so ``len`` plus a few
-        tail attributes detect every mutation that feeds the memory index —
-        appends, regenerate truncation, streamed content fills, and the
-        tool_calls/tool_trace enrichment that ``_memory_text_for_message``
-        folds in on the tail assistant message before the next append.
+        tail attributes and the count of compacted/dropped turns detect every
+        mutation that feeds the memory summary and index.
         """
+        comp_state = getattr(self, "_compaction_state", None)
+        dropped_count = (
+            len(comp_state.get("dropped_turn_keys") or ())
+            if isinstance(comp_state, dict)
+            else 0
+        )
         if not self.history:
-            return (0, 0.0, 0, 0, 0)
+            return (0, 0.0, 0, 0, 0, dropped_count)
         last = self.history[-1]
         return (
             len(self.history),
@@ -44,7 +60,77 @@ class SessionMemoryMixin:
             len(last.content or ""),
             len(last.tool_calls or ()),
             len(last.tool_trace or ()),
+            dropped_count,
         )
+
+    def _history_tool_call_names(self) -> dict[str, str]:
+        """Map ``tool_call_id`` to resolved tool name (unwrapping catalogue calls)."""
+        mapping: dict[str, str] = {}
+        for m in self.history:
+            for tc in m.tool_calls or ():
+                if not isinstance(tc, dict):
+                    continue
+                tid = str(tc.get("id") or "").strip()
+                if not tid:
+                    continue
+                fn_name = str((tc.get("function") or {}).get("name") or "").strip()
+                if fn_name and fn_name != INVOKE_CATALOGUE_TOOL:
+                    mapping[tid] = fn_name
+                    continue
+                inner_name, _ = resolve_session_tool_call(tc)
+                if inner_name:
+                    mapping[tid] = inner_name
+            for blk in m.provider_content or ():
+                if not isinstance(blk, dict) or blk.get("type") != "tool_use":
+                    continue
+                tid = str(blk.get("id") or "").strip()
+                bname = str(blk.get("name") or "").strip()
+                binput = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                inner_name, _ = unwrap_catalogue_invoke(bname, binput)
+                if tid and inner_name:
+                    mapping[tid] = inner_name
+        return mapping
+
+    def _dropped_history_messages(self) -> list[ChatMessage]:
+        """Return messages belonging to turns folded out of the active prompt."""
+        comp_state = getattr(self, "_compaction_state", None)
+        if not isinstance(comp_state, dict):
+            return []
+        dropped_tkeys = {
+            str(x) for x in (comp_state.get("dropped_turn_keys") or ()) if str(x)
+        }
+        if not dropped_tkeys or not self.history:
+            return []
+        last_real_user_idx = -1
+        for idx in range(len(self.history) - 1, -1, -1):
+            item = self.history[idx]
+            if item.role == "user" and not item.hidden:
+                last_real_user_idx = idx
+                break
+        if last_real_user_idx <= 0:
+            return []
+
+        user_counts: dict[str, int] = {}
+        old: list[ChatMessage] = []
+        in_dropped = False
+        render_content = getattr(self, "_render_history_message_content", None)
+        next_turn_uid = getattr(self, "_next_turn_uid", None)
+        if not (callable(render_content) and callable(next_turn_uid)):
+            return []
+
+        for idx, m in enumerate(self.history):
+            if idx >= last_real_user_idx:
+                break
+            if getattr(m, "hidden", False) or getattr(m, "source", "") == "cron_result":
+                if in_dropped:
+                    old.append(m)
+                continue
+            if m.role == "user":
+                tkey = next_turn_uid(render_content(m), user_counts)
+                in_dropped = tkey in dropped_tkeys
+            if in_dropped:
+                old.append(m)
+        return old
 
     def rebuild_memory(self) -> None:
         """Build a compact summary and a lightweight searchable index.
@@ -52,20 +138,13 @@ class SessionMemoryMixin:
         Raw history remains intact in ``history``. The summary/index are derived
         views used to keep prompt context bounded while still allowing recall.
 
-        The summary deliberately includes (a) every USER message that fell out
-        of the recent window — those carry the original goal/intent and losing
-        them is what "feels like memory loss" — and (b) the tail of the truncated
-        section for short-range context. Tool messages are filtered out of the
-        summary since they're already noisy in the index.
-
-        The scan is skipped when history is unchanged since the last rebuild:
-        ``to_dict`` (every checkpoint) and ``search_memory`` both call this, so
-        a long turn would otherwise re-scan identical history many times.
+        ``memory_summary`` summarizes only turns already folded out by watermark
+        compaction (or the safety cap), rather than a fixed message-count slice.
         """
         fingerprint = self._history_fingerprint()
         if fingerprint == getattr(self, "_memory_fingerprint", None):
             return
-        old = self.history[:-self.MAX_HISTORY]
+        old = self._dropped_history_messages()
         summary_lines: list[str] = []
         if old:
             summary_lines.append(f"Older conversation contains {len(old)} messages.")
@@ -95,15 +174,25 @@ class SessionMemoryMixin:
                         summary_lines.append(f"- {text}")
             summary_lines.append("")
             summary_lines.append("### Recent tail (just before the live window)")
+            tail_lines: list[str] = []
             for m in old[-30:]:
                 if m.role == "tool" or m.source in _MEMORY_EXCLUDED_SOURCES:
                     continue
                 text = self._memory_text_for_message(m, max_len=220)
                 if text:
-                    summary_lines.append(f"- {m.role}: {text}")
+                    tail_lines.append(f"- {m.role}: {text}")
+            idx = 0
+            while idx < len(tail_lines):
+                line = tail_lines[idx]
+                repeat = 1
+                while idx + repeat < len(tail_lines) and tail_lines[idx + repeat] == line:
+                    repeat += 1
+                summary_lines.append(f"{line} ×{repeat}" if repeat > 1 else line)
+                idx += repeat
         self.memory_summary = "\n".join(summary_lines)
 
         # Full-session user index (small) + recent detail window for all roles.
+        call_id_to_tool = self._history_tool_call_names()
         by_id: dict[str, dict[str, Any]] = {}
         for idx, m in enumerate(self.history):
             if m.role != "user" or m.hidden or m.ui_hidden:
@@ -121,6 +210,10 @@ class SessionMemoryMixin:
         for idx, m in enumerate(self.history[start:], start=start):
             if m.source in _MEMORY_EXCLUDED_SOURCES:
                 continue
+            if m.role == "tool":
+                tname = call_id_to_tool.get(str(m.tool_call_id or "").strip(), "")
+                if tname in _MEMORY_EXCLUDED_TOOLS:
+                    continue
             text = self._memory_text_for_message(m, max_len=1200)
             if not text:
                 continue
@@ -173,17 +266,27 @@ class SessionMemoryMixin:
         enriched: list[dict[str, Any]] = []
         for hit in results:
             item = dict(hit)
-            text = str(item.get("text") or "")
-            refs = self._extract_memory_refs(text)
+            full_text = str(item.get("text") or "")
+            refs = self._extract_memory_refs(full_text)
+            if len(full_text) > 600:
+                item["text"] = full_text[:597] + "..."
             if refs:
                 item["refs"] = refs
                 if refs.get("case_id") and (refs.get("artifact_ref") or refs.get("artifact_refs")):
                     item["next_step"] = "Call artifact_read(case_id=..., artifact_id=artifact_ref) for the full archived tool result before retrying."
             enriched.append(item)
+        summary_len = len(self.memory_summary or "")
         return {
+            "ok": True,
             "query": query,
             "results": enriched,
-            "memory_summary": self.memory_summary,
+            "memory_summary_chars": summary_len,
+            "memory_summary_note": (
+                "Compacted conversation summary/digest is available; "
+                "use list_session_messages / read_session_message for verbatim earlier rows."
+                if summary_len
+                else ""
+            ),
             "notes": [
                 "Keyword search over indexed session history (all user turns + recent assistant/tool detail).",
                 "For chronological recall (e.g. first user message), call list_session_messages(role='user', order='asc', limit=5) then read_session_message(message_id=...).",
@@ -299,11 +402,15 @@ class SessionMemoryMixin:
             "has_attachments": bool(m.attachments),
         }
 
-    def memory_prompt(self, query: str) -> str:
-        hits = self.search_memory(query, limit=8, exclude_last=1)
+    def memory_prompt(self, query: str, *, include_summary: bool = False) -> str:
+        hits = self.search_memory(query, limit=6, exclude_last=1)
         parts: list[str] = []
-        if self.memory_summary:
-            parts.append("## Long-term Conversation Summary\n" + self.memory_summary[:6000])
+        # Long-term Conversation Summary is omitted by default from per-turn
+        # frozen ``prompt_context`` because watermark compaction already keeps
+        # ``frozen_digest`` at the head of context when turns fold out, and
+        # repeating a ~6KB summary inside every user turn would bloat history.
+        if include_summary and self.memory_summary:
+            parts.append("## Long-term Conversation Summary\n" + self.memory_summary[:4000])
         map_getter = getattr(self, "_target_map_compaction_snippet", None)
         if callable(map_getter):
             map_snippet = str(map_getter() or "").strip()
@@ -312,7 +419,7 @@ class SessionMemoryMixin:
         if hits:
             lines = ["## Relevant Past Context"]
             for h in hits:
-                lines.append(f"- [{h.get('role')}] {str(h.get('text') or '')[:900]}")
+                lines.append(f"- [{h.get('role')}] {str(h.get('text') or '')[:450]}")
             parts.append("\n".join(lines))
         kb_hint = self._knowledge_base_hint(query)
         if kb_hint:
@@ -320,6 +427,38 @@ class SessionMemoryMixin:
         if not parts:
             return ""
         return "\n\n" + "\n\n".join(parts)
+
+    _TURN_PROMPT_CONTEXT_MAX_CHARS = 4096
+
+    @classmethod
+    def _build_turn_prompt_context(
+        cls,
+        context_text: str,
+        memory_text: str,
+        skill_note: str,
+        *,
+        max_chars: int = _TURN_PROMPT_CONTEXT_MAX_CHARS,
+    ) -> str:
+        """Pack one turn's frozen volatile context within a strict byte/char cap."""
+        combined = f"{context_text or ''}{memory_text or ''}{skill_note or ''}"
+        if not combined or len(combined) <= max_chars:
+            return combined
+        cap = max(256, int(max_chars))
+        skill_part = str(skill_note or "")
+        if len(skill_part) > cap // 2:
+            skill_part = skill_part[: cap // 2]
+        remaining = cap - len(skill_part)
+        ctx_part = str(context_text or "")
+        mem_part = str(memory_text or "")
+        if len(ctx_part) + len(mem_part) > remaining:
+            ctx_budget = min(len(ctx_part), max(0, int(remaining * 0.65)))
+            if not mem_part:
+                ctx_budget = min(len(ctx_part), remaining)
+            ctx_part = ctx_part[:ctx_budget]
+            mem_budget = max(0, remaining - len(ctx_part))
+            if len(mem_part) > mem_budget:
+                mem_part = mem_part[: max(0, mem_budget - 3)] + ("..." if mem_budget >= 3 else "")
+        return (ctx_part + mem_part + skill_part)[:cap]
 
     def _attach_volatile_context(self, messages: list[dict[str, Any]], volatile: str) -> None:
         """Park per-turn volatile context on the live user turn (Loom22 §12.5).
@@ -508,9 +647,17 @@ class SessionMemoryMixin:
         if m.tool_calls:
             names = []
             for tc in m.tool_calls:
-                fn = (tc.get("function") or {}).get("name")
-                if fn:
-                    names.append(fn)
+                raw_fn = (tc.get("function") or {}).get("name")
+                if not raw_fn:
+                    continue
+                if raw_fn != INVOKE_CATALOGUE_TOOL:
+                    names.append(raw_fn)
+                    continue
+                inner_fn, _ = resolve_session_tool_call(tc)
+                if inner_fn and inner_fn != INVOKE_CATALOGUE_TOOL:
+                    names.append(f"cat:{inner_fn}")
+                else:
+                    names.append(inner_fn or raw_fn)
             if names:
                 text = (text + "\n" if text else "") + "tool_calls=" + ",".join(names)
         if m.tool_trace:
@@ -533,15 +680,49 @@ class SessionMemoryMixin:
             return obj
         keep = {
             "ok", "id", "name", "status", "target_url", "total_findings",
-            "severity_counts", "reports", "error", "timed_out", "case_id",
-            "artifact_ref", "artifact_refs", "evidence_ref",
+            "severity_counts", "reports", "error", "error_code", "timed_out",
+            "case_id", "artifact_ref", "artifact_refs", "evidence_ref",
         }
-        out = {k: obj.get(k) for k in keep if k in obj}
+        out: dict[str, Any] = {}
+        for k in keep:
+            if k not in obj:
+                continue
+            v = obj.get(k)
+            if isinstance(v, str) and len(v) > 240:
+                v = v[:237] + "..."
+            elif isinstance(v, list) and len(v) > 10:
+                v = v[:10]
+            out[k] = v
         if "meta" in obj and isinstance(obj["meta"], dict):
             out["meta"] = {k: obj["meta"].get(k) for k in ("id", "name", "target_url", "status", "progress", "total", "severity")}
-        if "top_findings" in obj:
-            out["top_findings"] = obj.get("top_findings", [])[:5]
-        return out or obj
+        if "top_findings" in obj and isinstance(obj.get("top_findings"), list):
+            out["top_findings"] = [
+                (str(item)[:180] + "..." if len(str(item)) > 180 else item)
+                if not isinstance(item, dict)
+                else {fk: (str(fv)[:120] + "..." if isinstance(fv, str) and len(fv) > 120 else fv) for fk, fv in list(item.items())[:6]}
+                for item in obj.get("top_findings", [])[:5]
+            ]
+        if out:
+            return out
+        # Never fall back to dumping a huge un-summarized object into the index.
+        fallback: dict[str, Any] = {}
+        for k, v in list(obj.items())[:6]:
+            if isinstance(v, (str, int, float, bool)) or v is None:
+                s = str(v)
+                fallback[str(k)] = (s[:117] + "...") if isinstance(v, str) and len(s) > 120 else v
+            elif isinstance(v, list):
+                fallback[str(k)] = f"[{len(v)} items]"
+            elif isinstance(v, dict):
+                fallback[str(k)] = f"{{{len(v)} keys}}"
+            else:
+                s = str(v)
+                fallback[str(k)] = (s[:117] + "...") if len(s) > 120 else s
+        if not fallback:
+            return {"_keys": []}
+        raw_fb = json.dumps(fallback, ensure_ascii=False, default=str)
+        if len(raw_fb) > 500:
+            return {"_keys": [str(k) for k in list(obj.keys())[:10]]}
+        return fallback
 
 
     def _remember_case_from_tool_result(self, fn_name: str, tool_result: Any) -> None:
@@ -739,7 +920,51 @@ class SessionMemoryMixin:
         return obj
 
 
-    def _pop_tool_attachments(self, tool_result: Any) -> list[dict[str, Any]]:
+    def _enrich_tool_attachments(
+        self,
+        attachments: list[dict[str, Any]],
+        *,
+        tool_name: str = "",
+        tool_result: Any = None,
+        args: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        if not attachments:
+            return []
+        res = tool_result if isinstance(tool_result, dict) else {}
+        res_path = str(
+            res.get("relative_path")
+            or res.get("path")
+            or res.get("screenshot_path")
+            or ""
+        ).strip()
+        tab = res.get("tab") if isinstance(res.get("tab"), dict) else {}
+        res_url = str(
+            res.get("url")
+            or tab.get("url")
+            or ((args or {}).get("url") if isinstance(args, dict) else "")
+            or ""
+        ).strip()
+        out: list[dict[str, Any]] = []
+        for item in attachments:
+            if not isinstance(item, dict):
+                continue
+            att = dict(item)
+            if tool_name and not att.get("tool"):
+                att["tool"] = tool_name
+            if res_path and not att.get("path"):
+                att["path"] = res_path
+            if res_url and not att.get("url"):
+                att["url"] = res_url
+            out.append(att)
+        return out
+
+    def _pop_tool_attachments(
+        self,
+        tool_result: Any,
+        *,
+        tool_name: str = "",
+        args: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         if not isinstance(tool_result, dict):
             return []
         raw = tool_result.pop("_assistant_attachments", None)
@@ -748,8 +973,13 @@ class SessionMemoryMixin:
         attachments: list[dict[str, Any]] = []
         for item in raw:
             if isinstance(item, dict) and (item.get("type") or "") == "image" and item.get("data_base64"):
-                attachments.append(item)
-        return attachments
+                attachments.append(dict(item))
+        return self._enrich_tool_attachments(
+            attachments,
+            tool_name=tool_name,
+            tool_result=tool_result,
+            args=args,
+        )
 
 
     def _append_visual_tool_attachments(
@@ -761,19 +991,43 @@ class SessionMemoryMixin:
     ) -> None:
         if not attachments:
             return
-        names = ", ".join(str(att.get("name") or "screenshot.png") for att in attachments)
+        tools = list(dict.fromkeys(
+            str(att.get("tool") or source or "visual_tool") for att in attachments
+        ))
+        tools_label = ", ".join(tools)
+        desc_parts: list[str] = []
+        for att in attachments:
+            name = str(att.get("name") or "screenshot.png")
+            meta_bits: list[str] = []
+            if att.get("url"):
+                meta_bits.append(f"url={att['url']}")
+            if att.get("path"):
+                meta_bits.append(f"path={att['path']}")
+            desc_parts.append(f"{name} ({', '.join(meta_bits)})" if meta_bits else name)
         content = (
-            f"Visual attachment(s) captured by {source}: {names}. "
+            f"Visual attachment(s) captured by YOUR OWN tool call `{tools_label}` in this turn "
+            f"(not uploaded by the user): {'; '.join(desc_parts)}. "
             "Inspect the image(s) directly before making visual/layout/captcha conclusions."
         )
-        messages.append({"role": "user", "_in_turn": True, "content": content, "attachments": attachments})
-        self.history.append(ChatMessage(
-            role="user",
-            content=content,
-            attachments=attachments,
-            hidden=True,
-            timestamp=time.time(),
-        ))
+        appender = getattr(self, "_append_internal_user_message", None)
+        if callable(appender):
+            appender(
+                messages,
+                content,
+                history_hidden=True,
+                history_source=source or "visual_tool",
+                attachments=attachments,
+            )
+        else:
+            messages.append({"role": "user", "_in_turn": True, "content": content, "attachments": attachments})
+            self.history.append(ChatMessage(
+                role="user",
+                content=content,
+                attachments=attachments,
+                hidden=True,
+                source=source or "visual_tool",
+                timestamp=time.time(),
+            ))
 
 
     def _tool_result_to_prompt(self, fn_name: str, tool_result: Any) -> str:

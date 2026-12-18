@@ -4,11 +4,9 @@ Covers the changes made to improve prompt-cache hit rate:
 - ``_normalize_openai_cache_usage`` / ``_normalize_anthropic_cache_usage``
   (argusai/core/ai.py) turn provider-specific ``usage`` payloads into one
   canonical shape.
-- ``_compact_old_tool_results_in_place`` (argusai/core/assistant/
-  session_budget.py) now only elides once the request is actually big,
-  instead of unconditionally rewriting old tool results whenever their
-  count crosses ``keep_last`` — that used to bust the provider's
-  byte-exact prompt-cache prefix on almost every tool-heavy turn.
+- ``_compact_messages_with_watermark_in_place`` (argusai/core/assistant/
+  session_budget.py) now uses a single persisted watermark triggered at ``R``
+  to keep the provider's byte-exact prompt-cache prefix stable between events.
 """
 
 from __future__ import annotations
@@ -140,29 +138,116 @@ def test_compact_skips_small_prompt_even_past_keep_last():
     h = _CompactHarness(keep_last=6)
     messages = [{"role": "system", "content": "sys"}, *_tool_messages(20)]
     original = [dict(m) for m in messages]
-    saved = h._compact_old_tool_results_in_place(messages)
+    saved = h._compact_messages_with_watermark_in_place(messages)
     assert saved == 0
     assert messages == original
 
 
 def test_compact_fires_once_prompt_is_actually_big():
     h = _CompactHarness(context_window=32 * 1024, keep_last=6)
-    # Push total size comfortably past the 45%-of-context trigger.
-    messages = [{"role": "system", "content": "sys"}, *_tool_messages(40, payload_chars=2000)]
-    saved = h._compact_old_tool_results_in_place(messages)
+    # Push total size past the 60% high-water trigger (32768 * 0.60 * 4 = 78643 bytes).
+    messages = [{"role": "system", "content": "sys"}, *_tool_messages(42, payload_chars=2000)]
+    saved = h._compact_messages_with_watermark_in_place(messages)
     assert saved > 0
     elided = [
         m for m in messages
         if m.get("role") == "tool" and str(m.get("content", "")).startswith('{"_elided"')
     ]
-    # Everything except the tail keep_last window was compacted.
-    assert len(elided) == 40 - 6
+    # Hysteresis clears down toward 35% of window rather than sliding every item.
+    assert 1 <= len(elided) < 42 - 6
+    assert h._prompt_size_bytes(messages)[0] <= int(32 * 1024 * 0.60 * 4)
+    # Tail keep_last window stays verbatim.
+    for m in messages[-6:]:
+        assert not str(m.get("content", "")).startswith('{"_elided"')
+
+
+def test_compact_hysteresis_keeps_prefix_byte_stable_between_triggers():
+    h = _CompactHarness(context_window=32 * 1024, keep_last=6)
+    base = [{"role": "system", "content": "sys"}, *_tool_messages(42, payload_chars=2000)]
+    first = [dict(m) for m in base]
+    assert h._compact_messages_with_watermark_in_place(first) > 0
+    first_elided_ids = [
+        m["tool_call_id"] for m in first
+        if m.get("role") == "tool" and str(m.get("content", "")).startswith('{"_elided"')
+    ]
+    assert first_elided_ids
+
+    # Next round adds one small tool result; still well below 60% trigger.
+    # Recomputing on a fresh copy of the transcript must keep the exact same
+    # elision boundary so the provider prefix cache stays byte-identical.
+    second = [dict(m) for m in base] + [
+        {"role": "tool", "tool_call_id": "t42", "content": json.dumps({"ok": True, "data": "y" * 200})}
+    ]
+    h._compact_messages_with_watermark_in_place(second)
+    second_elided_ids = [
+        m["tool_call_id"] for m in second
+        if m.get("role") == "tool" and str(m.get("content", "")).startswith('{"_elided"')
+    ]
+    assert second_elided_ids == first_elided_ids
+    assert second[:len(first)] == first
+
+
+def test_compact_excludes_target_map_get_and_adds_stable_note():
+    h = _CompactHarness(context_window=4096, keep_last=2)
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "go"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "tm0", "type": "function", "function": {"name": "target_map_get", "arguments": "{}"}},
+                {"id": "g1", "type": "function", "function": {"name": "grep_text", "arguments": "{}"}},
+                {"id": "g2", "type": "function", "function": {"name": "grep_text", "arguments": "{}"}},
+                {"id": "g3", "type": "function", "function": {"name": "grep_text", "arguments": "{}"}},
+                {"id": "g4", "type": "function", "function": {"name": "grep_text", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "tm0", "content": json.dumps({"ok": True, "map": "m" * 4000})},
+        {"role": "tool", "tool_call_id": "g1", "content": json.dumps({"ok": True, "data": "a" * 4000})},
+        {"role": "tool", "tool_call_id": "g2", "content": json.dumps({"ok": True, "data": "b" * 4000})},
+        {"role": "tool", "tool_call_id": "g3", "content": json.dumps({"ok": True, "data": "c" * 100})},
+        {"role": "tool", "tool_call_id": "g4", "content": json.dumps({"ok": True, "data": "d" * 100})},
+    ]
+    # Use a second assistant batch for g3/g4 so tm0/g1/g2 are outside latest batch.
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "go"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "tm0", "type": "function", "function": {"name": "target_map_get", "arguments": "{}"}},
+                {"id": "g1", "type": "function", "function": {"name": "grep_text", "arguments": "{}"}},
+                {"id": "g2", "type": "function", "function": {"name": "grep_text", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "tm0", "content": json.dumps({"ok": True, "map": "m" * 4000})},
+        {"role": "tool", "tool_call_id": "g1", "content": json.dumps({"ok": True, "data": "a" * 4000})},
+        {"role": "tool", "tool_call_id": "g2", "content": json.dumps({"ok": True, "data": "b" * 4000})},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "g3", "type": "function", "function": {"name": "grep_text", "arguments": "{}"}},
+                {"id": "g4", "type": "function", "function": {"name": "grep_text", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "g3", "content": json.dumps({"ok": True, "data": "c" * 100})},
+        {"role": "tool", "tool_call_id": "g4", "content": json.dumps({"ok": True, "data": "d" * 100})},
+    ]
+    saved = h._compact_messages_with_watermark_in_place(messages)
+    assert saved > 0
+    assert '"map":' in messages[3]["content"], "target_map_get must be excluded from elision"
+    elided_g1 = json.loads(messages[4]["content"])
+    assert elided_g1["_elided"] is True
+    assert "artifact_read" in elided_g1["_note"]
 
 
 def test_compact_noop_when_keep_last_disabled():
     h = _CompactHarness(keep_last=0)
     messages = [{"role": "system", "content": "sys"}, *_tool_messages(40, payload_chars=2000)]
-    assert h._compact_old_tool_results_in_place(messages) == 0
+    assert h._compact_messages_with_watermark_in_place(messages) == 0
 
 
 def test_prompt_tool_names_stay_frozen() -> None:

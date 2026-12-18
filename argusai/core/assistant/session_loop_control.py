@@ -286,7 +286,7 @@ class SessionLoopControlMixin:
                 "reasoning_content": response.get("reasoning_content") or "",
                 "provider_content": response.get("provider_content") or [],
             })
-            messages.append({"role": "user", "content": prompt})
+            self._append_internal_user_message(messages, prompt, persist_history=False)
             await self._emit_status(on_status, "验收未通过，正在注入修复上下文…")
             await self._emit_single_block(on_block, {
                 "type": "status",
@@ -1127,6 +1127,42 @@ class SessionLoopControlMixin:
         )
 
 
+    def _append_internal_user_message(
+        self,
+        messages: list[dict[str, Any]],
+        text: str,
+        *,
+        history_hidden: bool = True,
+        persist_history: bool = True,
+        history_source: str = "",
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Append an internal runtime prompt using ``role='user'`` with ``_in_turn=True``.
+
+        Every synthetic user-role injection inside an active turn MUST carry
+        ``_in_turn=True`` so ``_conversation_chunk_ranges`` keeps it inside the
+        active turn instead of splitting and dropping the real user turn.
+        """
+        norm_attachments: list[dict[str, Any]] = []
+        if attachments:
+            from .ui_protocol import normalize_attachment
+
+            norm_attachments = [normalize_attachment(a) for a in attachments]
+        msg: dict[str, Any] = {"role": "user", "_in_turn": True, "content": text}
+        if norm_attachments:
+            msg["attachments"] = norm_attachments
+        messages.append(msg)
+        if persist_history:
+            self.history.append(ChatMessage(
+                role="user",
+                content=text,
+                attachments=[dict(a) for a in norm_attachments],
+                hidden=bool(history_hidden),
+                source=history_source,
+                timestamp=time.time(),
+            ))
+        return msg
+
     def _reset_agent_loop_stall_tracking(self) -> None:
         """Clear per-turn deadlock detector state.
 
@@ -1144,6 +1180,8 @@ class SessionLoopControlMixin:
         self._mutating_repetition_hint_injected = False
         self._auto_continue_progress_sig = None
         self._auto_continue_stalled = False
+        self._last_request_invisible_tool_call_ids = set()
+        self._executed_key_call_ids = {}
 
 
     def _inject_duplicate_skip_hint(self, messages: list[dict[str, Any]]) -> None:
@@ -1157,17 +1195,10 @@ class SessionLoopControlMixin:
         """
         if getattr(self, "_duplicate_skip_hint_injected", False):
             return
-        import time as _time
 
         self._duplicate_skip_hint_injected = True
         warn = _DUPLICATE_SKIP_HINT_MESSAGE
-        messages.append({"role": "user", "content": warn})
-        self.history.append(ChatMessage(
-            role="user",
-            content=warn,
-            hidden=True,
-            timestamp=_time.time(),
-        ))
+        self._append_internal_user_message(messages, warn, history_hidden=True)
         _assistant_debug_log(
             f"assistant.duplicate_skip_hint turn={self._current_turn_id}"
         )
@@ -1344,12 +1375,10 @@ class SessionLoopControlMixin:
     def _inject_poll_no_progress_hint(self, messages: list[dict[str, Any]], tool_name: str, count: int) -> None:
         if getattr(self, "_poll_no_progress_hint_injected", False):
             return
-        import time as _time
 
         self._poll_no_progress_hint_injected = True
         warn = _POLL_NO_PROGRESS_HINT_MESSAGE.format(count=count, tool=tool_name)
-        messages.append({"role": "user", "content": warn})
-        self.history.append(ChatMessage(role="user", content=warn, hidden=True, timestamp=_time.time()))
+        self._append_internal_user_message(messages, warn, history_hidden=True)
         _assistant_debug_log(
             f"assistant.poll_no_progress_hint tool={tool_name} count={count} turn={self._current_turn_id}"
         )
@@ -1358,12 +1387,10 @@ class SessionLoopControlMixin:
     def _inject_ping_pong_hint(self, messages: list[dict[str, Any]], a: str, b: str, count: int) -> None:
         if getattr(self, "_ping_pong_hint_injected", False):
             return
-        import time as _time
 
         self._ping_pong_hint_injected = True
         warn = _PING_PONG_HINT_MESSAGE.format(a=a, b=b)
-        messages.append({"role": "user", "content": warn})
-        self.history.append(ChatMessage(role="user", content=warn, hidden=True, timestamp=_time.time()))
+        self._append_internal_user_message(messages, warn, history_hidden=True)
         _assistant_debug_log(
             f"assistant.ping_pong_hint a={a} b={b} count={count} turn={self._current_turn_id}"
         )
@@ -1431,12 +1458,10 @@ class SessionLoopControlMixin:
     def _inject_same_tool_failure_hint(self, messages: list[dict[str, Any]], tool_name: str, count: int) -> None:
         if getattr(self, "_same_tool_failure_hint_injected", False):
             return
-        import time as _time
 
         self._same_tool_failure_hint_injected = True
         warn = _SAME_TOOL_FAILURE_HINT_MESSAGE.format(count=count, tool=tool_name)
-        messages.append({"role": "user", "content": warn})
-        self.history.append(ChatMessage(role="user", content=warn, hidden=True, timestamp=_time.time()))
+        self._append_internal_user_message(messages, warn, history_hidden=True)
         _assistant_debug_log(
             f"assistant.same_tool_failure_hint tool={tool_name} count={count} turn={self._current_turn_id}"
         )
@@ -1445,12 +1470,10 @@ class SessionLoopControlMixin:
     def _inject_mutating_repetition_hint(self, messages: list[dict[str, Any]], tool_name: str, count: int) -> None:
         if getattr(self, "_mutating_repetition_hint_injected", False):
             return
-        import time as _time
 
         self._mutating_repetition_hint_injected = True
         warn = _MUTATING_REPETITION_HINT_MESSAGE.format(count=count, tool=tool_name)
-        messages.append({"role": "user", "content": warn})
-        self.history.append(ChatMessage(role="user", content=warn, hidden=True, timestamp=_time.time()))
+        self._append_internal_user_message(messages, warn, history_hidden=True)
         _assistant_debug_log(
             f"assistant.mutating_repetition_hint tool={tool_name} count={count} turn={self._current_turn_id}"
         )
@@ -1606,6 +1629,44 @@ class SessionLoopControlMixin:
         return [fn_name]
 
 
+    def _record_executed_tool_call_id(self, key: str, tool_call_id: str) -> None:
+        tid = str(tool_call_id or "").strip()
+        if not tid:
+            return
+        mapping = getattr(self, "_executed_key_call_ids", None)
+        if not isinstance(mapping, dict):
+            mapping = {}
+            self._executed_key_call_ids = mapping
+        mapping[key] = tid
+
+    def _is_executed_key_visible(self, key: str, executed_keys: set[str]) -> bool:
+        """True only when ``key`` already ran AND its latest result is still visible."""
+        if key not in executed_keys:
+            return False
+        mapping = getattr(self, "_executed_key_call_ids", None)
+        if not isinstance(mapping, dict):
+            return True
+        tid = mapping.get(key)
+        if not tid:
+            return True
+        invisible = getattr(self, "_last_request_invisible_tool_call_ids", None)
+        if isinstance(invisible, set) and tid in invisible:
+            return False
+        return True
+
+    def _extract_tool_attachments(
+        self,
+        tool_result: Any,
+        *,
+        tool_name: str = "",
+        args: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        atts = self._pop_tool_attachments(tool_result)
+        enricher = getattr(self, "_enrich_tool_attachments", None)
+        if atts and callable(enricher):
+            return enricher(atts, tool_name=tool_name, tool_result=tool_result, args=args)
+        return atts
+
     async def _dispatch_one_tool_call(
         self,
         *,
@@ -1625,8 +1686,15 @@ class SessionLoopControlMixin:
         tool_result = await self._dispatch_tool(fn_name, args)
         tool_result = self._auto_archive_tool_result(fn_name, args, tool_result)
         if visual_tool_attachments is not None:
-            visual_tool_attachments.extend(self._pop_tool_attachments(tool_result))
+            visual_tool_attachments.extend(
+                self._extract_tool_attachments(tool_result, tool_name=fn_name, args=args)
+            )
         self._remember_executed_tool_key(executed_keys, fn_name, args)
+        if self._should_dedupe_tool_call(fn_name, args):
+            self._record_executed_tool_call_id(
+                self._tool_call_key(fn_name, args),
+                str(tc.get("id") or ""),
+            )
         result_str = self._tool_result_to_prompt(fn_name, tool_result)
         trace = self._trace(fn_name, args, tool_result)
         tool_calls_made.append(trace)
@@ -1669,7 +1737,7 @@ class SessionLoopControlMixin:
 
             tc, fn_name, args = parsed[i]
             key = self._tool_call_key(fn_name, args)
-            if self._should_dedupe_tool_call(fn_name, args) and key in executed_keys:
+            if self._should_dedupe_tool_call(fn_name, args) and self._is_executed_key_visible(key, executed_keys):
                 breaker = await self._handle_duplicate_tool_call(
                     fn_name=fn_name,
                     args=args,
@@ -1693,7 +1761,7 @@ class SessionLoopControlMixin:
                 key_j = self._tool_call_key(name_j, args_j)
                 # Stop the wave before a would-be exact-dedupe skip so the
                 # serial path can emit the structured skipped result.
-                if self._should_dedupe_tool_call(name_j, args_j) and key_j in executed_keys:
+                if self._should_dedupe_tool_call(name_j, args_j) and self._is_executed_key_visible(key_j, executed_keys):
                     break
                 if not self._tool_allows_parallel(name_j, args_j):
                     break
@@ -1731,8 +1799,15 @@ class SessionLoopControlMixin:
                         _n, _a, tool_result = raw
                     tool_result = self._auto_archive_tool_result(name_i, args_i, tool_result)
                     if visual_tool_attachments is not None:
-                        visual_tool_attachments.extend(self._pop_tool_attachments(tool_result))
+                        visual_tool_attachments.extend(
+                            self._extract_tool_attachments(tool_result, tool_name=name_i, args=args_i)
+                        )
                     self._remember_executed_tool_key(executed_keys, name_i, args_i)
+                    if self._should_dedupe_tool_call(name_i, args_i):
+                        self._record_executed_tool_call_id(
+                            self._tool_call_key(name_i, args_i),
+                            str(tc_i.get("id") or ""),
+                        )
                     result_str = self._tool_result_to_prompt(name_i, tool_result)
                     trace = self._trace(name_i, args_i, tool_result)
                     tool_calls_made.append(trace)
@@ -2087,13 +2162,33 @@ class SessionLoopControlMixin:
 
 
     def _auto_compact_ratio(self) -> float:
+        from argusai.core.settings import (
+            DEFAULT_AUTO_COMPACT_RATIO,
+            normalize_auto_compact_ratio,
+        )
+
         try:
-            api = getattr(self.registry, "api", None)
+            api = getattr(getattr(self, "registry", None), "api", None)
             settings = api.settings_mgr.get() if api is not None else None
-            value = getattr(settings, "assistant_auto_compact_ratio", 0.8)
-            return max(0.0, min(1.0, float(value or 0.0)))
+            if settings is None:
+                return DEFAULT_AUTO_COMPACT_RATIO
+            value = getattr(settings, "assistant_auto_compact_ratio", DEFAULT_AUTO_COMPACT_RATIO)
+            return normalize_auto_compact_ratio(value)
         except Exception:
-            return 0.8
+            return DEFAULT_AUTO_COMPACT_RATIO
+
+    def _compact_llm_checkpoint_enabled(self) -> bool:
+        override = getattr(self, "_force_compact_llm_checkpoint", None)
+        if override is not None:
+            return bool(override)
+        try:
+            api = getattr(getattr(self, "registry", None), "api", None)
+            settings = api.settings_mgr.get() if api is not None else None
+            if settings is None:
+                return False
+            return bool(getattr(settings, "assistant_compact_llm_checkpoint", False))
+        except Exception:
+            return False
 
 
     def _thinking_budget_tokens(self) -> int:
@@ -2297,6 +2392,16 @@ class SessionLoopControlMixin:
 
 
     def _tool_result_keep_last(self) -> int:
+        try:
+            api = getattr(getattr(self, "registry", None), "api", None)
+            settings = api.settings_mgr.get() if api is not None else None
+            configured = getattr(settings, "assistant_tool_result_keep_last", None)
+            if configured is not None and not isinstance(configured, bool):
+                value = int(configured)
+                if value > 0:
+                    return min(200, value)
+        except Exception:
+            pass
         budget_tokens = self._automatic_input_budget_tokens()
         if budget_tokens <= 32 * 1024:
             return 6

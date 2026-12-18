@@ -8,6 +8,7 @@ normal coding agent reads a PNG.
 from __future__ import annotations
 
 import base64
+import io
 import os
 import re
 from pathlib import Path
@@ -29,6 +30,8 @@ _IMAGE_MIME = {
 # can still reach a native vision model (desktop_observe keeps its own 4 MiB cap).
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_IMAGE_ATTACH_BYTES = 8 * 1024 * 1024
+MAX_MODEL_IMAGE_LONG_EDGE = 1568
+DEFAULT_MODEL_IMAGE_JPEG_QUALITY = 80
 
 _WIN_ABS = re.compile(r"^[a-zA-Z]:[\\/]")
 
@@ -202,6 +205,86 @@ def load_image_from_attachment(att: dict[str, Any]) -> dict[str, Any]:
                 loaded["mime"] = mime
             return loaded
     return {"ok": False, "error": "image has no bytes or readable path"}
+
+
+def prepare_model_image_attachment(
+    data: bytes,
+    *,
+    name: str,
+    mime: str = "image/png",
+    max_long_edge: int = MAX_MODEL_IMAGE_LONG_EDGE,
+    jpeg_quality: int = DEFAULT_MODEL_IMAGE_JPEG_QUALITY,
+    max_bytes: int = 4_000_000,
+    path: str = "",
+    url: str = "",
+    tool_name: str = "",
+) -> tuple[dict[str, Any] | None, str]:
+    """Build a compact image attachment for model vision rails.
+
+    Full-resolution captures stay on disk; this copy is downscaled so its long
+    edge is at most ``max_long_edge`` px and re-encoded as JPEG when Pillow can
+    decode the input. Falls back to the raw payload if Pillow is unavailable or
+    cannot decode (e.g. synthetic bytes in tests).
+    """
+    raw = bytes(data or b"")
+    if not raw:
+        return None, "empty image payload"
+
+    encoded = raw
+    out_mime = str(mime or "image/png").strip() or "image/png"
+    out_w = 0
+    out_h = 0
+
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(raw)) as opened:
+            img = ImageOps.exif_transpose(opened)
+            w, h = img.size
+            if max_long_edge > 0 and max(w, h) > max_long_edge:
+                scale = float(max_long_edge) / float(max(w, h))
+                new_w = max(1, int(round(w * scale)))
+                new_h = max(1, int(round(h * scale)))
+                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+                img = img.resize((new_w, new_h), resample)
+            out_w, out_h = img.size
+
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                rgb = bg
+            elif img.mode != "RGB":
+                rgb = img.convert("RGB")
+            else:
+                rgb = img
+
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=int(jpeg_quality), optimize=True)
+            encoded = buf.getvalue()
+            out_mime = "image/jpeg"
+    except Exception:
+        encoded = raw
+
+    if max_bytes > 0 and len(encoded) > max_bytes:
+        return None, f"screenshot too large for model attachment ({len(encoded)} bytes > {max_bytes})"
+
+    att: dict[str, Any] = {
+        "type": "image",
+        "mime": out_mime,
+        "name": str(name or "screenshot.png"),
+        "data_base64": base64.b64encode(encoded).decode("ascii"),
+    }
+    if out_w > 0 and out_h > 0:
+        att["width"] = out_w
+        att["height"] = out_h
+    if path:
+        att["path"] = str(path)
+    if url:
+        att["url"] = str(url)
+    if tool_name:
+        att["tool"] = str(tool_name)
+    return att, ""
 
 
 def assistant_image_attachment(loaded: dict[str, Any]) -> dict[str, Any] | None:

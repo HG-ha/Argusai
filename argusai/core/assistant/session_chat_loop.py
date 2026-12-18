@@ -36,6 +36,33 @@ def _pre_call_status_label(thinking_enabled: bool | None) -> str:
     return "正在思考…" if thinking_enabled else "正在请求模型…"
 
 class SessionChatLoopMixin:
+    @staticmethod
+    def _assistant_prompt_dict(
+        content: Any,
+        *,
+        tool_calls: Any = None,
+        reasoning_content: Any = "",
+        provider_content: Any = None,
+        role: str = "assistant",
+        tool_call_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Build an assistant/history wire dict with canonical key omission.
+
+        Keeping live in-turn appends and history-rebuilt messages identical
+        prevents spurious ``"provider_content": []`` / empty-string diffs from
+        busting the prefix cache at turn boundaries.
+        """
+        msg: dict[str, Any] = {"role": role, "content": content or ""}
+        if tool_calls:
+            msg["tool_calls"] = tool_calls
+        if provider_content:
+            msg["provider_content"] = provider_content
+        if reasoning_content:
+            msg["reasoning_content"] = reasoning_content
+        if tool_call_id:
+            msg["tool_call_id"] = tool_call_id
+        return msg
+
     def _activate_discovered_tool_schemas(
         self,
         active_names: list[str],
@@ -834,7 +861,7 @@ class SessionChatLoopMixin:
         # tool catalogues stay behind the policy gate and only surface
         # through explicit `mcp_server_list_tools(server_id)` calls.
         mcp_text = "" if is_runtime_result else self._build_mcp_servers_prompt()
-        memory_text = "" if is_runtime_result else self.memory_prompt(message)
+        memory_text = "" if is_runtime_result else self.memory_prompt(message, include_summary=False)
         skill_note = ""
         if skill_text and not is_runtime_result:
             skill_note = (
@@ -842,6 +869,11 @@ class SessionChatLoopMixin:
                 "Pointers only — `skill_read` the matching playbook before executing.\n"
                 + str(skill_text).strip()
             )
+        turn_volatile = (
+            ""
+            if is_runtime_result
+            else self._build_turn_prompt_context(context_text, memory_text, skill_note)
+        )
         # Loom22 §12.5 / Pi-Reasonix: system prefix is frozen; per-turn skill
         # pointers join UI snapshot and memory on the live user turn.
         system_prefix = system + session_caps + mcp_text
@@ -865,49 +897,91 @@ class SessionChatLoopMixin:
         except Exception:
             _gl_lang = "zh"
         pending_tool_ids: set[str] = set()
-        history_window = [] if is_runtime_result else self.history[-self.MAX_HISTORY :]
-        latest_user = next(
-            (h for h in reversed(history_window) if h.role == "user" and not h.hidden),
-            None,
+        if not is_runtime_result:
+            self._enforce_history_safety_cap_in_place()
+        comp_state = {} if is_runtime_result else self._get_compaction_state()
+        dropped_tkeys = {
+            str(x) for x in (comp_state.get("dropped_turn_keys") or ()) if str(x)
+        }
+        latest_user = (
+            None
+            if is_runtime_result
+            else next(
+                (h for h in reversed(self.history) if h.role == "user" and not h.hidden),
+                None,
+            )
         )
-        for h in history_window:
+        if latest_user is not None and not getattr(latest_user, "prompt_context", "") and turn_volatile:
+            latest_user.prompt_context = turn_volatile
+
+        user_uid_counts: dict[str, int] = {}
+        asst_uid_counts: dict[str, int] = {}
+        in_dropped_turn = False
+        attached_volatile = latest_user is not None
+        history_iter = () if is_runtime_result else self.history
+        for h in history_iter:
             if h.hidden or h.source == "cron_result":
+                if not in_dropped_turn and self._is_replayed_visual_history_msg(h):
+                    messages.append({
+                        "role": "user",
+                        "_in_turn": True,
+                        "content": h.content,
+                        "attachments": h.attachments,
+                    })
+                continue
+            if h.role == "user":
+                pending_tool_ids.clear()
+                base_content = self._render_history_message_content(h)
+                tkey = self._next_turn_uid(base_content, user_uid_counts)
+                if h is not latest_user and tkey in dropped_tkeys:
+                    in_dropped_turn = True
+                    continue
+                in_dropped_turn = False
+                pctx = str(getattr(h, "prompt_context", "") or "")
+                content = ((base_content or "").rstrip() + pctx) if pctx else base_content
+                msg: dict[str, Any] = {"role": "user", "content": content, "_turn_uid": tkey}
+                if pctx:
+                    msg["_prompt_ctx_chars"] = len(pctx)
+                if h.attachments:
+                    msg["attachments"] = (
+                        self._rehydrate_video_attachments(h.attachments)
+                        if h is latest_user
+                        else h.attachments
+                    )
+                messages.append(msg)
+                continue
+            if in_dropped_turn:
+                if (
+                    h.role == "assistant"
+                    and h.reasoning_content
+                    and not h.tool_calls
+                    and not h.provider_content
+                ):
+                    self._next_asst_uid(h.content, h.reasoning_content, asst_uid_counts)
                 continue
             if h.role == "tool":
                 if not h.tool_call_id or h.tool_call_id not in pending_tool_ids:
                     continue
-                msg = {"role": h.role, "content": h.content, "tool_call_id": h.tool_call_id}
-                messages.append(msg)
+                messages.append({"role": h.role, "content": h.content, "tool_call_id": h.tool_call_id})
                 pending_tool_ids.discard(h.tool_call_id)
                 continue
-            if h.role == "user":
-                pending_tool_ids.clear()
-            content = h.content
-            if h.role == "user" and h.selection_reference:
-                # Render the structured reference into the legacy v1 prompt
-                # block at the moment we hand the message to the LLM. The
-                # persistence layer keeps ``content`` clean so the UI can show
-                # the chip without re-parsing prose.
-                ref_text = selection_reference_to_prompt_text(h.selection_reference)
-                if ref_text:
-                    content = ((content or "").rstrip() + "\n\n" + ref_text).strip()
-            msg: dict[str, Any] = {"role": h.role, "content": content}
-            if h.role == "user" and h.attachments:
-                msg["attachments"] = (
-                    self._rehydrate_video_attachments(h.attachments)
-                    if h is latest_user
-                    else h.attachments
-                )
+            content = self._render_history_message_content(h)
+            msg = self._assistant_prompt_dict(
+                content,
+                tool_calls=h.tool_calls,
+                reasoning_content=h.reasoning_content,
+                provider_content=h.provider_content,
+                role=h.role,
+                tool_call_id=h.tool_call_id,
+            )
             if h.tool_calls:
-                msg["tool_calls"] = h.tool_calls
                 pending_tool_ids.update(tc.get("id") for tc in h.tool_calls if tc.get("id"))
             if h.provider_content:
-                msg["provider_content"] = h.provider_content
                 pending_tool_ids.update(self._provider_tool_use_ids(h.provider_content))
-            if h.reasoning_content:
-                msg["reasoning_content"] = h.reasoning_content
-            if h.tool_call_id:
-                msg["tool_call_id"] = h.tool_call_id
+            if h.reasoning_content and not h.tool_calls and not h.provider_content:
+                msg["_asst_uid"] = self._next_asst_uid(
+                    content, h.reasoning_content, asst_uid_counts,
+                )
             messages.append(msg)
 
         if is_runtime_result:
@@ -935,10 +1009,8 @@ class SessionChatLoopMixin:
                 "role": "user",
                 "content": "Present the typed runtime event above as the user-facing notification now.",
             })
-        self._attach_volatile_context(
-            messages,
-            context_text + memory_text + skill_note,
-        )
+        if not attached_volatile and turn_volatile:
+            self._attach_volatile_context(messages, turn_volatile)
 
         # Layer 1 of child-completion delivery: one compact synthetic message
         # per turn, appended after the volatile tail so it is the last thing the
@@ -947,14 +1019,12 @@ class SessionChatLoopMixin:
         if not is_runtime_result:
             notice_text, notice_agent_ids = self._pending_child_agent_notice()
             if notice_text:
-                messages.append({"role": "user", "_in_turn": True, "content": notice_text})
-                self.history.append(ChatMessage(
-                    role="user",
-                    content=notice_text,
-                    hidden=True,
-                    source="agent_completion_notice",
-                    timestamp=_time.time(),
-                ))
+                self._append_internal_user_message(
+                    messages,
+                    notice_text,
+                    history_hidden=True,
+                    history_source="agent_completion_notice",
+                )
                 self._pending_child_agent_notice_ids = notice_agent_ids
                 log.info(
                     "assistant.child_agent_notice_injected turn=%s agents=%d",
@@ -1035,13 +1105,12 @@ class SessionChatLoopMixin:
                         hidden=True,
                         timestamp=ts,
                     ))
-                    messages.append({
-                        "role": "assistant",
-                        "content": result,
-                        "reasoning_content": response.get("reasoning_content") or "",
-                        "provider_content": response.get("provider_content") or [],
-                    })
-                    messages.append({"role": "user", "_in_turn": True, "content": self._build_auto_continue_prompt()})
+                    messages.append(self._assistant_prompt_dict(
+                        result,
+                        reasoning_content=response.get("reasoning_content") or "",
+                        provider_content=response.get("provider_content") or [],
+                    ))
+                    self._append_internal_user_message(messages, self._build_auto_continue_prompt(), persist_history=False)
                     auto_continue_count += 1
                     self._log_auto_continue_trigger(auto_continue_count, result)
                     await self._emit_status(on_status, "Todo 未完成，自动继续推进...")
@@ -1077,13 +1146,12 @@ class SessionChatLoopMixin:
                         timestamp=ts,
                         token_usage=self._turn_token_usage_snapshot(),
                     ))
-                    messages.append({
-                        "role": "assistant",
-                        "content": result,
-                        "reasoning_content": response.get("reasoning_content") or "",
-                        "provider_content": response.get("provider_content") or [],
-                    })
-                    messages.append({"role": "user", "_in_turn": True, "content": self._build_toolless_continuation_prompt()})
+                    messages.append(self._assistant_prompt_dict(
+                        result,
+                        reasoning_content=response.get("reasoning_content") or "",
+                        provider_content=response.get("provider_content") or [],
+                    ))
+                    self._append_internal_user_message(messages, self._build_toolless_continuation_prompt(), persist_history=False)
                     toolless_decision_count += 1
                     toolless_decision_pending = True
                     self._log_toolless_probe_trigger(toolless_decision_count, tool_calls_made, result)
@@ -1189,13 +1257,12 @@ class SessionChatLoopMixin:
                 )
 
             # Execute all tools (all read)
-            messages.append({
-                "role": "assistant",
-                "content": response.get("content") or "",
-                "tool_calls": tc_list,
-                "reasoning_content": response.get("reasoning_content") or "",
-                "provider_content": response.get("provider_content") or [],
-            })
+            messages.append(self._assistant_prompt_dict(
+                response.get("content") or "",
+                tool_calls=tc_list,
+                reasoning_content=response.get("reasoning_content") or "",
+                provider_content=response.get("provider_content") or [],
+            ))
             self.history.append(ChatMessage(
                 role="assistant", content=response.get("content") or "",
                 tool_calls=tc_list,
@@ -1268,9 +1335,12 @@ class SessionChatLoopMixin:
                     "已达到本轮上限，正在让 AI 自行判断要不要继续..." if user_lang == "zh"
                     else "Round budget hit — asking model whether to continue...",
                 )
-                decision_messages = list(messages) + [
-                    {"role": "user", "_in_turn": True, "content": self._build_budget_decision_prompt(self._max_agent_rounds())}
-                ]
+                decision_messages = list(messages)
+                self._append_internal_user_message(
+                    decision_messages,
+                    self._build_budget_decision_prompt(self._max_agent_rounds()),
+                    persist_history=False,
+                )
                 try:
                     decision_resp = await self._call_ai(
                         decision_messages,
@@ -1298,13 +1368,12 @@ class SessionChatLoopMixin:
                     budget_restart_count += 1
                     self._log_budget_restart_trigger(budget_restart_count, tool_calls_made)
                     decision_content = decision_resp.get("content") or ""
-                    messages.append({
-                        "role": "assistant",
-                        "content": decision_content,
-                        "tool_calls": decision_tcs,
-                        "reasoning_content": decision_resp.get("reasoning_content") or "",
-                        "provider_content": decision_resp.get("provider_content") or [],
-                    })
+                    messages.append(self._assistant_prompt_dict(
+                        decision_content,
+                        tool_calls=decision_tcs,
+                        reasoning_content=decision_resp.get("reasoning_content") or "",
+                        provider_content=decision_resp.get("provider_content") or [],
+                    ))
                     self.history.append(ChatMessage(
                         role="assistant",
                         content=decision_content,
@@ -1424,13 +1493,12 @@ class SessionChatLoopMixin:
                                     hidden=True,
                                     timestamp=ts,
                                 ))
-                                messages.append({
-                                    "role": "assistant",
-                                    "content": result,
-                                    "reasoning_content": response.get("reasoning_content") or "",
-                                    "provider_content": response.get("provider_content") or [],
-                                })
-                                messages.append({"role": "user", "_in_turn": True, "content": self._build_auto_continue_prompt()})
+                                messages.append(self._assistant_prompt_dict(
+                                    result,
+                                    reasoning_content=response.get("reasoning_content") or "",
+                                    provider_content=response.get("provider_content") or [],
+                                ))
+                                self._append_internal_user_message(messages, self._build_auto_continue_prompt(), persist_history=False)
                                 auto_continue_count += 1
                                 self._log_auto_continue_trigger(auto_continue_count, result)
                                 await self._emit_status(on_status, "Todo 未完成，自动继续推进...")
@@ -1464,13 +1532,12 @@ class SessionChatLoopMixin:
                                     timestamp=ts,
                                     token_usage=self._turn_token_usage_snapshot(),
                                 ))
-                                messages.append({
-                                    "role": "assistant",
-                                    "content": result,
-                                    "reasoning_content": response.get("reasoning_content") or "",
-                                    "provider_content": response.get("provider_content") or [],
-                                })
-                                messages.append({"role": "user", "_in_turn": True, "content": self._build_toolless_continuation_prompt()})
+                                messages.append(self._assistant_prompt_dict(
+                                    result,
+                                    reasoning_content=response.get("reasoning_content") or "",
+                                    provider_content=response.get("provider_content") or [],
+                                ))
+                                self._append_internal_user_message(messages, self._build_toolless_continuation_prompt(), persist_history=False)
                                 toolless_decision_count += 1
                                 toolless_decision_pending = True
                                 self._log_toolless_probe_trigger(toolless_decision_count, tool_calls_made, result)
@@ -1563,13 +1630,12 @@ class SessionChatLoopMixin:
                                 blocks=blocks,
                                 status="awaiting_confirmation",
                             )
-                        messages.append({
-                            "role": "assistant",
-                            "content": response.get("content") or "",
-                            "tool_calls": tc_list,
-                            "reasoning_content": response.get("reasoning_content") or "",
-                            "provider_content": response.get("provider_content") or [],
-                        })
+                        messages.append(self._assistant_prompt_dict(
+                            response.get("content") or "",
+                            tool_calls=tc_list,
+                            reasoning_content=response.get("reasoning_content") or "",
+                            provider_content=response.get("provider_content") or [],
+                        ))
                         self.history.append(ChatMessage(
                             role="assistant", content=response.get("content") or "",
                             tool_calls=tc_list,
@@ -1824,7 +1890,9 @@ class SessionChatLoopMixin:
             approved_runtime=approved_runtime,
         )
         tool_result = self._auto_archive_tool_result(fn_name, args, tool_result)
-        visual_tool_attachments = self._pop_tool_attachments(tool_result)
+        visual_tool_attachments = self._extract_tool_attachments(
+            tool_result, tool_name=fn_name, args=args,
+        )
         if self._cancel_requested:
             return self._commit_cancelled_assistant(self._last_partial_text, [])
         await self._emit_status(on_status, "工具执行完成，正在整理结果...")
@@ -1833,6 +1901,11 @@ class SessionChatLoopMixin:
         await self._emit_trace_blocks(on_block, trace)
         executed_keys: set[str] = set()
         self._remember_executed_tool_key(executed_keys, fn_name, args)
+        if self._should_dedupe_tool_call(fn_name, args):
+            self._record_executed_tool_call_id(
+                self._tool_call_key(fn_name, args),
+                str(tc.get("id") or ""),
+            )
 
         assistant_response = p.get("assistant_response")
         if assistant_response:
@@ -1848,13 +1921,12 @@ class SessionChatLoopMixin:
 
         base_messages = list(p["messages"])
         if assistant_response:
-            base_messages.append({
-                "role": "assistant",
-                "content": assistant_response.get("content") or "",
-                "tool_calls": assistant_response.get("tool_calls") or [tc],
-                "reasoning_content": assistant_response.get("reasoning_content") or "",
-                "provider_content": assistant_response.get("provider_content") or [],
-            })
+            base_messages.append(self._assistant_prompt_dict(
+                assistant_response.get("content") or "",
+                tool_calls=assistant_response.get("tool_calls") or [tc],
+                reasoning_content=assistant_response.get("reasoning_content") or "",
+                provider_content=assistant_response.get("provider_content") or [],
+            ))
         base_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result_str})
 
         remaining = list(p.get("remaining") or [])
@@ -1892,8 +1964,15 @@ class SessionChatLoopMixin:
             await self._emit_tool_start(on_status, next_name, next_args)
             next_result = await self._dispatch_tool(next_name, next_args)
             next_result = self._auto_archive_tool_result(next_name, next_args, next_result)
-            visual_tool_attachments.extend(self._pop_tool_attachments(next_result))
+            visual_tool_attachments.extend(
+                self._extract_tool_attachments(next_result, tool_name=next_name, args=next_args)
+            )
             self._remember_executed_tool_key(executed_keys, next_name, next_args)
+            if self._should_dedupe_tool_call(next_name, next_args):
+                self._record_executed_tool_call_id(
+                    self._tool_call_key(next_name, next_args),
+                    str(next_tc.get("id") or ""),
+                )
             if self._cancel_requested:
                 return self._commit_cancelled_assistant(self._last_partial_text, tool_calls_made)
             await self._emit_status(on_status, "工具执行完成，正在整理结果...")
@@ -1966,13 +2045,12 @@ class SessionChatLoopMixin:
                             hidden=True,
                             timestamp=_time.time(),
                         ))
-                        messages.append({
-                            "role": "assistant",
-                            "content": result,
-                            "reasoning_content": response.get("reasoning_content") or "",
-                            "provider_content": response.get("provider_content") or [],
-                        })
-                        messages.append({"role": "user", "_in_turn": True, "content": self._build_auto_continue_prompt()})
+                        messages.append(self._assistant_prompt_dict(
+                            result,
+                            reasoning_content=response.get("reasoning_content") or "",
+                            provider_content=response.get("provider_content") or [],
+                        ))
+                        self._append_internal_user_message(messages, self._build_auto_continue_prompt(), persist_history=False)
                         auto_continue_count += 1
                         self._log_auto_continue_trigger(auto_continue_count, result)
                         await self._emit_status(on_status, "Todo 未完成，自动继续推进...")
@@ -2007,13 +2085,12 @@ class SessionChatLoopMixin:
                             timestamp=_time.time(),
                             token_usage=self._turn_token_usage_snapshot(),
                         ))
-                        messages.append({
-                            "role": "assistant",
-                            "content": result,
-                            "reasoning_content": response.get("reasoning_content") or "",
-                            "provider_content": response.get("provider_content") or [],
-                        })
-                        messages.append({"role": "user", "_in_turn": True, "content": self._build_toolless_continuation_prompt()})
+                        messages.append(self._assistant_prompt_dict(
+                            result,
+                            reasoning_content=response.get("reasoning_content") or "",
+                            provider_content=response.get("provider_content") or [],
+                        ))
+                        self._append_internal_user_message(messages, self._build_toolless_continuation_prompt(), persist_history=False)
                         toolless_decision_count += 1
                         toolless_decision_pending = True
                         self._log_toolless_probe_trigger(toolless_decision_count, tool_calls_made, result)
@@ -2084,15 +2161,14 @@ class SessionChatLoopMixin:
                 for next_tc in tc_list:
                     next_name, next_args = self._resolved_tool_call(next_tc)
                     key = self._tool_call_key(next_name, next_args)
-                    if self._should_dedupe_tool_call(next_name, next_args) and key in executed_keys:
+                    if self._should_dedupe_tool_call(next_name, next_args) and self._is_executed_key_visible(key, executed_keys):
                         if not assistant_appended:
-                            messages.append({
-                                "role": "assistant",
-                                "content": response.get("content") or "",
-                                "tool_calls": tc_list,
-                                "reasoning_content": response.get("reasoning_content") or "",
-                                "provider_content": response.get("provider_content") or [],
-                            })
+                            messages.append(self._assistant_prompt_dict(
+                                response.get("content") or "",
+                                tool_calls=tc_list,
+                                reasoning_content=response.get("reasoning_content") or "",
+                                provider_content=response.get("provider_content") or [],
+                            ))
                             self.history.append(ChatMessage(
                                 role="assistant",
                                 content=response.get("content") or "",
@@ -2143,13 +2219,12 @@ class SessionChatLoopMixin:
                     )
 
                 if not assistant_appended:
-                    messages.append({
-                        "role": "assistant",
-                        "content": response.get("content") or "",
-                        "tool_calls": tc_list,
-                        "reasoning_content": response.get("reasoning_content") or "",
-                        "provider_content": response.get("provider_content") or [],
-                    })
+                    messages.append(self._assistant_prompt_dict(
+                        response.get("content") or "",
+                        tool_calls=tc_list,
+                        reasoning_content=response.get("reasoning_content") or "",
+                        provider_content=response.get("provider_content") or [],
+                    ))
                     self.history.append(ChatMessage(
                         role="assistant",
                         content=response.get("content") or "",
@@ -2343,13 +2418,12 @@ class SessionChatLoopMixin:
         base_messages = list(p.get("messages") or [])
         if assistant_response and tc_list:
             self._append_pending_assistant_once(assistant_response, tc_list[0]["id"])
-            base_messages.append({
-                "role": "assistant",
-                "content": assistant_response.get("content") or "",
-                "tool_calls": assistant_response.get("tool_calls") or tc_list,
-                "reasoning_content": assistant_response.get("reasoning_content") or "",
-                "provider_content": assistant_response.get("provider_content") or [],
-            })
+            base_messages.append(self._assistant_prompt_dict(
+                assistant_response.get("content") or "",
+                tool_calls=assistant_response.get("tool_calls") or tc_list,
+                reasoning_content=assistant_response.get("reasoning_content") or "",
+                provider_content=assistant_response.get("provider_content") or [],
+            ))
         self._record_confirmation_decision(typed, p, timestamp=_time.time())
 
         tool_calls_made: list[dict[str, Any]] = []
@@ -2403,8 +2477,15 @@ class SessionChatLoopMixin:
                 ):
                     runtime_failures[approved_runtime] = dict(tool_result)
             tool_result = self._auto_archive_tool_result(fn_name, args, tool_result)
-            visual_tool_attachments.extend(self._pop_tool_attachments(tool_result))
+            visual_tool_attachments.extend(
+                self._extract_tool_attachments(tool_result, tool_name=fn_name, args=args)
+            )
             self._remember_executed_tool_key(executed_keys, fn_name, args)
+            if self._should_dedupe_tool_call(fn_name, args):
+                self._record_executed_tool_call_id(
+                    self._tool_call_key(fn_name, args),
+                    str(tc.get("id") or ""),
+                )
             await self._emit_status(on_status, "工具执行完成，正在整理结果...")
             result_str = self._tool_result_to_prompt(fn_name, tool_result)
             trace = self._trace(fn_name, args, tool_result)
@@ -2473,13 +2554,12 @@ class SessionChatLoopMixin:
                             hidden=True,
                             timestamp=_time.time(),
                         ))
-                        base_messages.append({
-                            "role": "assistant",
-                            "content": result,
-                            "reasoning_content": response.get("reasoning_content") or "",
-                            "provider_content": response.get("provider_content") or [],
-                        })
-                        base_messages.append({"role": "user", "_in_turn": True, "content": self._build_auto_continue_prompt()})
+                        base_messages.append(self._assistant_prompt_dict(
+                            result,
+                            reasoning_content=response.get("reasoning_content") or "",
+                            provider_content=response.get("provider_content") or [],
+                        ))
+                        self._append_internal_user_message(base_messages, self._build_auto_continue_prompt(), persist_history=False)
                         auto_continue_count += 1
                         self._log_auto_continue_trigger(auto_continue_count, result)
                         await self._emit_status(on_status, "Todo 未完成，自动继续推进...")
@@ -2513,13 +2593,12 @@ class SessionChatLoopMixin:
                             timestamp=_time.time(),
                             token_usage=self._turn_token_usage_snapshot(),
                         ))
-                        base_messages.append({
-                            "role": "assistant",
-                            "content": result,
-                            "reasoning_content": response.get("reasoning_content") or "",
-                            "provider_content": response.get("provider_content") or [],
-                        })
-                        base_messages.append({"role": "user", "_in_turn": True, "content": self._build_toolless_continuation_prompt()})
+                        base_messages.append(self._assistant_prompt_dict(
+                            result,
+                            reasoning_content=response.get("reasoning_content") or "",
+                            provider_content=response.get("provider_content") or [],
+                        ))
+                        self._append_internal_user_message(base_messages, self._build_toolless_continuation_prompt(), persist_history=False)
                         toolless_decision_count += 1
                         toolless_decision_pending = True
                         self._log_toolless_probe_trigger(toolless_decision_count, tool_calls_made, result)
@@ -2615,13 +2694,12 @@ class SessionChatLoopMixin:
                     )
 
                 # No confirmation needed → execute every tool inline.
-                base_messages.append({
-                    "role": "assistant",
-                    "content": response.get("content") or "",
-                    "tool_calls": tc_next,
-                    "reasoning_content": response.get("reasoning_content") or "",
-                    "provider_content": response.get("provider_content") or [],
-                })
+                base_messages.append(self._assistant_prompt_dict(
+                    response.get("content") or "",
+                    tool_calls=tc_next,
+                    reasoning_content=response.get("reasoning_content") or "",
+                    provider_content=response.get("provider_content") or [],
+                ))
                 self.history.append(ChatMessage(
                     role="assistant", content=response.get("content") or "",
                     tool_calls=tc_next,

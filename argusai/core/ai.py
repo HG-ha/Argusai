@@ -414,6 +414,7 @@ def _openai_should_replay_reasoning_content(
 _OPENAI_LOCAL_EXTRA_BODY_KEYS = frozenset({
     "explicit_cache",
     "replay_reasoning_content",
+    "replay_reasoning_content_all_turns",
 })
 
 

@@ -311,3 +311,49 @@ def test_replay_freshness_key_bypasses_exact_dedupe() -> None:
 
     asyncio.run(_run())
     assert hits["n"] == 2
+
+
+def test_dedup_allows_rerun_after_prior_result_was_elided_or_dropped() -> None:
+    hits = {"n": 0}
+
+    async def probe(**kwargs):
+        hits["n"] += 1
+        return {"ok": True, "n": hits["n"], "data": "payload " * 2000}
+
+    reg = ToolRegistry()
+    reg.register("skill_read", "probe", {"q": {"type": "string"}}, probe, kind="idempotent", dedupe=True)
+
+    class ElideAfterRound2AI:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.c1_elided_at_round_4 = False
+
+        async def chat(self, messages=None, tools=None, thinking_enabled=None):  # noqa: ANN001
+            self.calls += 1
+            if self.calls == 1:
+                return _assistant_msg("", [_tool_call("c1", "skill_read", {"q": "target"})])
+            if self.calls == 2:
+                # Prior result c1 is still visible -> repeat must be deduped.
+                return _assistant_msg("", [_tool_call("c2", "skill_read", {"q": "target"})])
+            if self.calls == 3:
+                # Run another large call to push c1 behind keep_last and trigger elision on next _call_ai.
+                return _assistant_msg("", [_tool_call("c3", "skill_read", {"q": "other"})])
+            if self.calls == 4:
+                c1_msg = next((m for m in (messages or []) if m.get("tool_call_id") == "c1"), None)
+                self.c1_elided_at_round_4 = bool(c1_msg and '"_elided"' in str(c1_msg.get("content") or ""))
+                # Because c1 is now elided, repeating q=target MUST re-run instead of deduping!
+                return _assistant_msg("", [_tool_call("c4", "skill_read", {"q": "target"})])
+            return _assistant_msg("finished")
+
+    ai = ElideAfterRound2AI()
+    session = AssistantSession(registry=reg, ai_provider=ai)
+    session._tool_result_keep_last = lambda: 1  # type: ignore[assignment]
+    # 21000 tokens -> 60% trigger = 50400 bytes, 70% hard budget = 58800 bytes.
+    # Round 2 (~48.6KB) stays under trigger; Round 4 (~54.2KB) exceeds 50.4KB and elides c1!
+    session._context_window_tokens = lambda: 21000  # type: ignore[assignment]
+
+    resp = asyncio.run(session.chat("test dedup elision", thinking_enabled=False))
+    assert resp.status == "done"
+    assert ai.c1_elided_at_round_4 is True
+    # c1 ran (hits=1), c2 was deduped (still 1), c3 ran (hits=2), c4 re-ran because c1 was elided (hits=3)!
+    assert hits["n"] == 3

@@ -55,6 +55,11 @@ class ChatMessage:
     # so UI and model projection never have to parse it back out of ``content``.
     source_meta: dict[str, Any] = field(default_factory=dict)
     timestamp: float = 0.0  # for session persistence
+    # Frozen per-turn volatile prompt context (UI snapshot, active target map,
+    # memory hits, skill pointers) attached when this user turn first ran.
+    # Replayed verbatim on later turns to keep prompt prefixes cache-stable,
+    # while kept out of UI ``content`` and ``memory_index``.
+    prompt_context: str = ""
     # This message's own cache/token cost (canonical shape from
     # AssistantSession._turn_token_usage_snapshot()), attached only to a
     # turn's final visible assistant message. Powers the per-message "Token"
@@ -109,6 +114,8 @@ class ChatMessage:
         if self.source_meta:
             d["source_meta"] = self.source_meta
         d["timestamp"] = self.timestamp
+        if self.prompt_context:
+            d["prompt_context"] = self.prompt_context
         if self.token_usage:
             d["token_usage"] = self.token_usage
         return d
@@ -174,6 +181,7 @@ class ChatMessage:
             source_ref=source_ref,
             source_meta=dict(d.get("source_meta") or {}),
             timestamp=d.get("timestamp", 0.0),
+            prompt_context=str(d.get("prompt_context") or ""),
             token_usage=dict(d["token_usage"]) if isinstance(d.get("token_usage"), dict) else None,
         )
 

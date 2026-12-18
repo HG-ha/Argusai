@@ -182,7 +182,7 @@ uv run argusai chat --session audit-review --once --timeout 172800 "按该会话
 
 原生 Agent 选择“本地项目”后，仍可像普通对话一样提问。比如，问“这段说明怎么改得更清楚”时可以直接讨论文字。问“帮我整理项目里的 README”时，Agent 会从已选目录读取文件。项目内搜索和编辑工具按需加载，无需再次选择目录。
 
-两种模式都按当前会话所选模型的上下文窗口安排输入。长对话会优先压缩较早的工具结果，自动续聊时保留当前问题和最新一批结果。如果最新结果本身太长，模型会收到标明截断的首尾摘录。需要核对中间某段时，可以指定文件名和行号让 Agent 重新读取。
+两种模式都按当前会话所选模型的上下文窗口安排输入。你可以在 **设置 → AI 助手工具与安全 → 自动压缩上下文阈值** 调整主动压缩阈值（默认模型总长度的 `60%`，范围 `30%–95%`，设为关闭/`0` 时仅保留紧急硬上限保护），并可按需开启 **压缩越线时附加 AI 检查点摘要**。达到阈值时，系统会一次性压缩水位线之前的较早工具结果、旧轮思考文本与旧截图，并将折叠的旧轮次提炼为结构化 `<compaction_checkpoint>`（固化已发现接口端点、鉴权键名、关键发现、工作区文件与任务计划；开启 AI 检查点时会在越线瞬间额外归纳一次跨水位摘要并冻结），在两次压缩之间保持发送给模型的前缀稳定以提高提示词缓存命中率；同时始终保留当前问题与最新一批结果。如果最新结果本身太长，模型会收到标明截断的首尾摘录。需要核对中间某段时，可以指定文件名和行号让 Agent 重新读取。
 
 每个会话有自己的文件工作区，可保存脚本、报告、截图和中间产物。Python 虚拟环境、Node.js 和 WABT 等工具运行时按需安装；安装需要相应确认，下载会进行哈希或依赖完整性校验。
 
@@ -305,6 +305,7 @@ uv run argusai chat --session audit-review --once --timeout 172800 "按该会话
 - [应用页面状态发布](../argusai/webui/src/composables/useUiContextPublisher.js)
 - [任务、逆向样本与应用状态快照](../argusai/core/workspace/app_snapshot.py)
 - [单轮时长、进展保护与调用循环](../argusai/core/assistant/session_loop_control.py)
+- [上下文水位压缩与预算保护](../argusai/core/assistant/session_budget.py)
 - [后台工具任务](../argusai/core/assistant/background_jobs.py)
 - [CLI 对话与超时](../argusai/cli/commands/chat.py)
 - [会话持久化与会话模型选择](../argusai/core/assistant/session.py)
