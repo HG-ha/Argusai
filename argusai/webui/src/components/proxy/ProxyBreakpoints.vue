@@ -119,9 +119,9 @@ onUnmounted(() => { destroyed = true })
       </label>
       <span class="bp-hint">{{ t('proxy.breakpoint.hint') }}</span>
       <template v-if="cfg.enabled">
-        <input v-model="cfg.url_contains" class="bp-filter" :placeholder="t('proxy.breakpoint.urlContains')" @change="applyConfig" @keydown.enter.prevent="applyConfig" />
-        <input v-model="cfg.host_contains" class="bp-filter" :placeholder="t('proxy.breakpoint.hostContains')" @change="applyConfig" @keydown.enter.prevent="applyConfig" />
-        <input v-model="cfg.methods" class="bp-filter" :placeholder="t('proxy.breakpoint.methods')" @change="applyConfig" @keydown.enter.prevent="applyConfig" />
+        <input v-model="cfg.url_contains" type="text" class="bp-filter" :placeholder="t('proxy.breakpoint.urlContains')" @change="applyConfig" @keydown.enter.prevent="applyConfig" />
+        <input v-model="cfg.host_contains" type="text" class="bp-filter" :placeholder="t('proxy.breakpoint.hostContains')" @change="applyConfig" @keydown.enter.prevent="applyConfig" />
+        <input v-model="cfg.methods" type="text" class="bp-filter" :placeholder="t('proxy.breakpoint.methods')" @change="applyConfig" @keydown.enter.prevent="applyConfig" />
       </template>
     </div>
 
@@ -129,8 +129,8 @@ onUnmounted(() => { destroyed = true })
       <div class="bp-held-head">{{ t('proxy.breakpoint.held', { n: paused.length }) }} · {{ t('proxy.breakpoint.autoForward') }}</div>
       <div v-for="p in paused" :key="p.id" class="bp-card">
         <div class="bp-row">
-          <input v-model="edited[p.id].method" class="bp-method mono" />
-          <input v-model="edited[p.id].url" class="bp-url mono" />
+          <input v-model="edited[p.id].method" type="text" class="bp-method mono" :aria-label="t('proxy.colMethod')" />
+          <input v-model="edited[p.id].url" type="text" class="bp-url mono" :aria-label="t('proxy.copyUrl')" />
         </div>
         <label class="bp-field">
           <span>{{ t('proxy.breakpoint.headersLabel') }}</span>

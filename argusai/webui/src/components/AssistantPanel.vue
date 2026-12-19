@@ -373,9 +373,7 @@ const liveAgentThreads = computed(() => agentThreads.value.filter(agent => (
 // Expand when something needs the user; otherwise stay a one-line strip so
 // running threads don't steal conversation height either.
 const subagentStreamExpanded = ref(false)
-const subagentStreamOpen = computed(() => (
-  agentPendingCount.value > 0 || subagentStreamExpanded.value
-))
+const subagentStreamOpen = computed(() => subagentStreamExpanded.value)
 const subagentStreamSummary = computed(() => {
   const waiting = agentPendingCount.value
   const active = liveAgentThreads.value.filter(agentIsActive).length
@@ -384,8 +382,8 @@ const subagentStreamSummary = computed(() => {
   if (active) parts.push(t('assistant.subagentRunningCount', { n: active }))
   return parts.join(' · ') || t('assistant.threadCount', { n: liveAgentThreads.value.length })
 })
-watch(agentPendingCount, (count) => {
-  if (count > 0) subagentStreamExpanded.value = true
+watch(agentPendingCount, (count, prev) => {
+  if (count > (prev || 0)) subagentStreamExpanded.value = true
 })
 watch(liveAgentThreads, (list) => {
   if (!list.length) subagentStreamExpanded.value = false
@@ -469,6 +467,7 @@ function dismissMacosPermissionHint() {
 }
 
 function openMacosPermissionPanel() {
+  dismissTransientPopovers()
   dismissMacosPermissionHint()
   showMacosPermissionPanel.value = true
 }
@@ -813,17 +812,60 @@ useLiveChannel('assistant_agents', () => {
   if (tab?.sessionId) refreshAgentThreads(tab)
 }, { sessionId: () => activeTab.value?.sessionId, debounceMs: 150 })
 
-function closeAgentCenter() {
+const agentCenterEl = ref(null)
+let agentCenterPrevFocus = null
+const sideCardEl = ref(null)
+let sideQuestionPrevFocus = null
+
+function trapDialogTab(event, container) {
+  if (event.key !== 'Tab' || !container) return
+  const items = [...container.querySelectorAll(
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), '
+    + 'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  )].filter(el => !el.hidden && el.getAttribute('aria-hidden') !== 'true' && el.getClientRects().length > 0)
+  if (!items.length) {
+    event.preventDefault()
+    container.focus?.()
+    return
+  }
+  const first = items[0]
+  const last = items[items.length - 1]
+  if (event.shiftKey && (document.activeElement === first || document.activeElement === container)) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && (document.activeElement === last || document.activeElement === container)) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+function onSideCardKeydown(event) {
+  trapDialogTab(event, sideCardEl.value)
+}
+
+function onAgentCenterKeydown(event) {
+  trapDialogTab(event, agentCenterEl.value)
+}
+
+function closeAgentCenter(restoreFocus = true) {
+  const prev = agentCenterPrevFocus
+  agentCenterPrevFocus = null
   agentPanelOpen.value = false
   focusedAgentId.value = ''
   selectedAgentIds.value = []
+  if (restoreFocus !== false && prev?.isConnected) {
+    nextTick(() => prev.focus?.())
+  }
 }
 
-const sideCardEl = ref(null)
-
-function closeSideQuestion() {
+function closeSideQuestion(restoreFocus = true) {
+  const prev = sideQuestionPrevFocus
+  sideQuestionPrevFocus = null
   sideQuestion.open = false
   sideQuestion.loading = false
+  if (restoreFocus !== false && prev?.isConnected) {
+    nextTick(() => prev.focus?.())
+  }
 }
 
 async function askSideQuestion(rawQuestion) {
@@ -833,8 +875,9 @@ async function askSideQuestion(rawQuestion) {
   tab.inputDraft = ''
   tab.inputPathRefs = {}
   nextTick(resizeAssistantInput)
+  if (!sideQuestion.open) sideQuestionPrevFocus = document.activeElement
   Object.assign(sideQuestion, { open: true, loading: false, question, answer: '', error: '' })
-  nextTick(() => sideCardEl.value?.focus?.())
+  nextTick(() => (sideCardEl.value?.querySelector?.('[autofocus]') || sideCardEl.value)?.focus?.())
   if (!question) {
     sideQuestion.error = t('assistant.sideUsage')
     return
@@ -853,17 +896,20 @@ async function askSideQuestion(rawQuestion) {
 }
 
 async function openAgentCenter(agent = null) {
+  if (!agentPanelOpen.value) agentCenterPrevFocus = document.activeElement
   agentPanelOpen.value = true
-  showToolList.value = false
-  showSessionList.value = false
-  showTokenUsage.value = false
-  showThinkingMenu.value = false
+  dismissTransientPopovers()
+  nextTick(() => (agentCenterEl.value?.querySelector?.('[autofocus]') || agentCenterEl.value)?.focus?.())
   if (agent) await openAgentContext(agent)
 }
 
 async function openAgentContext(agent) {
   const id = String(agent?.agent_id || '')
   if (!id) return
+  if (!agentPanelOpen.value) {
+    agentCenterPrevFocus = document.activeElement
+    nextTick(() => (agentCenterEl.value?.querySelector?.('[autofocus]') || agentCenterEl.value)?.focus?.())
+  }
   agentPanelOpen.value = true
   focusedAgentId.value = id
   try {
@@ -1528,14 +1574,31 @@ async function loadSessions() {
   await refreshSessions(true)
 }
 
+const sessionTriggerEl = ref(null)
+const sessionPopoverEl = ref(null)
+const sessionFilterEl = ref(null)
+const sessionListEl = ref(null)
+
+function closeSessionList(restoreFocus = false) {
+  showSessionList.value = false
+  if (restoreFocus && sessionTriggerEl.value?.isConnected) {
+    nextTick(() => sessionTriggerEl.value?.focus?.())
+  }
+}
+
 function toggleSessionList() {
   showSessionList.value = !showSessionList.value
   showToolList.value = false
   showTokenUsage.value = false
   showThinkingMenu.value = false
+  showModelModal.value = false
   if (showSessionList.value) {
     sessionFilter.value = ''
     loadSessions().catch(() => {})
+    nextTick(() => {
+      sessionFilterEl.value?.focus?.()
+      sessionListEl.value?.querySelector?.('.session-item.active')?.scrollIntoView?.({ block: 'nearest' })
+    })
   }
 }
 
@@ -4774,6 +4837,25 @@ function applyThinkingStep(step) {
   void persistSessionThinking(tab, true, step)
 }
 
+const thinkingPopoverEl = ref(null)
+const modelPopoverEl = ref(null)
+
+function onThinkingPopoverKeydown(event) {
+  if (isImeKeydown(event)) return
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+  const items = [...(thinkingPopoverEl.value?.querySelectorAll?.('.thinking-menu-item:not(:disabled)') || [])]
+  if (!items.length) return
+  event.preventDefault()
+  const idx = items.indexOf(document.activeElement)
+  if (event.key === 'Home') { items[0].focus(); return }
+  if (event.key === 'End') { items[items.length - 1].focus(); return }
+  if (event.key === 'ArrowDown') {
+    items[idx >= 0 ? (idx + 1) % items.length : 0].focus()
+    return
+  }
+  items[idx > 0 ? idx - 1 : items.length - 1].focus()
+}
+
 function toggleThinkingMenu() {
   if (!thinkingAvailable.value) {
     showThinkingMenu.value = false
@@ -4784,6 +4866,13 @@ function toggleThinkingMenu() {
     showToolList.value = false
     showTokenUsage.value = false
     showSessionList.value = false
+    showModelModal.value = false
+    nextTick(() => {
+      const root = thinkingPopoverEl.value
+      const target = root?.querySelector?.('.thinking-menu-item.active:not(:disabled)')
+        || root?.querySelector?.('.thinking-menu-item:not(:disabled)')
+      target?.focus?.()
+    })
   }
 }
 
@@ -4832,10 +4921,12 @@ async function setWebSearchAllowed(enabled) {
 }
 
 function toggleWebSearch() {
+  dismissTransientPopovers()
   setWebSearchAllowed(!webSearchAllowed.value)
 }
 
 async function toggleGreenlightMode() {
+  dismissTransientPopovers()
   const tab = activeTab.value
   if (!tab || greenlightBusy.value || !greenlightAvailable.value) return
   const enabled = !engagementActive.value
@@ -4987,8 +5078,11 @@ async function toggleToolList() {
   showToolList.value = !showToolList.value
   showTokenUsage.value = false
   showThinkingMenu.value = false
+  showModelModal.value = false
   if (showToolList.value) {
     showSessionList.value = false
+    toolsFilter.value = 'all'
+    expandedToolName.value = ''
     await loadAssistantTools()
   }
 }
@@ -4999,6 +5093,7 @@ function toggleTokenUsage() {
     showToolList.value = false
     showSessionList.value = false
     showThinkingMenu.value = false
+    showModelModal.value = false
     void refreshActiveTokenUsage()
   }
 }
@@ -5122,6 +5217,16 @@ const confirmableToolCount = computed(() =>
     0,
   ),
 )
+const toolsFilter = ref('all')
+const expandedToolName = ref('')
+const filteredAssistantTools = computed(() => (
+  toolsFilter.value === 'confirm'
+    ? assistantTools.value.filter(toolNeedsConfirmation)
+    : assistantTools.value
+))
+function toggleExpandedTool(name) {
+  expandedToolName.value = expandedToolName.value === name ? '' : name
+}
 
 async function setAutoAllowTool(toolName, enabled) {
   const tab = activeTab.value
@@ -5430,6 +5535,37 @@ function scrollBottomAfterRender() {
       setTimeout(scrollIfCurrent, delay)
     }
   })
+}
+
+const panelSurfaceEl = ref(null)
+const headEl = ref(null)
+const tabbarEl = ref(null)
+const composerFootEl = ref(null)
+let layoutResizeObserver = null
+
+function updatePanelLayoutVars() {
+  const surface = panelSurfaceEl.value
+  if (!surface) return
+  const panelH = Math.round(surface.getBoundingClientRect().height || 0)
+  const headH = Math.round(
+    (headEl.value?.getBoundingClientRect?.().height || 0)
+    + (tabbarEl.value?.getBoundingClientRect?.().height || 0),
+  )
+  const composerH = Math.round(composerFootEl.value?.getBoundingClientRect?.().height || 0)
+  if (panelH > 0) surface.style.setProperty('--panel-h', `${panelH}px`)
+  if (headH > 0) surface.style.setProperty('--head-h', `${headH}px`)
+  if (composerH > 0) surface.style.setProperty('--composer-h', `${composerH}px`)
+}
+
+function bindLayoutResizeObserver() {
+  layoutResizeObserver?.disconnect()
+  layoutResizeObserver = null
+  updatePanelLayoutVars()
+  if (typeof ResizeObserver === 'undefined') return
+  const targets = [panelSurfaceEl.value, headEl.value, tabbarEl.value, composerFootEl.value].filter(Boolean)
+  if (!targets.length) return
+  layoutResizeObserver = new ResizeObserver(() => updatePanelLayoutVars())
+  targets.forEach(target => layoutResizeObserver.observe(target))
 }
 
 let bodyResizeObserver = null
@@ -5845,6 +5981,7 @@ function openTabContextMenu(event, tab) {
   if (!tab?.sessionId) return
   event?.preventDefault?.()
   event?.stopPropagation?.()
+  dismissTransientPopovers()
   closeMessageContextMenu()
   tabContextMenu.open = true
   tabContextMenu.x = Number(event?.clientX || 0)
@@ -6035,6 +6172,8 @@ function openMessageContextMenu(event, message) {
   if (!message || message.role !== 'user') return
   event.preventDefault()
   event.stopPropagation()
+  dismissTransientPopovers()
+  closeTabContextMenu()
   messageContextMenu.open = true
   messageContextMenu.x = Number(event.clientX || 0)
   messageContextMenu.y = Number(event.clientY || 0)
@@ -6558,6 +6697,7 @@ const sessionTargetMapBadge = computed(() => {
 })
 
 function toggleSessionTargetMap() {
+  dismissTransientPopovers()
   const tab = activeTab.value
   if (!tab?.sessionId) return
   const activeTaskId = props.page === 'task' && props.context?.task_id ? String(props.context.task_id) : ''
@@ -6849,11 +6989,62 @@ watch(
 
 function onModelPickerKeydown(event) {
   if (isImeKeydown(event)) return
-  if (event.key === 'Escape' && modelSearch.value) {
+  if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
-    clearModelSearch()
+    if (modelSearch.value) clearModelSearch()
+    else showModelModal.value = false
+    return
   }
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+  const root = modelPopoverEl.value
+  if (!root) return
+  const buttons = [...root.querySelectorAll('.acp-model-list button:not(:disabled)')].filter(el => el.offsetParent !== null)
+  if (!buttons.length) return
+  const activeEl = document.activeElement
+  if (activeEl === modelSearchInput.value) {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault()
+      const preferred = buttons.find(el => el.classList.contains('active')) || buttons[0]
+      preferred.focus()
+      preferred.scrollIntoView?.({ block: 'nearest' })
+    }
+    return
+  }
+  const idx = buttons.indexOf(activeEl)
+  if (idx === -1) return
+  event.preventDefault()
+  if (event.key === 'Home') { buttons[0].focus(); return }
+  if (event.key === 'End') { buttons[buttons.length - 1].focus(); return }
+  if (event.key === 'ArrowDown') {
+    const next = buttons[(idx + 1) % buttons.length]
+    next.focus()
+    next.scrollIntoView?.({ block: 'nearest' })
+    return
+  }
+  if (idx === 0) {
+    modelSearchInput.value?.focus?.()
+    return
+  }
+  const prev = buttons[idx - 1]
+  prev.focus()
+  prev.scrollIntoView?.({ block: 'nearest' })
+}
+
+function onModelEscapeKey(event) {
+  if (!props.visible || !showModelModal.value || event.key !== 'Escape') return
+  if (event.defaultPrevented || isImeKeydown(event, isComposingInput.value)) return
+  if (document?.querySelector?.('.n-dialog, .n-popconfirm, .n-base-select-menu, .n-dropdown-menu, .workbench-overlay')) return
+  event.preventDefault()
+  if (modelSearch.value) clearModelSearch()
+  else showModelModal.value = false
+}
+
+function onNewSessionModalEnter(event) {
+  if (isImeKeydown(event) || agentRuntimesLoading.value || newRuntimeProbing.value) return
+  if (event.target?.closest?.('button, .n-select, .n-base-selection, summary')) return
+  event.preventDefault()
+  createAgentSessionTab()
 }
 
 function onModelSearchKeydown(event) {
@@ -7046,7 +7237,14 @@ watch(() => modelPickerKey(activeTab.value), () => {
 }, { flush: 'sync' })
 
 watch(showModelModal, (open) => {
-  if (!open) invalidateModelPicker()
+  if (!open) {
+    invalidateModelPicker()
+    return
+  }
+  nextTick(() => {
+    modelSearchInput.value?.focus?.()
+    modelPopoverEl.value?.querySelector?.('.acp-model-list button.active')?.scrollIntoView?.({ block: 'nearest' })
+  })
 }, { flush: 'sync' })
 
 async function addTab() {
@@ -7055,6 +7253,7 @@ async function addTab() {
     showToast(t('assistant.tabMaxReached', { n: MAX_TABS }), 'info')
     return
   }
+  dismissTransientPopovers()
   newSessionForm.runtime_id = 'argusai-native'
   newSessionForm.workspace_mode = 'sandbox'
   newSessionForm.project_dir = ''
@@ -7123,9 +7322,8 @@ async function newSession() {
   editingSessionId.value = ''
   sessionFilter.value = ''
   if (canOpenNewTab.value) {
+    dismissTransientPopovers()
     await addTab()
-    showSessionList.value = false
-    showToolList.value = false
     return
   }
   const tab = activeTab.value
@@ -7554,6 +7752,44 @@ function onSessionFilterKeydown(e) {
     e.stopPropagation()
     e.preventDefault()
     sessionFilter.value = ''
+    return
+  }
+  if (e.key === 'ArrowDown') {
+    const items = [...(sessionListEl.value?.querySelectorAll?.('.session-item') || [])]
+    if (!items.length) return
+    e.preventDefault()
+    const target = items.find(el => el.classList.contains('active')) || items[0]
+    target.focus()
+    return
+  }
+  if (e.key === 'Enter' && filteredSessions.value.length) {
+    e.preventDefault()
+    const active = filteredSessions.value.find(s => s.id === sessionId.value)
+    switchSession((active || filteredSessions.value[0]).id)
+  }
+}
+
+function onSessionPopoverKeydown(e) {
+  if (isImeKeydown(e)) return
+  if (e.key === 'Escape') {
+    e.stopPropagation()
+    e.preventDefault()
+    closeSessionList(true)
+    return
+  }
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+  const target = e.target
+  if (!target?.classList?.contains?.('session-item')) return
+  const items = [...(sessionListEl.value?.querySelectorAll?.('.session-item') || [])]
+  const idx = items.indexOf(target)
+  if (idx === -1) return
+  e.preventDefault()
+  if (e.key === 'ArrowDown') {
+    items[(idx + 1) % items.length]?.focus?.()
+  } else if (idx === 0) {
+    sessionFilterEl.value?.focus?.()
+  } else {
+    items[idx - 1]?.focus?.()
   }
 }
 
@@ -7572,13 +7808,18 @@ function onMessageEditKeydown(e, message) {
   }
 }
 
-function closeTransientPopovers(event) {
-  if (!(showToolList.value || showSessionList.value || showTokenUsage.value || showThinkingMenu.value)) return
-  if (event?.target?.closest?.('.n-dialog, .n-modal-container, .n-modal-mask, .workbench-overlay')) return
+function dismissTransientPopovers() {
   showToolList.value = false
   showSessionList.value = false
   showTokenUsage.value = false
   showThinkingMenu.value = false
+  showModelModal.value = false
+}
+
+function closeTransientPopovers(event) {
+  if (!(showToolList.value || showSessionList.value || showTokenUsage.value || showThinkingMenu.value || showModelModal.value)) return
+  if (event?.target?.closest?.('.n-dialog, .n-modal-container, .n-modal-mask, .workbench-overlay')) return
+  dismissTransientPopovers()
 }
 
 function onGlobalKey(e) {
@@ -7599,10 +7840,11 @@ function onGlobalKey(e) {
   }
   if (e.key === 'Escape' && (showToolList.value || showSessionList.value || showTokenUsage.value || showThinkingMenu.value)) {
     e.preventDefault()
-    showToolList.value = false
-    showSessionList.value = false
-    showTokenUsage.value = false
-    showThinkingMenu.value = false
+    const restoreSession = showSessionList.value
+    dismissTransientPopovers()
+    if (restoreSession && sessionTriggerEl.value?.isConnected) {
+      nextTick(() => sessionTriggerEl.value?.focus?.())
+    }
     return
   }
   if (e.key === 'Escape' && messageContextMenu.open) {
@@ -7763,6 +8005,7 @@ async function onAssistantSessionUpdatedEvent(ev) {
 
 onMounted(() => {
   window.addEventListener('keydown', onGlobalKey)
+  window.addEventListener('keydown', onModelEscapeKey)
   document.addEventListener('click', closeTransientPopovers)
   window.addEventListener('resize', onWindowResize)
   window.addEventListener('argusai:native-file-drop', onNativeFileDrop)
@@ -7816,14 +8059,20 @@ onMounted(() => {
     if (!(tab.sending || tab.activeRunId || showTokenUsage.value)) return
     void refreshActiveTokenUsage(tab)
   }, 3000)
-  nextTick(bindBodyResizeObserver)
+  nextTick(() => {
+    bindBodyResizeObserver()
+    bindLayoutResizeObserver()
+  })
 })
 onUnmounted(() => {
   invalidateModelPicker()
   showModelModal.value = false
   bodyResizeObserver?.disconnect()
   bodyResizeObserver = null
+  layoutResizeObserver?.disconnect()
+  layoutResizeObserver = null
   window.removeEventListener('keydown', onGlobalKey)
+  window.removeEventListener('keydown', onModelEscapeKey)
   document.removeEventListener('click', closeTransientPopovers)
   window.removeEventListener('resize', onWindowResize)
   window.removeEventListener('argusai:native-file-drop', onNativeFileDrop)
@@ -7883,15 +8132,15 @@ watch(() => props.visible, (v) => {
       })
     nextTick(() => {
       bindBodyResizeObserver()
+      bindLayoutResizeObserver()
       syncInputDraftToDom()
       document.getElementById('assistant-input')?.focus()
     })
   } else {
+    layoutResizeObserver?.disconnect()
+    layoutResizeObserver = null
     showMacosPermissionPanel.value = false
-    showToolList.value = false
-    showSessionList.value = false
-    showThinkingMenu.value = false
-    showTokenUsage.value = false
+    dismissTransientPopovers()
     closeMessageContextMenu()
     closeTabContextMenu()
     cancelEditUserMessage()
@@ -7904,10 +8153,8 @@ watch(activeTabId, async (sid) => {
   closeMessageContextMenu()
   closeTabContextMenu()
   cancelEditUserMessage()
-  showToolList.value = false
-  showSessionList.value = false
-  showThinkingMenu.value = false
-  showTokenUsage.value = false
+  dismissTransientPopovers()
+  agentCenterPrevFocus = null
   agentPanelOpen.value = false
   focusedAgentId.value = ''
   selectedAgentIds.value = []
@@ -8025,8 +8272,9 @@ watch(input, (newVal) => {
       >
         <span class="float-corner-grip" aria-hidden="true"></span>
       </div>
-      <div class="assistant-panel-surface">
+      <div ref="panelSurfaceEl" class="assistant-panel-surface">
       <div
+        ref="headEl"
         class="assistant-head"
         :class="{ draggable: !isMaximized && !isDocked && !paired }"
         @pointerdown="startPanelDrag"
@@ -8069,6 +8317,7 @@ watch(input, (newVal) => {
             <span>{{ t('assistant.outboundProxyBadge') }}</span>
           </button>
           <button
+            type="button"
             class="icon-btn target-map-trigger"
             :class="{
               active: targetMap.state.open && targetMap.state.sessionId === activeTab?.sessionId,
@@ -8084,6 +8333,7 @@ watch(input, (newVal) => {
             <span v-else-if="sessionTargetMapBadge.count > 0" class="target-map-live-count">{{ sessionTargetMapBadge.count > 99 ? '99+' : sessionTargetMapBadge.count }}</span>
           </button>
           <button
+            type="button"
             class="icon-btn"
             :class="{ active: sandboxBrowser.state.open && sandboxBrowser.state.sessionId === activeTab?.sessionId }"
             :title="t('assistant.sandboxWorkbench')"
@@ -8093,7 +8343,17 @@ watch(input, (newVal) => {
           >
             <span class="assistant-icon icon-files" aria-hidden="true"></span>
           </button>
-          <button class="icon-btn" :title="t('assistant.sessionHistory')" @click.stop="toggleSessionList">
+          <button
+            ref="sessionTriggerEl"
+            type="button"
+            class="icon-btn"
+            :title="t('assistant.sessionHistory')"
+            :aria-label="t('assistant.sessionHistory')"
+            aria-haspopup="dialog"
+            :aria-expanded="showSessionList"
+            aria-controls="assistant-session-popover"
+            @click.stop="toggleSessionList"
+          >
             <span class="assistant-icon icon-clock" aria-hidden="true"></span>
           </button>
           <button
@@ -8112,9 +8372,13 @@ watch(input, (newVal) => {
             </svg>
           </button>
           <button
+            type="button"
             class="icon-btn assistant-agent-head-btn"
             :class="{ active: agentPanelOpen, pending: agentPendingCount > 0 }"
             :title="agentPendingCount
+              ? t('assistant.subagentHeadPending', { count: agentPendingCount })
+              : t('assistant.subagentHeadThreads', { count: agentThreads.length })"
+            :aria-label="agentPendingCount
               ? t('assistant.subagentHeadPending', { count: agentPendingCount })
               : t('assistant.subagentHeadThreads', { count: agentThreads.length })"
             :aria-expanded="agentPanelOpen"
@@ -8145,15 +8409,17 @@ watch(input, (newVal) => {
               </svg>
             </button>
             <button
-              class="icon-btn"
               v-if="!paired"
+              type="button"
+              class="icon-btn"
               :title="isMaximized ? t('assistant.restoreAssistant') : t('assistant.maximizeAssistant')"
+              :aria-label="isMaximized ? t('assistant.restoreAssistant') : t('assistant.maximizeAssistant')"
               @click="toggleMaximizePanel"
             >
               <span v-if="isMaximized" class="assistant-icon icon-restore" aria-hidden="true"></span>
               <span v-else class="assistant-icon icon-maximize" aria-hidden="true"></span>
             </button>
-            <button class="icon-btn" :title="t('assistant.closeAssistant')" @click="$emit('close')">
+            <button type="button" class="icon-btn" :title="t('assistant.closeAssistant')" :aria-label="t('assistant.closeAssistant')" @click="$emit('close')">
               <span class="assistant-icon icon-close" aria-hidden="true"></span>
             </button>
           </div>
@@ -8164,11 +8430,14 @@ watch(input, (newVal) => {
            Each chip shows the conversation title plus a status dot
            reflecting the underlying tab.badge.status, so the user can see
            background runs even when not focused on that tab. -->
-      <div class="assistant-tabbar" data-no-drag>
-        <div class="assistant-tabbar-scroll">
-          <button
+      <div ref="tabbarEl" class="assistant-tabbar" data-no-drag>
+        <div class="assistant-tabbar-scroll" role="tablist" @wheel="scrollHeaderTools">
+          <div
             v-for="(tab, idx) in tabs"
             :key="tab.sessionId"
+            role="tab"
+            tabindex="0"
+            :aria-selected="tab.sessionId === activeTabId"
             class="assistant-tab"
             :class="{
               active: tab.sessionId === activeTabId,
@@ -8179,6 +8448,9 @@ watch(input, (newVal) => {
             }"
             :title="tabDisplayName(tab)"
             @click="selectTab(tab.sessionId)"
+            @auxclick.middle.prevent="tabs.length > 1 && closeTabSafe(tab.sessionId, $event)"
+            @keydown.enter.self.prevent="selectTab(tab.sessionId)"
+            @keydown.space.self.prevent="selectTab(tab.sessionId)"
             @contextmenu.prevent.stop="openTabContextMenu($event, tab)"
           >
             <span
@@ -8195,225 +8467,74 @@ watch(input, (newVal) => {
             >{{ tabBadgeUnread(tab) > 99 ? '99+' : tabBadgeUnread(tab) }}</span>
             <button
               v-if="tabs.length > 1"
+              type="button"
               class="assistant-tab-close"
               :title="t('assistant.tabCloseTitle')"
-              @click="closeTabSafe(tab.sessionId, $event)"
+              :aria-label="t('assistant.tabCloseTitle')"
+              @click.stop="closeTabSafe(tab.sessionId, $event)"
             >&times;</button>
-          </button>
+          </div>
         </div>
         <button
+          type="button"
           class="assistant-tab-add"
           :disabled="!canOpenNewTab"
           :title="canOpenNewTab ? t('assistant.tabNewTitle') : t('assistant.tabMaxReached', { n: MAX_TABS })"
+          :aria-label="canOpenNewTab ? t('assistant.tabNewTitle') : t('assistant.tabMaxReached', { n: MAX_TABS })"
           @click="addTab"
         >
           <span class="assistant-icon icon-plus" aria-hidden="true"></span>
         </button>
       </div>
 
-      <!-- Tools -->
-      <div
-        id="assistant-tools-popover"
-        v-if="showToolList"
-        class="tools-popover"
-        role="dialog"
-        :aria-label="t('assistant.toolsAndAutoAllow')"
-        @click.stop
-      >
-        <div class="tools-popover-head">
-          <div>
-            <span>{{ t('assistant.tools') }}</span>
-            <small>{{ t('assistant.toolCountSummary', {
-              total: assistantTools.length,
-              confirmable: confirmableToolCount,
-              autoAllowed: autoAllowTools.length,
-              readOnly: assistantTools.length - confirmableToolCount,
-            }) }}</small>
-          </div>
-          <div class="tools-popover-actions">
-            <div class="tools-bulk-actions">
-              <button
-                class="ghost"
-                :disabled="sending || confirmingAction"
-                :title="t('assistant.toolAllowAllHint')"
-                @click="setAllAutoAllow(true)"
-              >{{ t('assistant.toolAllowAll') }}</button>
-              <button
-                class="ghost"
-                :disabled="sending || confirmingAction || autoAllowTools.length === 0"
-                :title="t('assistant.toolManualAllHint')"
-                @click="setAllAutoAllow(false)"
-              >{{ t('assistant.toolManualAll') }}</button>
-            </div>
-            <button
-              type="button"
-              class="usage-popover-close"
-              :title="t('assistant.close')"
-              :aria-label="t('assistant.close')"
-              @click="showToolList = false"
-            >
-              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
-                <path d="M3.5 3.5l9 9m0-9-9 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-              </svg>
-            </button>
-          </div>
-        </div>
-        <div v-if="toolsLoading" class="tools-empty">{{ t('assistant.toolsLoading') }}</div>
-        <div v-else-if="!assistantTools.length" class="tools-empty">{{ t('assistant.toolsEmpty') }}</div>
-        <div v-else class="tools-list">
-          <div v-for="tool in assistantTools" :key="tool.name" class="tool-item">
-            <div class="tool-main">
-              <div class="tool-title">
-                <code>{{ tool.name }}</code>
-                <span class="risk-pill" :class="'risk-' + (tool.risk || 'low')">{{ riskText(tool.risk) }}</span>
-                <span
-                  v-if="tool.requires_double_confirm"
-                  class="double-confirm-pill"
-                  :title="t('assistant.toolDoubleConfirmHint')"
-                >{{ t('assistant.toolDoubleConfirmPill') }}</span>
-              </div>
-              <div class="tool-desc">{{ tool.description }}</div>
-              <div v-if="tool.parameters?.length" class="tool-params">
-                {{ t('assistant.parameters') }}: {{ tool.parameters.join(', ') }}
-              </div>
-            </div>
-            <span
-              v-if="!toolNeedsConfirmation(tool)"
-              class="tool-noconfirm-pill"
-              :title="t('assistant.toolNoConfirmHint')"
-            >{{ t('assistant.toolNoConfirmPill') }}</span>
-            <button
-              v-else
-              class="switch-btn tool-switch"
-              :class="{ active: isToolAutoAllowed(tool.name) }"
-              :disabled="sending || confirmingAction"
-              :title="tool.requires_double_confirm && !isToolAutoAllowed(tool.name)
-                ? t('assistant.toolDoubleConfirmHint')
-                : ''"
-              @click="setAutoAllowTool(tool.name, !isToolAutoAllowed(tool.name))"
-            >
-              {{ isToolAutoAllowed(tool.name) ? t('assistant.autoAllow') : t('assistant.manualConfirm') }}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Thinking intensity -->
-      <div
-        id="assistant-thinking-popover"
-        v-if="showThinkingMenu"
-        class="tools-popover thinking-popover"
-        role="dialog"
-        :aria-label="t('assistant.thinkingEffort')"
-        @click.stop
-      >
-        <div class="tools-popover-head">
-          <div>
-            <span>{{ t('assistant.thinkingEffort') }}</span>
-            <small>{{ isAcpSession ? t('assistant.thinkingAcpMenuHint') : t('assistant.thinkingMenuHint') }}</small>
-          </div>
-          <button class="ghost" @click="showThinkingMenu = false" :aria-label="t('assistant.close')">×</button>
-        </div>
-        <div class="thinking-menu-body">
-          <input
-            v-if="thinkingMenuSteps.length > 1"
-            class="thinking-slider"
-            type="range"
-            min="0"
-            :max="thinkingMenuSteps.length - 1"
-            :value="thinkingSliderIndex"
-            :disabled="sending"
-            :aria-label="t('assistant.thinkingEffort')"
-            @input="onThinkingSliderInput"
-          >
-          <div class="thinking-steps">
-            <button
-              v-for="step in thinkingMenuSteps"
-              :key="step.value"
-              type="button"
-              class="thinking-step"
-              :class="{ active: isThinkingStepActive(step.value) }"
-              :disabled="sending"
-              @click="applyThinkingStep(step.value)"
-            >{{ step.label }}</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- Token usage / cache hit rate -->
-      <div
-        id="assistant-token-usage-popover"
-        v-if="showTokenUsage"
-        class="tools-popover usage-popover"
-        role="dialog"
-        :aria-label="t('assistant.contextUsagePopoverTitle')"
-        @click.stop
-      >
-        <div class="tools-popover-head usage-popover-head">
-          <div>
-            <span>{{ t('assistant.contextUsagePopoverTitle') }}</span>
-            <small>{{ t('assistant.contextUsagePopoverHint') }}</small>
-          </div>
-          <button class="usage-popover-close" @click="showTokenUsage = false" :aria-label="t('assistant.close')">
-            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
-              <path d="M3.5 3.5l9 9m0-9-9 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-            </svg>
-          </button>
-        </div>
-        <TokenUsageDetail
-          :usage="tokenUsageView"
-          :context="contextUsage"
-          :empty-text="isAcpSession ? t('assistant.tokenUsageEmptyAcp') : ''"
-        />
-      </div>
-
       <!-- Session history -->
-      <div v-if="showSessionList" class="session-popover" @click.stop>
-        <div class="session-popover-head">
-          <span>{{ t('assistant.sessionHistory') }}</span>
-          <div class="session-popover-actions">
-            <button class="ghost" @click="newSession">{{ t('assistant.sessionNew') }}</button>
-            <button
-              type="button"
-              class="usage-popover-close"
-              :title="t('assistant.close')"
-              :aria-label="t('assistant.close')"
-              @click="showSessionList = false"
-            >
-              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
-                <path d="M3.5 3.5l9 9m0-9-9 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
-              </svg>
-            </button>
-          </div>
-        </div>
+      <div
+        v-if="showSessionList"
+        id="assistant-session-popover"
+        ref="sessionPopoverEl"
+        class="session-popover"
+        role="dialog"
+        :aria-label="t('assistant.sessionHistory')"
+        @click.stop
+        @keydown="onSessionPopoverKeydown"
+      >
         <div class="session-filter-wrap">
           <input
+            ref="sessionFilterEl"
             v-model="sessionFilter"
             class="session-filter"
             type="search"
             :placeholder="t('assistant.sessionFilterPlaceholder')"
             @keydown="onSessionFilterKeydown"
           />
+          <button type="button" class="session-new-btn" @click="newSession">{{ t('assistant.sessionNew') }}</button>
         </div>
         <div v-if="!filteredSessions.length" class="session-empty">
           {{ sessions.length ? t('assistant.sessionNoMatch') : t('assistant.sessionEmpty') }}
         </div>
-        <div v-else class="session-list">
+        <div v-else ref="sessionListEl" class="session-list">
           <div
             v-for="s in filteredSessions" :key="s.id"
             class="session-item"
             :class="{ active: s.id === sessionId }"
+            role="button"
+            tabindex="0"
+            :title="s.note || s.name || s.id"
             @click="switchSession(s.id)"
+            @keydown.enter.prevent="switchSession(s.id)"
+            @keydown.space.prevent="switchSession(s.id)"
           >
             <div class="session-main">
-              <span class="session-name" :title="s.name || s.id">{{ s.name || s.id.slice(0,8) }}</span>
+              <span class="session-name">{{ s.name || s.id.slice(0,8) }}</span>
               <span class="session-meta">{{ formatSessionTime(s) }} · {{ t('assistant.sessionMsgCount', { n: s.msg_count || 0 }) }}<template v-if="s.runtime_id && s.runtime_id !== 'argusai-native'"> · {{ formatRuntimeDisplayName(s.runtime_id) }}</template></span>
-              <span v-if="s.note" class="session-note" :title="s.note">{{ s.note }}</span>
             </div>
+            <svg v-if="s.id === sessionId" class="popover-check" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+              <path d="M3.2 8.2 6.5 11.5 12.8 4.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
           </div>
         </div>
         <button type="button" class="session-manage-all" @click="manageAllSessions">
-          {{ t('assistant.manageAllConversations') }}
+          <span>{{ t('assistant.manageAllConversations') }}</span>
           <span aria-hidden="true">→</span>
         </button>
       </div>
@@ -8731,6 +8852,7 @@ watch(input, (newVal) => {
           <div v-if="m.options?.length" class="options-row">
             <button
               v-for="opt in m.options" :key="opt.value"
+              type="button"
               class="opt-btn"
               @click="send(opt.value)"
             >{{ opt.label }}</button>
@@ -8740,11 +8862,12 @@ watch(input, (newVal) => {
               v-if="m.role === 'assistant' && (renderWindowStart + i) > 0 && !isToolOnlyAssistantMessage(m, renderWindowStart + i) && !isAgentTimelineStep(m, renderWindowStart + i)"
               class="message-actions"
             >
-              <button v-if="previousUserMessage(renderWindowStart + i)" class="ghost tiny" :disabled="sending || confirmingAction" @click="regenerateMessage(renderWindowStart + i)">
+              <button v-if="previousUserMessage(renderWindowStart + i)" type="button" class="ghost tiny" :disabled="sending || confirmingAction" @click="regenerateMessage(renderWindowStart + i)">
                 {{ t('assistant.regenerate') }}
               </button>
               <button
                 v-if="canContinueFrom(renderWindowStart + i)"
+                type="button"
                 class="ghost tiny"
                 :disabled="sending || confirmingAction"
                 :title="t('assistant.continueTitle')"
@@ -8752,12 +8875,12 @@ watch(input, (newVal) => {
               >
                 {{ t('assistant.continue') }}
               </button>
-              <button class="ghost tiny" :title="t('assistant.copyAnswer')" @click="copyMessageText(m.text)">
+              <button type="button" class="ghost tiny" :title="t('assistant.copyAnswer')" @click="copyMessageText(m.text)">
                 {{ t('assistant.copy') }}
               </button>
             </div>
             <div v-else-if="m.role === 'user' && !isEditingUserMessage(m)" class="message-actions user-actions">
-              <button class="ghost tiny" :title="t('assistant.copyUserMessage')" @click="copyMessageText(m.text)">
+              <button type="button" class="ghost tiny" :title="t('assistant.copyUserMessage')" @click="copyMessageText(m.text)">
                 {{ t('assistant.copy') }}
               </button>
             </div>
@@ -8804,15 +8927,25 @@ watch(input, (newVal) => {
           aria-modal="true"
           aria-labelledby="assistant-side-title"
           tabindex="-1"
-          @keydown.esc.stop.prevent="closeSideQuestion"
+          @keydown.esc.stop.prevent="closeSideQuestion(true)"
+          @keydown="onSideCardKeydown"
         >
           <header class="assistant-side-head">
             <div>
               <strong id="assistant-side-title">{{ t('assistant.sideTitle') }}</strong>
               <span>{{ t('assistant.sideSubtitle') }}</span>
             </div>
-            <button type="button" class="ghost tiny" autofocus @click="closeSideQuestion">
-              {{ t('assistant.close') }}
+            <button
+              type="button"
+              class="usage-popover-close"
+              autofocus
+              :title="t('assistant.close')"
+              :aria-label="t('assistant.close')"
+              @click="closeSideQuestion(true)"
+            >
+              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                <path d="M3.5 3.5l9 9m0-9-9 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
             </button>
           </header>
           <div class="assistant-side-body">
@@ -8832,11 +8965,14 @@ watch(input, (newVal) => {
         @pointerdown.self="closeAgentCenter"
       >
         <section
+          ref="agentCenterEl"
           class="assistant-agent-center"
           role="dialog"
           aria-modal="true"
           aria-labelledby="assistant-agent-center-title"
-          @keydown.esc.stop.prevent="closeAgentCenter"
+          tabindex="-1"
+          @keydown.esc.stop.prevent="closeAgentCenter(true)"
+          @keydown="onAgentCenterKeydown"
         >
           <header class="assistant-agent-center-head">
             <div>
@@ -8850,8 +8986,17 @@ watch(input, (newVal) => {
               </span>
               <span>{{ t('assistant.agentCenterThreads', { count: agentThreads.length }) }}</span>
             </div>
-            <button type="button" class="ghost tiny" autofocus @click="closeAgentCenter">
-              {{ t('assistant.close') }}
+            <button
+              type="button"
+              class="usage-popover-close"
+              autofocus
+              :title="t('assistant.close')"
+              :aria-label="t('assistant.close')"
+              @click="closeAgentCenter(true)"
+            >
+              <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                <path d="M3.5 3.5l9 9m0-9-9 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+              </svg>
             </button>
           </header>
 
@@ -8978,23 +9123,23 @@ watch(input, (newVal) => {
                 <dl class="assistant-agent-detail-facts">
                   <div>
                     <dt>{{ t('assistant.expectedOutput') }}</dt>
-                    <dd>{{ focusedAgentDetail.expected_output || t('assistant.unknown') }}</dd>
+                    <dd :title="focusedAgentDetail.expected_output || t('assistant.unknown')">{{ focusedAgentDetail.expected_output || t('assistant.unknown') }}</dd>
                   </div>
                   <div>
                     <dt>{{ t('assistant.delegatedPermission') }}</dt>
-                    <dd>{{ focusedAgentDetail.permission || t('assistant.unknown') }}</dd>
+                    <dd :title="focusedAgentDetail.permission || t('assistant.unknown')">{{ focusedAgentDetail.permission || t('assistant.unknown') }}</dd>
                   </div>
                   <div>
                     <dt>{{ t('assistant.delegatedScope') }}</dt>
-                    <dd>{{ focusedAgentDetail.scope_ref || t('assistant.unknown') }}</dd>
+                    <dd :title="focusedAgentDetail.scope_ref || t('assistant.unknown')">{{ focusedAgentDetail.scope_ref || t('assistant.unknown') }}</dd>
                   </div>
                   <div>
                     <dt>{{ t('assistant.requestedTools') }}</dt>
-                    <dd>{{ (focusedAgentDetail.requested_tools || []).join(', ') || t('assistant.unknown') }}</dd>
+                    <dd :title="(focusedAgentDetail.requested_tools || []).join(', ') || t('assistant.unknown')">{{ (focusedAgentDetail.requested_tools || []).join(', ') || t('assistant.unknown') }}</dd>
                   </div>
                   <div>
                     <dt>{{ t('assistant.toolCallCount') }}</dt>
-                    <dd>{{ focusedAgentDetail.tool_calls ?? t('assistant.unknown') }}</dd>
+                    <dd :title="String(focusedAgentDetail.tool_calls ?? t('assistant.unknown'))">{{ focusedAgentDetail.tool_calls ?? t('assistant.unknown') }}</dd>
                   </div>
                   <div v-if="focusedAgentDetail.context">
                     <dt>{{ t('assistant.delegationContext') }}</dt>
@@ -9038,6 +9183,7 @@ watch(input, (newVal) => {
             <strong>{{ t('assistant.subagentsCount', { count: liveAgentThreads.length }) }}</strong>
             <span>{{ subagentStreamSummary }}</span>
           </span>
+          <span v-if="agentPendingCount" class="subagent-dock-pending-badge">{{ agentPendingCount > 9 ? '9+' : agentPendingCount }}</span>
           <span class="subagent-dock-action">{{ t('assistant.expand') }}</span>
         </button>
         <template v-else>
@@ -9046,7 +9192,6 @@ watch(input, (newVal) => {
             <strong>{{ t('assistant.subagentsCount', { count: liveAgentThreads.length }) }}</strong>
             <span class="subagent-dock-summary">{{ subagentStreamSummary }}</span>
             <button
-              v-if="!agentPendingCount"
               type="button"
               class="ghost tiny"
               @click="subagentStreamExpanded = false"
@@ -9109,16 +9254,19 @@ watch(input, (newVal) => {
           </div>
         <div class="pending-batch-bar-actions">
           <button
+            type="button"
             class="ghost tiny"
             :disabled="sending || confirmingAction"
             @click="approveAllPending()"
           >{{ t('assistant.toolAllowAll') }}</button>
           <button
+            type="button"
             class="ghost tiny danger"
             :disabled="sending || confirmingAction"
             @click="denyAllPending()"
           >{{ t('assistant.denyAll') }}</button>
           <button
+            type="button"
             class="primary tiny pending-execute"
             :disabled="sending || confirmingAction || !pendingAllDecided"
             @click="submitPendingBatch('allow')"
@@ -9127,26 +9275,308 @@ watch(input, (newVal) => {
       </div>
 
       <!-- Input -->
-      <div class="assistant-foot">
+      <div ref="composerFootEl" class="assistant-foot">
+        <!-- Tools -->
+        <div
+          id="assistant-tools-popover"
+          v-if="showToolList"
+          class="tools-popover"
+          role="dialog"
+          :aria-label="t('assistant.toolsAndAutoAllow')"
+          @click.stop
+        >
+          <div class="tools-popover-head">
+            <div class="popover-title-inline">
+              <span>{{ t('assistant.tools') }}</span>
+              <small v-if="assistantTools.length" class="popover-count">{{ assistantTools.length }}</small>
+            </div>
+            <div v-if="confirmableToolCount > 0" class="tools-bulk-actions">
+              <button
+                type="button"
+                class="ghost"
+                :disabled="sending || confirmingAction"
+                :title="t('assistant.toolAllowAllHint')"
+                @click="setAllAutoAllow(true)"
+              >{{ t('assistant.toolAllowAll') }}</button>
+              <button
+                type="button"
+                class="ghost"
+                :disabled="sending || confirmingAction || autoAllowTools.length === 0"
+                :title="t('assistant.toolManualAllHint')"
+                @click="setAllAutoAllow(false)"
+              >{{ t('assistant.toolManualAll') }}</button>
+            </div>
+          </div>
+          <div v-if="assistantTools.length && confirmableToolCount > 0 && confirmableToolCount < assistantTools.length" class="tools-filter-row">
+            <button
+              type="button"
+              class="tools-filter-btn"
+              :class="{ active: toolsFilter === 'all' }"
+              @click="toolsFilter = 'all'"
+            >{{ t('assistant.toolFilterAll') }} ({{ assistantTools.length }})</button>
+            <button
+              type="button"
+              class="tools-filter-btn"
+              :class="{ active: toolsFilter === 'confirm' }"
+              @click="toolsFilter = 'confirm'"
+            >{{ t('assistant.toolFilterConfirm') }} ({{ confirmableToolCount }})</button>
+          </div>
+          <div v-if="autoApproveMode" class="tools-auto-approve-note" role="status">
+            {{ t('assistant.toolsAutoApproveOverrideNotice') }}
+          </div>
+          <div v-if="toolsLoading" class="tools-empty">{{ t('assistant.toolsLoading') }}</div>
+          <div v-else-if="!assistantTools.length" class="tools-empty">{{ t('assistant.toolsEmpty') }}</div>
+          <div v-else-if="!filteredAssistantTools.length" class="tools-empty">{{ t('assistant.toolFilterEmpty') }}</div>
+          <div v-else class="tools-list">
+            <div
+              v-for="tool in filteredAssistantTools"
+              :key="tool.name"
+              class="tool-item"
+              :class="{ expanded: expandedToolName === tool.name }"
+            >
+              <div class="tool-row">
+                <div
+                  class="tool-main tool-main-toggle"
+                  role="button"
+                  tabindex="0"
+                  :aria-expanded="expandedToolName === tool.name"
+                  @click="toggleExpandedTool(tool.name)"
+                  @keydown.enter.prevent="toggleExpandedTool(tool.name)"
+                  @keydown.space.prevent="toggleExpandedTool(tool.name)"
+                >
+                  <span
+                    class="tool-risk-dot"
+                    :class="'risk-' + (tool.risk || 'low')"
+                    :title="riskText(tool.risk)"
+                  ></span>
+                  <div class="tool-title">
+                    <code>{{ tool.name }}</code>
+                    <span
+                      v-if="tool.requires_double_confirm"
+                      class="double-confirm-pill"
+                      :title="t('assistant.toolDoubleConfirmHint')"
+                    >{{ t('assistant.toolDoubleConfirmPill') }}</span>
+                  </div>
+                  <span class="tool-chevron" aria-hidden="true">{{ expandedToolName === tool.name ? '▾' : '▸' }}</span>
+                </div>
+                <span
+                  v-if="!toolNeedsConfirmation(tool)"
+                  class="tool-noconfirm-label"
+                  :title="t('assistant.toolNoConfirmHint')"
+                >{{ t('assistant.toolNoConfirmPill') }}</span>
+                <button
+                  v-else
+                  type="button"
+                  class="switch-btn tool-switch"
+                  :class="{ active: isToolAutoAllowed(tool.name) }"
+                  :disabled="sending || confirmingAction"
+                  :title="tool.requires_double_confirm && !isToolAutoAllowed(tool.name)
+                    ? t('assistant.toolDoubleConfirmHint')
+                    : ''"
+                  @click.stop="setAutoAllowTool(tool.name, !isToolAutoAllowed(tool.name))"
+                >
+                  {{ isToolAutoAllowed(tool.name) ? t('assistant.autoAllow') : t('assistant.manualConfirm') }}
+                </button>
+              </div>
+              <div v-if="expandedToolName === tool.name && (tool.description || tool.parameters?.length)" class="tool-detail">
+                <div v-if="tool.description" class="tool-desc">{{ tool.description }}</div>
+                <div v-if="tool.parameters?.length" class="tool-params">
+                  {{ t('assistant.parameters') }}: {{ tool.parameters.join(', ') }}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Thinking intensity -->
+        <div
+          id="assistant-thinking-popover"
+          ref="thinkingPopoverEl"
+          v-if="showThinkingMenu"
+          class="tools-popover thinking-popover"
+          role="dialog"
+          :aria-label="t('assistant.thinkingEffort')"
+          @click.stop
+          @keydown="onThinkingPopoverKeydown"
+        >
+          <div class="tools-popover-head">
+            <div class="popover-title-inline">
+              <span>{{ t('assistant.thinkingEffort') }}</span>
+            </div>
+            <span class="thinking-current-label">{{ thinkingMenuSteps.find(s => isThinkingStepActive(s.value))?.label }}</span>
+          </div>
+          <div class="thinking-menu-list">
+            <button
+              v-for="step in thinkingMenuSteps"
+              :key="step.value"
+              type="button"
+              class="thinking-menu-item"
+              :class="{ active: isThinkingStepActive(step.value) }"
+              :disabled="sending"
+              @click="applyThinkingStep(step.value); showThinkingMenu = false"
+            >
+              <span>{{ step.label }}</span>
+              <svg v-if="isThinkingStepActive(step.value)" class="popover-check" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path d="M3.2 8.2 6.5 11.5 12.8 4.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Token usage / cache hit rate -->
+        <div
+          id="assistant-token-usage-popover"
+          v-if="showTokenUsage"
+          class="tools-popover usage-popover"
+          role="dialog"
+          :aria-label="t('assistant.contextUsagePopoverTitle')"
+          @click.stop
+        >
+          <div class="tools-popover-head usage-popover-head">
+            <span>{{ t('assistant.contextUsagePopoverTitle') }}</span>
+          </div>
+          <TokenUsageDetail
+            :usage="tokenUsageView"
+            :context="contextUsage"
+            :empty-text="isAcpSession ? t('assistant.tokenUsageEmptyAcp') : ''"
+          />
+        </div>
+
+        <!-- Model picker -->
+        <div
+          v-if="showModelModal"
+          id="assistant-model-popover"
+          ref="modelPopoverEl"
+          class="tools-popover model-popover"
+          role="dialog"
+          :aria-label="t('assistant.acpModelTitle')"
+          @click.stop
+          @keydown.capture="onModelPickerKeydown"
+        >
+          <div class="model-popover-search-row">
+            <label v-if="sessionModels.length" class="acp-model-search">
+              <svg viewBox="0 0 16 16" aria-hidden="true">
+                <circle cx="7" cy="7" r="4.2" />
+                <path d="m10.2 10.2 3.3 3.3" />
+              </svg>
+              <input
+                ref="modelSearchInput"
+                v-model="modelSearch"
+                type="search"
+                autocomplete="off"
+                spellcheck="false"
+                :placeholder="t('assistant.acpModelSearchPlaceholder')"
+                :aria-label="t('assistant.acpModelSearchPlaceholder')"
+                @keydown="onModelSearchKeydown"
+              />
+              <button
+                v-if="modelSearch"
+                type="button"
+                class="acp-model-search-clear"
+                :title="t('common.close')"
+                :aria-label="t('assistant.acpModelSearchClear')"
+                @click="clearModelSearch"
+              >
+                ×
+              </button>
+            </label>
+            <span v-else class="model-popover-title">{{ t('assistant.acpModelTitle') }}</span>
+            <button
+              type="button"
+              class="model-popover-refresh"
+              :disabled="modelsLoading"
+              :title="t('assistant.acpModelRefresh')"
+              :aria-label="t('assistant.acpModelRefresh')"
+              @click="openModelPicker(true)"
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.5v2.9h-2.9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+          </div>
+          <div class="acp-model-picker model-popover-body">
+            <p v-if="modelsLoading" class="acp-model-hint" role="status">
+              {{ t('assistant.acpModelLoading') }}
+            </p>
+            <p v-else-if="modelError" class="acp-model-error">{{ modelError }}</p>
+            <div v-else-if="visibleSessionModelGroups.length" class="acp-model-groups">
+              <section
+                v-for="(group, groupIndex) in visibleSessionModelGroups"
+                :key="group.key"
+                class="acp-model-group"
+                :class="{
+                  active: group.active,
+                  collapsed: isModelGroupCollapsed(group.key),
+                }"
+              >
+                <button
+                  type="button"
+                  class="acp-model-group-toggle"
+                  :aria-expanded="!isModelGroupCollapsed(group.key)"
+                  :aria-controls="`acp-model-group-${groupIndex}`"
+                  :title="isModelGroupCollapsed(group.key)
+                    ? t('assistant.acpModelExpand', { name: group.title })
+                    : t('assistant.acpModelCollapse', { name: group.title })"
+                  @click="toggleModelGroup(group.key)"
+                >
+                  <span class="acp-model-group-chevron" aria-hidden="true"></span>
+                  <span class="acp-model-group-title">{{ group.title }}</span>
+                  <span class="acp-model-group-meta">{{ group.models.length }}</span>
+                </button>
+                <ul
+                  v-show="!isModelGroupCollapsed(group.key)"
+                  :id="`acp-model-group-${groupIndex}`"
+                  class="acp-model-list"
+                >
+                  <li v-for="model in group.models" :key="`${model.config_id || model.index}:${model.value}`">
+                    <button
+                      type="button"
+                      :class="{ active: model.active }"
+                      :disabled="modelsLoading"
+                      @click="pickModel(model)"
+                    >
+                      <strong>{{ modelDisplayName(model) }}</strong>
+                      <svg v-if="model.active" class="popover-check" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                        <path d="M3.2 8.2 6.5 11.5 12.8 4.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+                      </svg>
+                    </button>
+                  </li>
+                </ul>
+              </section>
+            </div>
+            <p v-else-if="sessionModelGroups.length && modelSearchQuery" class="acp-model-empty">
+              {{ t('assistant.acpModelNoMatch') }}
+            </p>
+            <p v-else class="acp-model-empty">
+              {{ modelPickerKind === 'acp_model' ? t('assistant.acpModelNone') : t('assistant.modelNoneNative') }}
+            </p>
+          </div>
+        </div>
         <div v-if="pendingAttachments.length" class="attach-strip">
           <template v-for="att in pendingAttachments" :key="att.id">
             <div
               v-if="att.type === 'image'"
-              class="attach-chip attach-chip-clickable"
-              :title="att.name
-                ? t('assistant.editAttachmentNamed', { name: att.name })
-                : t('assistant.editImage')"
-              role="button"
-              tabindex="0"
-              @click="editAttachment(att)"
-              @keydown.enter.prevent="editAttachment(att)"
-              @keydown.space.prevent="editAttachment(att)"
+              class="attach-chip attach-chip-image"
             >
-              <img :src="attachmentThumbUrl(att)" :alt="att.name || 'image'" />
-              <span class="attach-edit-hint">{{ t('assistant.sessionEdit') }}</span>
               <button
+                type="button"
+                class="attach-chip-clickable attach-chip-edit-btn"
+                :title="att.name
+                  ? t('assistant.editAttachmentNamed', { name: att.name })
+                  : t('assistant.editImage')"
+                :aria-label="att.name
+                  ? t('assistant.editAttachmentNamed', { name: att.name })
+                  : t('assistant.editImage')"
+                @click="editAttachment(att)"
+              >
+                <img :src="attachmentThumbUrl(att)" :alt="att.name || 'image'" />
+                <span class="attach-edit-hint">{{ t('assistant.sessionEdit') }}</span>
+              </button>
+              <button
+                type="button"
                 class="attach-remove"
                 :title="t('assistant.remove')"
+                :aria-label="t('assistant.remove')"
                 @click.stop="removeAttachment(att.id)"
               >&times;</button>
             </div>
@@ -9156,7 +9586,7 @@ watch(input, (newVal) => {
                 <div class="attach-file-name">{{ att.name || '(untitled)' }}</div>
                 <div class="attach-file-size">{{ att.host_path || att.path || humanSize(att.size) }}</div>
               </div>
-              <button class="attach-remove" :title="t('assistant.remove')" @click="removeAttachment(att.id)">&times;</button>
+              <button type="button" class="attach-remove" :title="t('assistant.remove')" :aria-label="t('assistant.remove')" @click="removeAttachment(att.id)">&times;</button>
             </div>
             <div v-else class="attach-chip attach-chip-error" :title="att.error || t('assistant.error')">
               <div class="attach-file-icon">⚠</div>
@@ -9164,7 +9594,7 @@ watch(input, (newVal) => {
                 <div class="attach-file-name">{{ att.name || '(untitled)' }}</div>
                 <div class="attach-file-size">{{ att.error || t('assistant.unsupported') }}</div>
               </div>
-              <button class="attach-remove" :title="t('assistant.remove')" @click="removeAttachment(att.id)">&times;</button>
+              <button type="button" class="attach-remove" :title="t('assistant.remove')" :aria-label="t('assistant.remove')" @click="removeAttachment(att.id)">&times;</button>
             </div>
           </template>
         </div>
@@ -9241,6 +9671,7 @@ watch(input, (newVal) => {
           />
           <template v-if="voiceState === 'recording'">
             <button
+              type="button"
               class="ghost icon voice-cap-btn voice-cap-cancel"
               :title="t('assistant.voiceCancelTitle')"
               :aria-label="t('assistant.voiceCancel')"
@@ -9271,6 +9702,7 @@ watch(input, (newVal) => {
               ></span>
             </div>
             <button
+              type="button"
               class="primary voice-cap-btn voice-cap-finish"
               :title="t('assistant.voiceFinishTitle')"
               :aria-label="t('assistant.voiceFinish')"
@@ -9316,6 +9748,7 @@ watch(input, (newVal) => {
                 type="button"
                 class="ghost tiny assistant-voice-remove"
                 :title="t('assistant.removeVoice')"
+                :aria-label="t('assistant.removeVoice')"
                 @click="clearPendingVoice()"
               >&times;</button>
             </div>
@@ -9324,6 +9757,11 @@ watch(input, (newVal) => {
               id="assistant-input"
               ref="inputEl"
               contenteditable="true"
+              role="textbox"
+              aria-multiline="true"
+              :aria-label="hasAwaitingUserDecision
+                ? t('assistant.decisionPlaceholder')
+                : (sending ? t('assistant.busyPlaceholder') : t('assistant.placeholder'))"
               class="assistant-input-ce"
               :data-placeholder="hasAwaitingUserDecision
                 ? t('assistant.decisionPlaceholder')
@@ -9393,7 +9831,7 @@ watch(input, (newVal) => {
                   :title="autoApproveMode
                     ? t('assistant.autoApproveDisableTitle')
                     : t('assistant.autoApproveEnableTitle')"
-                  @click.stop="toggleAutoApproveMode"
+                  @click.stop="dismissTransientPopovers(); toggleAutoApproveMode()"
                 >
                   <span class="assistant-icon icon-bolt" aria-hidden="true"></span>
                   <span class="composer-control-label">{{ t('assistant.autoApprove') }}</span>
@@ -9417,7 +9855,7 @@ watch(input, (newVal) => {
                   class="composer-control composer-model-btn"
                   :disabled="sending || activeTab?.runtimePending"
                   :title="t('assistant.acpModelTitle')"
-                  @click.stop="openModelPicker(false)"
+                  @click.stop="dismissTransientPopovers(); openModelPicker(false)"
                 >
                   <span class="assistant-icon icon-model" aria-hidden="true"></span>
                   <span class="composer-control-label">{{ t('assistant.acpModel') }}</span>
@@ -9560,17 +9998,12 @@ watch(input, (newVal) => {
 
   <WorkbenchModal
     :open="showNewSessionModal"
-    size="md"
+    size="sm"
     :title="t('assistant.newAgentSession')"
     :close-label="t('common.close')"
     @close="showNewSessionModal = false"
   >
-    <div class="new-agent-session">
-      <div class="new-agent-flow">
-        <span>{{ t('assistant.conversation') }}</span><b>→</b>
-        <span class="accent">{{ selectedNewRuntime?.backend === 'acp' ? 'ACP' : 'Native' }}</span><b>→</b>
-        <span>{{ selectedNewRuntime?.name || t('assistant.nativeRuntime') }}</span>
-      </div>
+    <div class="new-agent-session" @keydown.enter="onNewSessionModalEnter">
       <label class="new-agent-field">
         <span>{{ t('assistant.agentRuntime') }}</span>
         <NSelect
@@ -9580,18 +10013,6 @@ watch(input, (newVal) => {
           :placeholder="t('assistant.chooseRuntime')"
         />
       </label>
-      <div v-if="selectedNewRuntime?.backend === 'acp'" class="new-agent-field">
-        <span>{{ t('assistant.acpPromptMode') }}</span>
-        <NSelect v-model:value="newSessionForm.acp_system_prompt_mode" :options="[
-          { label: t('assistant.acpPromptAppend'), value: 'append' },
-          { label: t('assistant.acpPromptOverride'), value: 'override', disabled: !newRuntimeOverrideSupported },
-        ]" :disabled="newRuntimeProbing" />
-        <p class="runtime-lock-note">{{ t('assistant.acpPromptModeHint') }}</p>
-        <button class="ghost" type="button" :disabled="newRuntimeProbing" @click="probeNewRuntimePromptModes">
-          {{ newRuntimeProbing ? t('assistant.toolsLoading') : t('assistant.acpPromptCheck') }}
-        </button>
-        <p v-if="newRuntimeCapabilities" class="runtime-lock-note">{{ newRuntimeOverrideSupported ? t('assistant.acpPromptSupported') : t('assistant.acpPromptUnsupported') }}</p>
-      </div>
       <div class="new-agent-field">
         <span>{{ t('assistant.workspace') }}</span>
         <div class="workspace-choices">
@@ -9609,113 +10030,24 @@ watch(input, (newVal) => {
         <code>{{ newSessionForm.project_dir || t('assistant.noProjectSelected') }}</code>
         <button class="ghost" type="button" @click="chooseAgentProjectDirectory">{{ t('assistant.chooseDirectory') }}</button>
       </div>
-      <p class="runtime-lock-note">{{ t('assistant.runtimeLockHint') }}</p>
+      <details v-if="selectedNewRuntime?.backend === 'acp'" class="new-agent-advanced">
+        <summary>{{ t('assistant.acpPromptMode') }}</summary>
+        <div class="new-agent-field">
+          <NSelect v-model:value="newSessionForm.acp_system_prompt_mode" :options="[
+            { label: t('assistant.acpPromptAppend'), value: 'append' },
+            { label: t('assistant.acpPromptOverride'), value: 'override', disabled: !newRuntimeOverrideSupported },
+          ]" :disabled="newRuntimeProbing" />
+          <p class="acp-model-hint">{{ t('assistant.acpPromptModeHint') }}</p>
+          <button class="ghost" type="button" :disabled="newRuntimeProbing" @click="probeNewRuntimePromptModes">
+            {{ newRuntimeProbing ? t('assistant.toolsLoading') : t('assistant.acpPromptCheck') }}
+          </button>
+          <p v-if="newRuntimeCapabilities" class="acp-model-hint">{{ newRuntimeOverrideSupported ? t('assistant.acpPromptSupported') : t('assistant.acpPromptUnsupported') }}</p>
+        </div>
+      </details>
     </div>
     <template #footer>
       <button class="ghost" type="button" @click="showNewSessionModal = false">{{ t('common.cancel') }}</button>
       <button class="primary" type="button" :disabled="agentRuntimesLoading || newRuntimeProbing" @click="createAgentSessionTab">{{ t('assistant.createConversation') }}</button>
-    </template>
-  </WorkbenchModal>
-
-  <WorkbenchModal
-    :open="showModelModal"
-    size="md"
-    :title="t('assistant.acpModelTitle')"
-    :close-label="t('common.close')"
-    :close-on-esc="!modelSearchQuery"
-    @close="showModelModal = false"
-  >
-    <div class="acp-model-picker" @keydown.capture="onModelPickerKeydown">
-      <label v-if="sessionModels.length" class="acp-model-search">
-        <svg viewBox="0 0 16 16" aria-hidden="true">
-          <circle cx="7" cy="7" r="4.2" />
-          <path d="m10.2 10.2 3.3 3.3" />
-        </svg>
-        <input
-          ref="modelSearchInput"
-          v-model="modelSearch"
-          type="search"
-          autofocus
-          autocomplete="off"
-          spellcheck="false"
-          :placeholder="t('assistant.acpModelSearchPlaceholder')"
-          :aria-label="t('assistant.acpModelSearchPlaceholder')"
-          @keydown="onModelSearchKeydown"
-        />
-        <button
-          v-if="modelSearch"
-          type="button"
-          class="acp-model-search-clear"
-          :title="t('common.close')"
-          :aria-label="t('assistant.acpModelSearchClear')"
-          @click="clearModelSearch"
-        >
-          ×
-        </button>
-      </label>
-      <p class="acp-model-hint">
-        {{ modelPickerKind === 'acp_model' ? t('assistant.acpModelHint') : t('assistant.modelHintNative') }}
-      </p>
-      <p v-if="modelsLoading" class="acp-model-hint" role="status">
-        {{ t('assistant.acpModelLoading') }}
-      </p>
-      <p v-else-if="modelError" class="acp-model-error">{{ modelError }}</p>
-      <div v-else-if="visibleSessionModelGroups.length" class="acp-model-groups">
-        <section
-          v-for="(group, groupIndex) in visibleSessionModelGroups"
-          :key="group.key"
-          class="acp-model-group"
-          :class="{
-            active: group.active,
-            collapsed: isModelGroupCollapsed(group.key),
-          }"
-        >
-          <button
-            type="button"
-            class="acp-model-group-toggle"
-            :aria-expanded="!isModelGroupCollapsed(group.key)"
-            :aria-controls="`acp-model-group-${groupIndex}`"
-            :title="isModelGroupCollapsed(group.key)
-              ? t('assistant.acpModelExpand', { name: group.title })
-              : t('assistant.acpModelCollapse', { name: group.title })"
-            @click="toggleModelGroup(group.key)"
-          >
-            <span class="acp-model-group-chevron" aria-hidden="true"></span>
-            <span class="acp-model-group-title">{{ group.title }}</span>
-            <span class="acp-model-group-meta">{{ t('assistant.acpModelCount', { n: group.models.length }) }}</span>
-            <span v-if="group.active" class="acp-model-current">{{ t('assistant.acpModelCurrent') }}</span>
-          </button>
-          <ul
-            v-show="!isModelGroupCollapsed(group.key)"
-            :id="`acp-model-group-${groupIndex}`"
-            class="acp-model-list"
-          >
-            <li v-for="model in group.models" :key="`${model.config_id || model.index}:${model.value}`">
-              <button
-                type="button"
-                :class="{ active: model.active }"
-                :disabled="modelsLoading"
-                @click="pickModel(model)"
-              >
-                <strong>{{ modelDisplayName(model) }}</strong>
-                <span v-if="model.active" class="acp-model-current">{{ t('assistant.acpModelCurrent') }}</span>
-              </button>
-            </li>
-          </ul>
-        </section>
-      </div>
-      <p v-else-if="sessionModelGroups.length && modelSearchQuery" class="acp-model-empty">
-        {{ t('assistant.acpModelNoMatch') }}
-      </p>
-      <p v-else class="acp-model-hint">
-        {{ modelPickerKind === 'acp_model' ? t('assistant.acpModelNone') : t('assistant.modelNoneNative') }}
-      </p>
-    </div>
-    <template #footer>
-      <button class="ghost" type="button" :disabled="modelsLoading" @click="openModelPicker(true)">
-        {{ t('assistant.acpModelRefresh') }}
-      </button>
-      <button class="ghost" type="button" @click="showModelModal = false">{{ t('common.close') }}</button>
     </template>
   </WorkbenchModal>
 
@@ -9756,9 +10088,9 @@ watch(input, (newVal) => {
             </select>
             <span>#{{ index + 1 }}</span>
             <div>
-              <button type="button" :disabled="index === 0" :title="t('assistant.contextMoveUp')" @click="moveContextEditorMessage(index, -1)">↑</button>
-              <button type="button" :disabled="index === contextEditorMessages.length - 1" :title="t('assistant.contextMoveDown')" @click="moveContextEditorMessage(index, 1)">↓</button>
-              <button type="button" :title="t('assistant.contextRemoveMessage')" @click="removeContextEditorMessage(index)">×</button>
+              <button type="button" :disabled="index === 0" :title="t('assistant.contextMoveUp')" :aria-label="t('assistant.contextMoveUp')" @click="moveContextEditorMessage(index, -1)">↑</button>
+              <button type="button" :disabled="index === contextEditorMessages.length - 1" :title="t('assistant.contextMoveDown')" :aria-label="t('assistant.contextMoveDown')" @click="moveContextEditorMessage(index, 1)">↓</button>
+              <button type="button" :title="t('assistant.contextRemoveMessage')" :aria-label="t('assistant.contextRemoveMessage')" @click="removeContextEditorMessage(index)">×</button>
             </div>
           </div>
           <textarea
@@ -9796,6 +10128,7 @@ watch(input, (newVal) => {
     :x="tabContextMenu.x"
     :y="tabContextMenu.y"
     :actions="tabContextActions"
+    :aria-label="t('assistant.conversation')"
     @close="closeTabContextMenu"
     @action="handleTabContextAction"
   />
@@ -9805,16 +10138,25 @@ watch(input, (newVal) => {
     :x="messageContextMenu.x"
     :y="messageContextMenu.y"
     :actions="messageContextActions"
+    :aria-label="t('assistant.userMessage')"
     @close="closeMessageContextMenu"
     @action="handleMessageContextAction"
   />
 </template>
 
 <style scoped>
-.assistant-context-editor {
+:global(.workbench-modal:has(.assistant-context-editor) .workbench-modal-body) {
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+}
+.assistant-context-editor {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  flex-direction: column;
   gap: 10px;
+  overflow: hidden;
 }
 .assistant-context-editor-toolbar,
 .assistant-context-editor-toolbar > div,
@@ -9851,13 +10193,17 @@ watch(input, (newVal) => {
 }
 .assistant-context-stream {
   display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
   flex-direction: column;
   gap: 12px;
-  max-height: min(62vh, 620px);
+  max-height: min(62vh, max(120px, calc(100dvh - var(--titlebar-h, 0px) - 310px)));
   overflow: auto;
-  padding: 14px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  padding: 12px 2px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
   background: var(--bg-sunken);
 }
 .assistant-context-message {
@@ -9960,9 +10306,61 @@ watch(input, (newVal) => {
   line-height: 1.5;
 }
 @media(max-width:620px){.assistant-context-message{width:100%}.assistant-context-editor-toolbar{align-items:flex-start;flex-direction:column}.assistant-context-editor-toolbar>div{flex-wrap:wrap}}
-.new-agent-session{display:flex;flex-direction:column;gap:16px}.new-agent-flow{display:flex;align-items:center;gap:8px;overflow:auto;padding:11px 12px;border:1px solid var(--border);border-radius:9px;background:var(--bg-sunken)}.new-agent-flow span{flex:none;padding:6px 9px;border:1px solid var(--border);border-radius:7px;background:var(--card-bg);font:11px/1.2 var(--mono)}.new-agent-flow span.accent{border-color:color-mix(in srgb,var(--accent) 35%,var(--border));color:var(--accent)}.new-agent-flow b{color:var(--muted-2);font-weight:400}.new-agent-field{display:flex;flex-direction:column;gap:7px;color:var(--muted);font-size:12px}.workspace-choices{display:grid;grid-template-columns:1fr 1fr;gap:9px}.workspace-choices>label{display:flex;align-items:flex-start;gap:9px;padding:12px;border:1px solid var(--border);border-radius:9px;background:var(--card-bg);cursor:pointer}.workspace-choices>label.active{border-color:var(--accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 12%,transparent)}.workspace-choices input{margin-top:2px;accent-color:var(--accent)}.workspace-choices span{display:flex;flex-direction:column;gap:4px}.workspace-choices strong{color:var(--fg-strong);font-size:12px}.workspace-choices small{color:var(--muted-2);font-size:11px;line-height:1.4}.project-picker{display:flex;align-items:center;gap:8px}.project-picker code{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:9px 10px;border:1px solid var(--border);border-radius:8px;background:var(--input-bg);font:11px/1.2 var(--mono)}.runtime-lock-note{margin:0;padding:10px 12px;border-left:2px solid var(--accent);background:var(--accent-soft);color:var(--muted);font-size:11px;line-height:1.5}
+.new-agent-session{display:flex;flex-direction:column;gap:14px}.new-agent-field{display:flex;flex-direction:column;gap:7px;color:var(--muted);font-size:12px}.workspace-choices{display:grid;grid-template-columns:1fr 1fr;gap:8px}.workspace-choices>label{display:flex;align-items:flex-start;gap:8px;padding:10px 11px;border:1px solid var(--border);border-radius:10px;background:var(--card-bg);cursor:pointer;transition:border-color .14s,background .14s}.workspace-choices>label:hover{border-color:color-mix(in srgb,var(--accent) 35%,var(--border))}.workspace-choices>label.active{border-color:var(--accent);background:color-mix(in srgb,var(--accent) 7%,var(--card-bg))}.workspace-choices input{margin-top:2px;accent-color:var(--accent)}.workspace-choices span{display:flex;flex-direction:column;gap:3px}.workspace-choices strong{color:var(--fg-strong);font-size:12px}.workspace-choices small{color:var(--muted-2);font-size:11px;line-height:1.35}.project-picker{display:flex;align-items:center;gap:8px}.project-picker code{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--input-bg);font:11px/1.2 var(--mono)}.new-agent-advanced{border-top:1px solid var(--border);padding-top:10px}.new-agent-advanced summary{color:var(--muted);font-size:12px;font-weight:600;cursor:pointer;user-select:none;margin-bottom:8px;list-style:none}.new-agent-advanced summary::-webkit-details-marker{display:none}.new-agent-advanced summary::before{content:'▸ ';color:var(--muted-2)}.new-agent-advanced[open] summary::before{content:'▾ '}
 @media(max-width:620px){.workspace-choices{grid-template-columns:1fr}.project-picker{align-items:stretch;flex-direction:column}.project-picker button{width:100%}}
-.acp-model-picker { display: flex; flex-direction: column; gap: 12px; }
+.new-agent-field > .ghost { align-self: flex-start; }
+.acp-model-picker { display: flex; flex: 1 1 auto; min-height: 0; flex-direction: column; gap: 8px; overflow: hidden; }
+.model-popover-search-row {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 8px 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+.model-popover-search-row .acp-model-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+}
+.model-popover-title {
+  flex: 1 1 auto;
+  padding: 0 2px;
+  color: var(--fg-strong);
+  font-size: 12.5px;
+  font-weight: 700;
+}
+.model-popover-refresh {
+  display: inline-flex;
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.model-popover-refresh:hover:not(:disabled) {
+  background: var(--panel-hover);
+  color: var(--fg-strong);
+}
+.model-popover-refresh:disabled { opacity: .45; cursor: not-allowed; }
+.model-popover-body {
+  padding: 4px 6px 6px;
+}
+.model-popover-body .acp-model-hint,
+.model-popover-body .acp-model-empty {
+  padding: 16px 10px;
+  text-align: center;
+}
+.model-popover-body .acp-model-groups {
+  max-height: none;
+  gap: 2px;
+}
 .acp-model-search {
   display: flex;
   align-items: center;
@@ -9992,10 +10390,17 @@ watch(input, (newVal) => {
   padding: 0;
   border: 0;
   outline: 0;
+  box-shadow: none;
   background: transparent;
   color: var(--fg);
   font: inherit;
   font-size: 13px;
+}
+.acp-model-search input:focus,
+.acp-model-search input:focus-visible {
+  border: 0;
+  outline: 0;
+  box-shadow: none;
 }
 .acp-model-search input::placeholder { color: var(--muted-2); }
 .acp-model-search input::-webkit-search-cancel-button { display: none; }
@@ -10034,33 +10439,43 @@ watch(input, (newVal) => {
 }
 .acp-model-groups {
   display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
   flex-direction: column;
-  gap: 8px;
-  max-height: 420px;
+  gap: 6px;
+  max-height: min(420px, max(120px, calc(100dvh - var(--titlebar-h, 0px) - 290px)));
   overflow: auto;
 }
 .acp-model-group {
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg-sunken, var(--panel-2));
+  padding-bottom: 4px;
+  border: 0;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+  border-radius: 0;
+  background: transparent;
 }
-.acp-model-group.active {
-  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+.acp-model-group:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+.acp-model-group.active .acp-model-group-title {
+  color: var(--accent);
 }
 .acp-model-group-toggle {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   width: 100%;
-  padding: 9px 11px;
+  padding: 6px 8px;
   border: 0;
+  border-radius: 7px;
   background: transparent;
-  color: var(--fg);
+  color: var(--muted);
   text-align: left;
   cursor: pointer;
 }
 .acp-model-group-toggle:hover {
-  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  background: var(--panel-hover);
+  color: var(--fg);
 }
 .acp-model-group-toggle:focus-visible {
   outline: 2px solid var(--accent);
@@ -10068,10 +10483,10 @@ watch(input, (newVal) => {
 }
 .acp-model-group-chevron {
   flex: none;
-  width: 8px;
-  height: 8px;
-  border-right: 1.5px solid var(--muted);
-  border-bottom: 1.5px solid var(--muted);
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid var(--muted-2);
+  border-bottom: 1.5px solid var(--muted-2);
   transform: rotate(45deg);
   transition: transform .16s ease;
 }
@@ -10081,43 +10496,46 @@ watch(input, (newVal) => {
 .acp-model-group-title {
   min-width: 0;
   flex: 1;
-  color: var(--fg-strong);
-  font-size: 12px;
-  font-weight: 600;
-  line-height: 1.35;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.3;
   overflow-wrap: anywhere;
 }
 .acp-model-group-meta {
   flex: none;
   color: var(--muted-2);
-  font-size: 10px;
+  font-size: 10.5px;
 }
 .acp-model-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 2px;
   margin: 0;
-  padding: 0 8px 8px;
+  padding: 2px 2px 4px;
   list-style: none;
 }
 .acp-model-list button {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
   width: 100%;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
+  padding: 7px 9px;
+  border: 0;
   border-radius: 8px;
-  background: var(--card-bg);
+  background: transparent;
   color: var(--fg);
   text-align: left;
   cursor: pointer;
 }
-.acp-model-list button:hover:not(:disabled) { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
+.acp-model-list button:hover:not(:disabled) {
+  background: var(--panel-hover);
+}
 .acp-model-list button:disabled { opacity: .6; cursor: default; }
 .acp-model-list button.active {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 .acp-model-list strong {
   min-width: 0;
@@ -10137,7 +10555,7 @@ watch(input, (newVal) => {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  margin: 0 12px 8px;
+  margin: 8px 12px 0;
   padding: 8px 12px;
   border-radius: 10px;
   border: 1px solid color-mix(in srgb, var(--warning, #e6a23c) 45%, var(--border));
@@ -10152,7 +10570,7 @@ watch(input, (newVal) => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin: 0 12px 8px;
+  margin: 8px 12px 0;
   padding: 8px 12px;
   border-radius: 10px;
   border: 1px solid color-mix(in srgb, var(--warning, #e6a23c) 40%, var(--border));
@@ -10174,7 +10592,7 @@ watch(input, (newVal) => {
   border-radius: 20px;
   display: flex; flex-direction: column;
   container-type: inline-size;
-  z-index: 50;
+  z-index: calc(var(--z-assistant) + 10);
   box-shadow: var(--shadow-md);
   overflow: visible;
 }
@@ -10201,7 +10619,7 @@ watch(input, (newVal) => {
   border-left: 1px solid var(--border);
   box-shadow: none;
   overflow: visible;
-  z-index: 40;
+  z-index: var(--z-assistant);
 }
 .assistant-panel.docked .assistant-resize-handle.west {
   top: 0;
@@ -10273,17 +10691,26 @@ watch(input, (newVal) => {
   align-self: center;
   justify-content: flex-start;
 }
-.assistant-panel.maximized .load-earlier,
 .assistant-panel.maximized .subagent-dock,
 .assistant-panel.maximized .pending-batch-bar {
   max-width: 920px;
   width: 100%;
   margin-inline: auto;
 }
-.assistant-panel.maximized .assistant-foot > * {
+.assistant-panel.maximized .assistant-foot > *:not(.tools-popover) {
   max-width: 920px;
   width: 100%;
   margin-inline: auto;
+}
+.assistant-panel.maximized .tools-popover,
+.assistant-panel.maximized .thinking-popover {
+  left: max(12px, calc((100% - 920px) / 2));
+  right: auto;
+}
+.assistant-panel.maximized .usage-popover,
+.assistant-panel.maximized .model-popover {
+  left: auto;
+  right: max(12px, calc((100% - 920px) / 2));
 }
 .assistant-resize-handle {
   position: absolute;
@@ -10459,12 +10886,8 @@ watch(input, (newVal) => {
   font-size: 11px;
   padding: 2px 8px;
   border-radius: 999px;
-  background: rgba(74, 158, 255, 0.12);
-  color: var(--text-muted, #64748b);
-}
-.assistant-reverse-job-btn {
-  font-size: 11px;
-  padding: 2px 8px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--muted);
 }
 .assistant-title-logo {
   width: 21px;
@@ -10501,9 +10924,12 @@ watch(input, (newVal) => {
   flex: 0 1 auto;
   align-items: center;
   gap: 4px;
+  padding-right: 16px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%);
+          mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent 100%);
 }
 .assistant-head-tools::-webkit-scrollbar {
   display: none;
@@ -10538,7 +10964,7 @@ watch(input, (newVal) => {
   height: 7px;
   flex: 0 0 7px;
   border-radius: 50%;
-  background: var(--accent-2, #4f8cff);
+  background: var(--accent);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent);
   animation: assistant-status-pulse 1.2s ease-in-out infinite;
 }
@@ -10548,25 +10974,25 @@ watch(input, (newVal) => {
   gap: 5px;
   height: 24px;
   padding: 0 8px;
-  border: 1px solid color-mix(in srgb, var(--ok, #22c55e) 32%, var(--border));
+  border: 1px solid color-mix(in srgb, var(--ok) 32%, var(--border));
   border-radius: 999px;
-  background: color-mix(in srgb, var(--ok, #22c55e) 10%, transparent);
-  color: var(--ink);
+  background: color-mix(in srgb, var(--ok) 10%, transparent);
+  color: var(--fg-strong);
   font-size: 11px;
   white-space: nowrap;
   cursor: pointer;
   transition: background 0.15s ease, border-color 0.15s ease;
 }
 .assistant-proxy-pill:hover {
-  background: color-mix(in srgb, var(--ok, #22c55e) 18%, transparent);
-  border-color: color-mix(in srgb, var(--ok, #22c55e) 55%, var(--border));
+  background: color-mix(in srgb, var(--ok) 18%, transparent);
+  border-color: color-mix(in srgb, var(--ok) 55%, var(--border));
 }
 .assistant-proxy-dot {
   width: 6px;
   height: 6px;
   flex: 0 0 6px;
   border-radius: 50%;
-  background: var(--ok, #22c55e);
+  background: var(--ok);
 }
 
 /* ── Tab bar ──────────────────────────────────────────────────────────── */
@@ -10629,20 +11055,20 @@ watch(input, (newVal) => {
   width: 6px; height: 6px;
   border-radius: 50%;
   flex: 0 0 auto;
-  background: var(--muted-2, #9ca3af);
+  background: var(--muted-2);
 }
 .assistant-tab-dot-running {
-  background: #3b82f6;
+  background: var(--accent);
   animation: assistant-tab-pulse 1.4s ease-in-out infinite;
 }
 .assistant-tab-dot-awaiting {
-  background: #f59e0b;
+  background: var(--warn);
 }
 .assistant-tab-dot-error {
-  background: #ef4444;
+  background: var(--err);
 }
 .assistant-tab-dot-unread {
-  background: #10b981;
+  background: var(--ok);
 }
 .assistant-tab-badge {
   display: inline-flex;
@@ -10652,9 +11078,9 @@ watch(input, (newVal) => {
   height: 16px;
   padding: 0 5px;
   border-radius: 8px;
-  background: var(--accent);
-  color: white;
-  font-size: 9.5px;
+  background: var(--accent-2);
+  color: #fff;
+  font-size: 10.5px;
   font-weight: 700;
   flex: 0 0 auto;
 }
@@ -10675,8 +11101,8 @@ watch(input, (newVal) => {
   opacity: 0.55;
 }
 .assistant-tab-close:hover {
-  background: color-mix(in srgb, #ef4444 22%, transparent);
-  color: #ef4444;
+  background: color-mix(in srgb, var(--err) 22%, transparent);
+  color: var(--err);
   opacity: 1;
   transform: none;
 }
@@ -10708,87 +11134,6 @@ watch(input, (newVal) => {
 @keyframes assistant-tab-pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
-}
-.tool-toggle {
-  height: 26px;
-  padding: 0 8px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--panel-2);
-  color: var(--muted);
-  cursor: pointer;
-  font-size: 10.5px;
-  white-space: nowrap;
-}
-.tool-toggle.active {
-  color: var(--accent);
-  background: var(--accent-soft);
-  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
-}
-.tool-toggle:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-.assistant-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 5px 0 8px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--panel-2);
-  color: var(--muted);
-  cursor: pointer;
-  font-size: 10.5px;
-  white-space: nowrap;
-  transition: color 0.15s, border-color 0.15s, background 0.15s;
-}
-.assistant-switch.on {
-  color: var(--fg-strong, var(--fg));
-  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
-  background: color-mix(in srgb, var(--accent) 8%, var(--panel-2));
-}
-.assistant-switch-ok.on {
-  color: var(--ok, #32c878);
-  border-color: color-mix(in srgb, var(--ok, #32c878) 42%, transparent);
-  background: color-mix(in srgb, var(--ok, #32c878) 12%, var(--panel-2));
-}
-.assistant-switch:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-.assistant-switch-label {
-  line-height: 1;
-}
-.assistant-switch-track {
-  position: relative;
-  width: 28px;
-  height: 16px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--fg) 16%, transparent);
-  flex-shrink: 0;
-  transition: background 0.15s;
-}
-.assistant-switch.on .assistant-switch-track {
-  background: var(--accent);
-}
-.assistant-switch-ok.on .assistant-switch-track {
-  background: var(--ok, #32c878);
-}
-.assistant-switch-thumb {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
-  transition: left 0.15s ease;
-}
-.assistant-switch.on .assistant-switch-thumb {
-  left: 14px;
 }
 .icon-btn {
   width: 26px; height: 24px;
@@ -10843,9 +11188,9 @@ watch(input, (newVal) => {
   height: 14px;
   padding: 0 3px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--accent) 88%, #0ea5e9);
-  color: #ffffff;
-  font-size: 9px;
+  background: var(--accent-2);
+  color: #fff;
+  font-size: 10.5px;
   font-weight: 700;
   line-height: 14px;
   text-align: center;
@@ -10925,7 +11270,7 @@ watch(input, (newVal) => {
 }
 .voice-cap-cancel .assistant-icon { background: var(--danger, #e74c3c); }
 .voice-cap-finish {
-  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  background: var(--accent-2);
   border: none;
   color: #fff;
   box-shadow: 0 1px 3px rgba(0,0,0,0.18);
@@ -11046,7 +11391,7 @@ watch(input, (newVal) => {
   line-height: 1;
   color: var(--fg);
   background: var(--panel-2);
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+  box-shadow: 0 1px 0 var(--border) inset;
   transition: filter 120ms ease, transform 80ms ease;
   flex-shrink: 0;
 }
@@ -11054,9 +11399,9 @@ watch(input, (newVal) => {
 .voice-bubble-draft {
   color: #fff;
   border: none;
-  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  background: var(--accent-2);
   border-bottom-right-radius: 5px;
-  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.08) inset;
+  box-shadow: 0 1px 0 var(--border) inset;
 }
 .msg.user .voice-bubble::after,
 .voice-bubble-draft::after {
@@ -11165,10 +11510,6 @@ watch(input, (newVal) => {
   -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='3.5' r='2.25' fill='black'/%3E%3Ccircle cx='4' cy='12' r='2' fill='black'/%3E%3Ccircle cx='12' cy='12' r='2' fill='black'/%3E%3Cpath d='M8 5.75v2.1M4 9.9V8h8v1.9' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
           mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='3.5' r='2.25' fill='black'/%3E%3Ccircle cx='4' cy='12' r='2' fill='black'/%3E%3Ccircle cx='12' cy='12' r='2' fill='black'/%3E%3Cpath d='M8 5.75v2.1M4 9.9V8h8v1.9' fill='none' stroke='black' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
-.icon-eye {
-  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' fill-rule='evenodd' d='M8 2.5c-3.15 0-5.85 2.05-7.15 5.1a1 1 0 0 0 0 .8C2.15 11.45 4.85 13.5 8 13.5s5.85-2.05 7.15-5.1a1 1 0 0 0 0-.8C13.85 4.55 11.15 2.5 8 2.5zm0 9.5c-2.35 0-4.45-1.48-5.62-4C3.55 5.48 5.65 4 8 4s4.45 1.48 5.62 4C12.45 10.52 10.35 12 8 12zm0-6.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z'/%3E%3C/svg%3E");
-          mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' fill-rule='evenodd' d='M8 2.5c-3.15 0-5.85 2.05-7.15 5.1a1 1 0 0 0 0 .8C2.15 11.45 4.85 13.5 8 13.5s5.85-2.05 7.15-5.1a1 1 0 0 0 0-.8C13.85 4.55 11.15 2.5 8 2.5zm0 9.5c-2.35 0-4.45-1.48-5.62-4C3.55 5.48 5.65 4 8 4s4.45 1.48 5.62 4C12.45 10.52 10.35 12 8 12zm0-6.5a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z'/%3E%3C/svg%3E");
-}
 .icon-pause {
   -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='3' y='2' width='4' height='12' rx='1' fill='black'/%3E%3Crect x='9' y='2' width='4' height='12' rx='1' fill='black'/%3E%3C/svg%3E");
           mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='3' y='2' width='4' height='12' rx='1' fill='black'/%3E%3Crect x='9' y='2' width='4' height='12' rx='1' fill='black'/%3E%3C/svg%3E");
@@ -11205,69 +11546,134 @@ watch(input, (newVal) => {
 
 .tools-popover {
   position: absolute;
-  bottom: 86px; left: 12px;
-  width: min(420px, calc(100% - 24px));
-  max-height: min(520px, calc(100% - 110px));
+  bottom: calc(100% + 8px); left: 12px;
+  width: min(360px, calc(100% - 24px));
+  max-height: min(460px, max(160px, calc(var(--panel-h, 640px) - var(--composer-h, 160px) - 88px)));
   z-index: 6;
   display: flex; flex-direction: column;
-  background: var(--card-bg);
-  border: 1px solid var(--border);
-  border-radius: 16px;
+  background: var(--popover-bg);
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 12px;
   box-shadow: var(--shadow-md);
   overflow: hidden;
 }
 .tools-popover-head {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  padding: 11px 12px;
+  flex: 0 0 auto;
+  padding: 9px 12px;
   color: var(--fg-strong);
   border-bottom: 1px solid var(--border);
-  background: var(--chrome);
+  background: transparent;
 }
 .tools-popover-head span {
-  display: block;
-  font-size: 13px;
-  font-weight: 750;
+  font-size: 12.5px;
+  font-weight: 700;
 }
-.tools-popover-head small {
-  display: block;
-  margin-top: 2px;
-  color: var(--muted-2);
-  font-size: 10px;
-}
-.tools-popover-actions {
+.popover-title-inline {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
+}
+.popover-count {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--muted-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+.popover-check {
   flex: 0 0 auto;
+  color: var(--accent);
+}
+.tools-filter-row {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 4px;
+  padding: 6px 8px;
+}
+.tools-filter-btn {
+  padding: 3px 9px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.tools-filter-btn:hover { color: var(--fg); background: var(--panel-hover); }
+.tools-filter-btn.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
 }
 .thinking-popover,
-.usage-popover {
+.usage-popover,
+.model-popover {
   top: auto;
-  bottom: 86px;
-  max-height: min(380px, calc(100% - 110px));
+  bottom: calc(100% + 8px);
 }
 .thinking-popover {
   left: 12px;
   right: auto;
-  width: min(440px, calc(100% - 24px));
+  width: min(210px, calc(100% - 24px));
+  max-height: min(380px, max(160px, calc(var(--panel-h, 640px) - var(--composer-h, 160px) - 88px)));
 }
+.thinking-current-label {
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.thinking-menu-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  overflow-y: auto;
+}
+.thinking-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.thinking-menu-item:hover:not(:disabled) {
+  background: var(--panel-hover);
+}
+.thinking-menu-item.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.thinking-menu-item:disabled { opacity: 0.45; cursor: not-allowed; }
 .usage-popover {
   left: auto;
   right: 12px;
-  width: min(340px, calc(100% - 24px));
-  max-height: min(460px, calc(100% - 110px));
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  border-color: color-mix(in srgb, var(--fg) 15%, transparent);
-  border-radius: 12px;
-  background: var(--card-bg);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, .28);
+  width: min(320px, calc(100% - 24px));
+  max-height: min(440px, max(160px, calc(var(--panel-h, 640px) - var(--composer-h, 160px) - 88px)));
+}
+.model-popover {
+  left: auto;
+  right: 12px;
+  width: min(320px, calc(100% - 24px));
+  max-height: min(400px, max(160px, calc(var(--panel-h, 640px) - var(--composer-h, 160px) - 88px)));
 }
 .usage-popover-head {
   flex: 0 0 auto;
-  padding: 10px 12px;
-  background: color-mix(in srgb, var(--panel-2) 72%, var(--card-bg));
+  padding: 9px 12px;
+  background: transparent;
 }
 .usage-popover-close {
   display: inline-flex;
@@ -11297,6 +11703,7 @@ watch(input, (newVal) => {
   flex-direction: column;
   gap: 14px;
   padding: 14px 16px 16px;
+  overflow-y: auto;
 }
 .thinking-slider {
   -webkit-appearance: none;
@@ -11351,7 +11758,7 @@ watch(input, (newVal) => {
   border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
 }
 .thinking-step.active {
-  color: var(--accent-2, var(--accent));
+  color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 42%, transparent);
   background: var(--accent-soft);
   font-weight: 650;
@@ -11404,23 +11811,70 @@ watch(input, (newVal) => {
   cursor: not-allowed;
 }
 .tools-empty { padding: 18px; color: var(--muted); font-size: 12px; text-align: center; }
-.tools-list { overflow-y: auto; padding: 8px; }
+.tools-list { overflow-y: auto; padding: 6px; }
 .tool-item {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px;
-  border: 1px solid transparent;
-  border-radius: 12px;
+  border-radius: 9px;
+  padding: 5px 7px;
 }
-.tool-item:hover {
+.tool-item:hover,
+.tool-item.expanded {
   background: var(--panel-2);
-  border-color: var(--border);
 }
+.tool-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tool-main-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  padding: 2px 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.tool-main-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.tool-chevron {
+  margin-left: auto;
+  color: var(--muted-2);
+  font-size: 10px;
+  opacity: 0;
+  transition: opacity .12s ease;
+}
+.tool-item:hover .tool-chevron,
+.tool-item.expanded .tool-chevron,
+.tool-main-toggle:focus-visible .tool-chevron {
+  opacity: 1;
+}
+.tools-auto-approve-note {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  color: var(--warn);
+  font-size: 11px;
+  line-height: 1.4;
+}
+.tool-risk-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: var(--muted-2);
+}
+.tool-risk-dot.risk-high,
+.tool-risk-dot.risk-medium-high { background: var(--err); }
+.tool-risk-dot.risk-medium,
+.tool-risk-dot.risk-medium-low { background: var(--warn); }
 .tool-title {
-  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
-  margin-bottom: 5px;
+  display: flex; align-items: center; gap: 6px; flex-wrap: nowrap;
+  min-width: 0;
 }
 .tool-main {
   min-width: 0;
@@ -11428,22 +11882,37 @@ watch(input, (newVal) => {
 }
 .tool-switch {
   flex: 0 0 auto;
-  margin-top: 2px;
+  height: 24px;
+  padding: 0 9px;
 }
 .tool-title code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--fg-strong);
   font-size: 12px;
 }
+.tool-detail {
+  margin-top: 6px;
+  padding-left: 14px;
+}
 .tool-desc {
   color: var(--muted);
-  font-size: 12px;
+  font-size: 11.5px;
   line-height: 1.45;
 }
 .tool-params {
-  margin-top: 5px;
+  margin-top: 4px;
   color: var(--muted-2);
-  font-size: 10px;
+  font-size: 11px;
   word-break: break-word;
+}
+.tool-noconfirm-label {
+  flex-shrink: 0;
+  color: var(--muted-2);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: help;
 }
 .risk-pill {
   padding: 2px 7px;
@@ -11489,43 +11958,34 @@ watch(input, (newVal) => {
 
 .session-popover {
   position: absolute;
-  top: 58px; right: 12px;
-  width: min(320px, calc(100% - 24px));
-  max-height: min(420px, calc(100% - 86px));
+  top: calc(var(--head-h, 82px) + 4px); right: 12px;
+  width: min(300px, calc(100% - 24px));
+  max-height: min(400px, max(160px, calc(var(--panel-h, 640px) - var(--head-h, 82px) - 24px)));
   z-index: 5;
   display: flex; flex-direction: column;
-  background: var(--card-bg);
-  border: 1px solid var(--border);
-  border-radius: 14px;
+  background: var(--popover-bg);
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 12px;
   box-shadow: var(--shadow-md);
   overflow: hidden;
 }
-.session-popover-head {
-  display: flex; align-items: center; justify-content: space-between;
-  gap: 8px;
-  padding: 10px 12px;
-  color: var(--fg-strong);
-  font-size: 13px; font-weight: 700;
-  border-bottom: 1px solid var(--border);
-  background: var(--chrome);
-}
-.session-popover-head .ghost { padding: 3px 8px; font-size: 12px; }
-.session-popover-actions { display: flex; align-items: center; gap: 4px; flex-wrap: nowrap; justify-content: flex-end; }
-.session-popover-actions .ghost.danger { color: var(--danger, #c0392b); }
-.session-popover-actions .ghost.danger:disabled { opacity: 0.45; cursor: not-allowed; }
 .session-filter-wrap {
-  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 8px 8px 10px;
   border-bottom: 1px solid var(--border);
 }
 .session-filter {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   box-sizing: border-box;
   height: 28px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--input-bg);
   color: var(--fg);
-  padding: 0 10px;
+  padding: 0 9px;
   font: inherit;
   font-size: 12px;
   outline: none;
@@ -11533,57 +11993,64 @@ watch(input, (newVal) => {
 .session-filter::placeholder { color: var(--muted-2); }
 .session-filter:focus {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
 }
-.session-empty { padding: 22px 16px; color: var(--muted); font-size: 12px; text-align: center; }
+.session-new-btn {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.session-new-btn:hover { background: var(--accent-soft); }
+.session-empty { padding: 20px 14px; color: var(--muted); font-size: 12px; text-align: center; }
 .session-list { overflow-y: auto; padding: 6px; }
 .session-manage-all {
   display: flex;
   width: 100%;
-  min-height: 38px;
+  min-height: 34px;
   align-items: center;
   justify-content: space-between;
   padding: 0 12px;
   border: 0;
   border-top: 1px solid var(--border);
-  background: var(--panel-2);
-  color: var(--accent);
+  background: transparent;
+  color: var(--muted);
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
 }
-.session-manage-all:hover { background: var(--panel-hover); }
+.session-manage-all:hover { color: var(--fg-strong); background: var(--panel-hover); }
 .session-manage-all:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 .session-item {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
   gap: 8px;
-  padding: 9px 8px 9px 10px; border-radius: 10px;
-  cursor: pointer; color: var(--muted);
-  border: 1px solid transparent;
-  margin-bottom: 2px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  cursor: pointer;
+  color: var(--muted);
+  margin-bottom: 1px;
 }
-.session-item.editing,
-.session-item:has(.session-edit) {
-  grid-template-columns: 1fr;
-  cursor: default;
-  background: var(--panel-2);
-  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
-}
-.session-item.active:not(.editing) {
-  background: var(--accent-soft); color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 24%, transparent);
-}
-.session-item:hover:not(.editing) { color: var(--fg); background: var(--panel-2); }
-.session-item.active:hover:not(.editing) {
+.session-item.active {
   background: var(--accent-soft);
   color: var(--accent);
 }
-.session-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.session-item:hover:not(.active) {
+  color: var(--fg);
+  background: var(--panel-hover);
+}
+.session-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1px; }
 .session-name {
   display: block;
   min-width: 0;
@@ -11595,77 +12062,7 @@ watch(input, (newVal) => {
   color: var(--fg);
 }
 .session-item.active .session-name { color: var(--accent); }
-.session-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; color: var(--muted-2); }
-.session-note {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11px;
-  color: var(--muted);
-}
-.session-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: 0 0 auto;
-  opacity: 0;
-  transition: opacity .12s ease;
-}
-.session-item:hover .session-actions,
-.session-item.active .session-actions,
-.session-item:focus-within .session-actions { opacity: 1; }
-@media (hover: none) {
-  .session-actions { opacity: .85; }
-}
-.session-edit-btn {
-  background: none;
-  border: none;
-  color: var(--muted);
-  cursor: pointer;
-  font-size: 11px;
-  padding: 3px 6px;
-  line-height: 1.2;
-  border-radius: 6px;
-}
-.session-edit-btn:hover {
-  color: var(--fg);
-  background: color-mix(in srgb, var(--fg) 8%, transparent);
-}
-.session-del { background: none; border: none; color: var(--muted-2); cursor: pointer; font-size: 15px; padding: 2px 6px; line-height:1; border-radius: 6px; }
-.session-del:hover { color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); }
-.session-edit {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-.session-edit-input,
-.session-edit-note {
-  width: 100%;
-  box-sizing: border-box;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--input-bg);
-  color: var(--fg);
-  padding: 6px 8px;
-  font: inherit;
-  font-size: 12px;
-  outline: none;
-}
-.session-edit-note {
-  resize: vertical;
-  min-height: 56px;
-}
-.session-edit-input:focus,
-.session-edit-note:focus {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
-}
-.session-edit-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 6px;
-}
+.session-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--muted-2); }
 
 .assistant-body-wrap {
   position: relative;
@@ -11700,12 +12097,11 @@ watch(input, (newVal) => {
   padding: 0 12px;
   border-radius: 999px;
   border: 1px solid var(--border-strong);
-  background: color-mix(in srgb, var(--panel-2) 92%, transparent);
-  backdrop-filter: blur(8px);
+  background: var(--popover-bg);
   color: var(--fg);
   font-size: 12px;
   font-weight: 600;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24);
+  box-shadow: var(--shadow-md);
   cursor: pointer;
   transition: transform 140ms ease, border-color 140ms ease, background 140ms ease;
 }
@@ -11715,8 +12111,8 @@ watch(input, (newVal) => {
   color: var(--fg-strong);
 }
 .jump-to-latest-pill.has-unseen {
-  border-color: color-mix(in srgb, var(--accent) 65%, var(--border));
-  background: color-mix(in srgb, var(--accent) 18%, var(--panel-2));
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  background: color-mix(in srgb, var(--accent) 16%, var(--popover-bg));
   color: var(--accent);
 }
 .jump-pill-arrow {
@@ -11725,9 +12121,10 @@ watch(input, (newVal) => {
 }
 .preview-selection-chip {
   display: inline-flex;
+  flex-wrap: wrap;
   align-self: flex-start;
   align-items: center;
-  gap: 8px;
+  gap: 4px 8px;
   max-width: 100%;
   padding: 4px 6px 4px 10px;
   border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
@@ -11735,7 +12132,7 @@ watch(input, (newVal) => {
   background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 .preview-selection-label {
-  flex: 0 1 auto;
+  flex: 1 1 auto;
   min-width: 0;
   max-width: min(420px, 100%);
   color: var(--fg);
@@ -11744,38 +12141,46 @@ watch(input, (newVal) => {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.workbench-reference-details {
+  flex: 1 0 100%;
+  order: 3;
+  min-width: 0;
+  padding-top: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--accent) 18%, var(--border));
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.workbench-reference-details summary {
+  cursor: pointer;
+  color: var(--fg);
+  user-select: none;
+}
+.workbench-reference-details span {
+  display: block;
+  max-height: 120px;
+  overflow: auto;
+  margin-top: 3px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
 .preview-selection-close {
   flex: 0 0 auto;
+  order: 2;
   padding: 0 6px;
   font-size: 14px;
   line-height: 1;
-}
-.load-earlier {
-  display: flex;
-  justify-content: center;
-  gap: 8px;
-  padding: 4px 0 8px;
-  border-bottom: 1px dashed color-mix(in srgb, var(--border) 70%, transparent);
-}
-.load-earlier.load-later {
-  padding: 8px 0 4px;
-  border-bottom: 0;
-  border-top: 1px dashed color-mix(in srgb, var(--border) 70%, transparent);
-}
-.load-earlier .ghost.tiny {
-  font-size: 11px;
-  opacity: 0.75;
-}
-.load-earlier .ghost.tiny:hover {
-  opacity: 1;
 }
 .pending-batch-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px 12px;
+  margin: 8px 12px 0;
   padding: 10px 14px;
-  border-top: 1px solid var(--border);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  border-radius: 10px;
   background: var(--accent-soft, rgba(96, 165, 250, 0.12));
   font-size: 12px;
 }
@@ -11794,9 +12199,9 @@ watch(input, (newVal) => {
   color: var(--err);
 }
 .pending-batch-bar-actions .primary {
-  background: var(--accent);
+  background: var(--accent-2);
   color: #fff;
-  border-color: var(--accent);
+  border-color: var(--accent-2);
 }
 .pending-batch-bar-actions .primary:disabled {
   opacity: 0.4;
@@ -11910,7 +12315,7 @@ button.composer-control:focus-visible {
 .composer-control.active {
   border-color: color-mix(in srgb, var(--accent) 28%, transparent);
   background: var(--accent-soft);
-  color: var(--accent-2, var(--accent));
+  color: var(--accent);
 }
 .composer-control.caution.active {
   border-color: color-mix(in srgb, var(--warning, #d99100) 34%, transparent);
@@ -11978,14 +12383,13 @@ button.composer-control:focus-visible {
   height: 14px;
   padding: 0 3px;
   border-radius: 7px;
-  background: var(--accent);
+  background: var(--accent-2);
   color: #fff;
-  font-size: 8.5px;
+  font-size: 9.5px;
   font-weight: 700;
   line-height: 14px;
   text-align: center;
 }
-.assistant-input-tools,
 .assistant-input-actions {
   display: inline-flex;
   align-items: center;
@@ -11993,9 +12397,17 @@ button.composer-control:focus-visible {
   flex: 0 0 auto;
 }
 @container (max-width: 520px) {
+  .assistant-input-toolbar {
+    gap: 5px;
+    min-height: 30px;
+  }
+  .assistant-composer-controls {
+    gap: 2px;
+  }
   .assistant-composer-controls .composer-control:not(.composer-model-btn) {
-    width: 30px;
-    max-width: 30px;
+    width: 28px;
+    max-width: 28px;
+    height: 28px;
     padding: 0;
   }
   .assistant-composer-controls .composer-control-label {
@@ -12005,8 +12417,9 @@ button.composer-control:focus-visible {
     display: none;
   }
   .assistant-composer-controls .composer-model-btn {
-    max-width: 148px;
-    padding: 0 7px;
+    max-width: 120px;
+    height: 28px;
+    padding: 0 6px;
   }
   .assistant-composer-controls button.composer-control.active::after {
     content: "";
@@ -12022,22 +12435,9 @@ button.composer-control:focus-visible {
     display: none;
   }
   .assistant-composer-controls .composer-control.composer-context {
-    width: 28px;
-    max-width: 28px;
+    width: 26px;
+    max-width: 26px;
   }
-}
-.assistant-active-agents {
-  display: flex;
-  min-width: 0;
-  flex: 1 1 auto;
-  align-items: center;
-  gap: 5px;
-  overflow-x: auto;
-  padding: 2px 1px;
-  scrollbar-width: none;
-}
-.assistant-active-agents::-webkit-scrollbar {
-  display: none;
 }
 .assistant-active-agent {
   display: inline-flex;
@@ -12121,7 +12521,7 @@ button.composer-control:focus-visible {
   border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
   background: color-mix(in srgb, var(--accent) 12%, var(--input-bg));
   color: var(--fg-strong);
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 12px;
   line-height: 1.35;
   overflow: hidden;
@@ -12221,7 +12621,7 @@ button.composer-control:focus-visible {
   border-left: 1px solid var(--border);
   border-radius: 0;
   background: color-mix(in srgb, var(--accent) 14%, transparent);
-  color: var(--accent-2, var(--accent));
+  color: var(--accent);
   cursor: pointer;
   white-space: nowrap;
 }
@@ -12279,12 +12679,15 @@ button.composer-control:focus-visible {
   height: 12px;
   padding: 0 2px;
   border-radius: 999px;
-  background: var(--warning, #d99100);
-  color: #111;
+  background: var(--warn);
+  color: #fff;
   font-size: 9px;
   font-weight: 800;
   line-height: 12px;
   text-align: center;
+}
+:global(:root[data-theme="dark"]) .composer-capability-badge {
+  color: #111;
 }
 .attach-btn.is-capability-unsupported .composer-capability-badge {
   background: var(--danger, #e05252);
@@ -12369,10 +12772,23 @@ button.composer-control:focus-visible {
 .attach-chip-clickable {
   cursor: pointer;
 }
-.attach-chip-clickable:hover,
-.attach-chip-clickable:focus-visible {
+.attach-chip-edit-btn {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  border-radius: inherit;
+}
+.attach-chip-image:hover,
+.attach-chip-image:has(.attach-chip-clickable:focus-visible) {
   border-color: var(--accent, #4e8cff);
-  outline: none;
+}
+.attach-chip-clickable:focus-visible {
+  outline: 2px solid var(--accent, #4e8cff);
+  outline-offset: -2px;
 }
 .attach-edit-hint {
   position: absolute;
@@ -12454,7 +12870,7 @@ button.composer-control:focus-visible {
   gap: 4px;
   padding: 2px 6px 2px 5px;
   border-radius: 9px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border);
   background: rgba(0, 0, 0, 0.62);
   color: #f6f7f9;
   font-size: 10.5px;
@@ -12497,16 +12913,20 @@ button.composer-control:focus-visible {
 }
 .drop-overlay {
   position: absolute;
-  inset: 0;
+  inset: 8px;
   display: flex; align-items: center; justify-content: center;
-  background: color-mix(in srgb, var(--accent) 22%, transparent);
-  color: var(--fg);
+  background: rgba(10, 10, 12, 0.84);
+  backdrop-filter: blur(4px);
+  border: 2px dashed var(--accent);
+  color: #f4f4f5;
+  font-size: 14px;
   font-weight: 600;
   pointer-events: none;
-  border-radius: inherit;
-  z-index: 60;
+  border-radius: 14px;
+  z-index: 10;
   opacity: 0;
   visibility: hidden;
+  transition: opacity 120ms ease;
 }
 .drop-overlay.visible {
   opacity: 1;
@@ -12588,14 +13008,14 @@ button.composer-control:focus-visible {
   font-weight: 800;
   letter-spacing: -0.02em;
   user-select: none;
-  box-shadow: 0 1px 0 rgba(255,255,255,0.08) inset, 0 8px 18px rgba(0,0,0,0.12);
+  box-shadow: 0 1px 0 var(--border) inset, 0 8px 18px rgba(0, 0, 0, 0.12);
 }
 .msg-avatar-spacer {
   width: 30px;
   flex: 0 0 30px;
 }
 .msg.assistant .msg-avatar {
-  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 82%, #fff), var(--accent-2));
+  background: var(--accent-2);
   color: #fff;
 }
 .msg.user .msg-avatar {
@@ -12609,7 +13029,7 @@ button.composer-control:focus-visible {
   min-width: 0;
   padding: 11px 14px; border-radius: 16px;
   font-size: 13px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; overflow-wrap: anywhere;
-  box-shadow: 0 1px 0 rgba(255,255,255,0.04) inset;
+  box-shadow: 0 1px 0 var(--border) inset;
   user-select: text;
   -webkit-user-select: text;
   overflow-x: auto;
@@ -12635,7 +13055,6 @@ button.composer-control:focus-visible {
   border: 1px solid color-mix(in srgb, var(--accent) 55%, var(--border));
   border-radius: 14px 14px 5px 14px;
   background: var(--panel-2);
-  box-shadow: var(--shadow-sm);
 }
 .message-edit-textarea {
   display: block;
@@ -12659,6 +13078,7 @@ button.composer-control:focus-visible {
 }
 .message-edit-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 7px;
@@ -12667,7 +13087,7 @@ button.composer-control:focus-visible {
 .message-edit-hint {
   margin-right: auto;
   color: var(--muted-2);
-  font-size: 10px;
+  font-size: 11px;
 }
 .msg-reference {
   max-width: min(520px, 100%);
@@ -12737,11 +13157,14 @@ button.composer-control:focus-visible {
   height: 15px;
   padding: 0 3px;
   border-radius: 999px;
-  background: var(--warning, #d99100);
-  color: #111;
-  font-size: 9px;
+  background: var(--warn);
+  color: #fff;
+  font-size: 10.5px;
   font-weight: 800;
   line-height: 15px;
+}
+:global(:root[data-theme="dark"]) .assistant-agent-head-badge {
+  color: #111;
 }
 /* Live sub-agent dock: a docked status bar (same family as .assistant-job-banner
    / .pending-batch-bar), NOT a chat bubble. It never gets an avatar or the
@@ -12749,7 +13172,7 @@ button.composer-control:focus-visible {
    about what's happening right now, so it should read as a status strip, not
    as another piece of conversation content. */
 .subagent-dock {
-  margin: 8px 14px 0;
+  margin: 8px 12px 0;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--bg-soft);
@@ -12801,6 +13224,25 @@ button.composer-control:focus-visible {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.subagent-dock-pending-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  flex: 0 0 auto;
+  border-radius: 999px;
+  background: var(--warn);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1;
+  animation: assistant-job-pulse 1.4s ease-in-out infinite;
+}
+:global(:root[data-theme="dark"]) .subagent-dock-pending-badge {
+  color: #111;
+}
 .subagent-dock-action {
   flex: 0 0 auto;
   font-size: 11px;
@@ -12851,7 +13293,7 @@ button.composer-control:focus-visible {
 .assistant-side-layer {
   position: absolute;
   inset: 0;
-  z-index: 66;
+  z-index: 30;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -12867,7 +13309,7 @@ button.composer-control:focus-visible {
   overflow: hidden;
   border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
   border-radius: 16px;
-  background: var(--card-bg);
+  background: var(--popover-bg);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.34);
 }
 .assistant-side-head {
@@ -12930,7 +13372,7 @@ button.composer-control:focus-visible {
 .assistant-agent-center-layer {
   position: absolute;
   inset: 0;
-  z-index: 65;
+  z-index: 20;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -12942,11 +13384,13 @@ button.composer-control:focus-visible {
   display: flex;
   width: min(760px, 100%);
   height: min(580px, 100%);
+  min-width: 0;
+  min-height: 0;
   flex-direction: column;
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 16px;
-  background: var(--card-bg);
+  background: var(--popover-bg);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.34);
 }
 .assistant-agent-center-head {
@@ -13103,10 +13547,11 @@ button.composer-control:focus-visible {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 6px 12px;
-  padding: 10px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--card-bg);
+  padding: 10px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
 }
 .assistant-agent-detail-facts div {
   display: grid;
@@ -13121,7 +13566,7 @@ button.composer-control:focus-visible {
 }
 .assistant-agent-detail-facts dt {
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
 }
 .assistant-agent-detail-facts dd {
   min-width: 0;
@@ -13139,16 +13584,17 @@ button.composer-control:focus-visible {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   color: var(--fg);
-  font: 11px/1.5 var(--font-mono, "Cascadia Code", Consolas, monospace);
+  font: 11px/1.5 var(--mono);
 }
 .assistant-agent-events {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--card-bg);
+  padding: 10px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
 }
 .assistant-agent-events strong {
   color: var(--fg-strong);
@@ -13164,7 +13610,7 @@ button.composer-control:focus-visible {
 .assistant-agent-events code {
   flex: 0 0 auto;
   color: var(--accent);
-  font-family: var(--font-mono, "Cascadia Code", Consolas, monospace);
+  font-family: var(--mono);
 }
 .assistant-agent-events span {
   overflow: hidden;
@@ -13173,6 +13619,9 @@ button.composer-control:focus-visible {
   white-space: nowrap;
 }
 @container (max-width: 640px) {
+  .assistant-agent-center-layer {
+    padding: 0;
+  }
   .assistant-agent-center {
     width: 100%;
     height: 100%;
@@ -13192,6 +13641,28 @@ button.composer-control:focus-visible {
   }
   .assistant-agent-detail-facts {
     grid-template-columns: 1fr;
+  }
+}
+@container (max-width: 440px) {
+  .assistant-agent-center-head {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .assistant-agent-center-summary {
+    width: 100%;
+  }
+  .assistant-agent-batchbar {
+    padding: 7px 12px;
+  }
+  .assistant-agent-center-list {
+    max-height: 36%;
+  }
+  .assistant-agent-center-detail {
+    padding: 10px 12px;
+  }
+  .assistant-agent-detail-facts div {
+    grid-template-columns: 1fr;
+    gap: 2px;
   }
 }
 .assistant-agent-card-status {
@@ -13255,12 +13726,22 @@ button.composer-control:focus-visible {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 8px 14px;
+  margin: 8px 12px 0;
   padding: 9px 10px;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 10px;
   background: var(--bg-soft);
   font-size: 12px;
+}
+.assistant-job-recovery {
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+.assistant-job-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
 }
 .assistant-job-dot {
   width: 7px;
@@ -13427,11 +13908,6 @@ button.composer-control:focus-visible {
   width: 100%;
   flex-basis: 100%;
 }
-.tool-badge {
-  font-size: 10px; padding: 2px 8px; border-radius: 999px;
-  background: var(--accent-soft); color: var(--accent);
-  border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
-}
 .message-actions {
   display: flex;
   gap: 6px;
@@ -13459,10 +13935,6 @@ button.composer-control:focus-visible {
   color: var(--fg); cursor: pointer; transition: all 120ms;
 }
 .opt-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
-
-.perm-card { align-self: stretch; }
-.perm-card .msg-text { border: 1px solid var(--warn); background: color-mix(in srgb, var(--warn) 8%, transparent); }
-.perm-actions { display: flex; gap: 8px; margin-top: 10px; }
 
 .slide-enter-active, .slide-leave-active { transition: transform 220ms ease, opacity 220ms ease; }
 .slide-enter-from, .slide-leave-to { transform: translateX(24px); opacity: 0; }

@@ -620,14 +620,41 @@ function disabledReason(job) {
   return job.disabled_reason
 }
 
+function closeAllCronMenus(except = null) {
+  document.querySelectorAll('details.cron-more[open]').forEach((el) => {
+    if (el !== except) el.removeAttribute('open')
+  })
+}
+
+function onCronMenuToggle(event) {
+  const details = event?.currentTarget
+  if (details?.open) closeAllCronMenus(details)
+}
+
+function onCronDocumentClick(event) {
+  if (!event.target?.closest?.('details.cron-more')) {
+    closeAllCronMenus()
+  }
+}
+
+function onCronDocumentKeydown(event) {
+  if (event.key === 'Escape') {
+    closeAllCronMenus()
+  }
+}
+
 onMounted(() => {
   reload()
+  document.addEventListener('click', onCronDocumentClick)
+  document.addEventListener('keydown', onCronDocumentKeydown)
   refreshTimer = window.setInterval(() => {
     if (document.visibilityState === 'hidden') return
     reload(true)
   }, 15000)
 })
 onUnmounted(() => {
+  document.removeEventListener('click', onCronDocumentClick)
+  document.removeEventListener('keydown', onCronDocumentKeydown)
   if (refreshTimer) window.clearInterval(refreshTimer)
 })
 </script>
@@ -645,8 +672,8 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div class="panel cron-advice" style="margin-bottom:10px">
-      <div class="hint">{{ t('cron.runtimeAdvice') }}</div>
+    <div class="cron-advice">
+      <span>{{ t('cron.runtimeAdvice') }}</span>
     </div>
 
     <ListToolbar v-model="cronQuery" :placeholder="t('common.search')">
@@ -672,8 +699,8 @@ onUnmounted(() => {
       @select-all="cronSelectAllFiltered(true)"
       @clear="cronClearSelection()"
     >
-      <button type="button" class="ghost list-batch-btn" @click="batchSetEnabled(true)">{{ t('settings.cronEnabled') }}</button>
-      <button type="button" class="ghost list-batch-btn" @click="batchSetEnabled(false)">{{ t('settings.cronDisabled') }}</button>
+      <button type="button" class="ghost list-batch-btn" @click="batchSetEnabled(true)">{{ t('settings.cronEnableAction') }}</button>
+      <button type="button" class="ghost list-batch-btn" @click="batchSetEnabled(false)">{{ t('settings.cronPauseAction') }}</button>
       <button type="button" class="danger list-batch-btn" @click="batchDeleteJobs">{{ t('common.delete') }}</button>
     </ListBatchBar>
 
@@ -686,7 +713,7 @@ onUnmounted(() => {
     />
 
     <template v-else>
-      <div class="list-body cron-job-list">
+      <div class="list-body cron-job-list" role="list">
         <ListRow
           v-for="job in cronPageItems"
           :key="job.id"
@@ -698,62 +725,61 @@ onUnmounted(() => {
           @update:checked="cronToggle(job.id, $event)"
         >
           <div class="cron-job-main">
-            <div class="cron-job-head">
-              <div class="cron-job-heading">
-                <div class="cron-job-title" :title="job.prompt">{{ job.name || job.id }}</div>
-                <div class="cron-job-line mono" :title="cronSummaryLine(job)">{{ cronSummaryLine(job) }}</div>
-              </div>
-              <NSwitch
-                size="small"
-                class="cron-switch"
-                :value="Boolean(job.enabled)"
-                :loading="togglingId === job.id"
-                :aria-label="t('cron.toggleEnabled')"
-                @click.stop
-                @update:value="setEnabled(job, $event)"
-              />
-              <details class="cron-more" @click.stop>
-                <summary :aria-label="t('cron.moreActions')">
-                  <svg viewBox="0 0 16 4" width="14" height="4" aria-hidden="true">
-                    <circle cx="2" cy="2" r="1.6" /><circle cx="8" cy="2" r="1.6" /><circle cx="14" cy="2" r="1.6" />
-                  </svg>
-                </summary>
-                <div class="cron-more-menu" role="menu" @click="$event.currentTarget.closest('details')?.removeAttribute('open')">
-                  <button type="button" role="menuitem" @click="editJob(job)">{{ t('cron.editJob') }}</button>
-                  <button type="button" role="menuitem" class="danger" @click="removeJob(job)">
-                    {{ t('common.delete') }}
-                  </button>
-                </div>
-              </details>
-            </div>
-
-            <div class="cron-meta">
+            <div class="cron-job-title-row">
+              <div class="cron-job-title" :title="job.prompt">{{ job.name || job.id }}</div>
               <span v-if="job.last_status" :class="['cron-run-status', runStatusClass(job.last_status)]">
                 {{ runStatusLabel(job.last_status) }}
               </span>
-              <span v-if="job.enabled && job.next_run_at" class="mono">
-                {{ t('cron.nextRunAt', { when: formatWhen(job.next_run_at) }) }}
+              <span
+                v-if="job.pending_fire || disabledReason(job) || !job.approval?.high_risk_ack"
+                class="cron-inline-badge"
+                :class="{ warn: job.pending_fire || !job.approval?.high_risk_ack }"
+                :title="job.pending_fire ? t('cron.pendingBusy') : disabledReason(job) || t('cron.highRiskGrantMissing')"
+              >
+                {{ job.pending_fire
+                  ? t('cron.pendingBusy')
+                  : disabledReason(job) || t('cron.highRiskGrantMissing') }}
               </span>
-              <span class="mono">
-                {{ job.max_runs
-                  ? t('cron.runLimit', { current: job.run_count || 0, max: job.max_runs })
-                  : t('cron.runCount', { n: job.run_count || 0 }) }}
-              </span>
-              <button type="button" class="ghost sm cron-runs-btn" @click.stop="openRuns(job)">
-                {{ t('settings.cronShowRuns') }}
-              </button>
             </div>
-
-            <div
-              v-if="job.pending_fire || disabledReason(job) || !job.approval?.high_risk_ack"
-              class="cron-notice"
-              :class="{ warn: job.pending_fire || !job.approval?.high_risk_ack }"
-            >
-              {{ job.pending_fire
-                ? t('cron.pendingBusy')
-                : disabledReason(job) || t('cron.highRiskGrantMissing') }}
+            <div class="cron-job-meta-line mono">
+              <span class="cron-job-summary" :title="cronSummaryLine(job)">{{ cronSummaryLine(job) }}</span>
+              <template v-if="job.enabled && job.next_run_at">
+                <span class="cron-meta-sep" aria-hidden="true">·</span>
+                <span>{{ t('cron.nextRunAt', { when: formatWhen(job.next_run_at) }) }}</span>
+              </template>
+              <span class="cron-meta-sep" aria-hidden="true">·</span>
+              <span>{{ job.max_runs
+                ? t('cron.runLimit', { current: job.run_count || 0, max: job.max_runs })
+                : t('cron.runCount', { n: job.run_count || 0 }) }}</span>
             </div>
           </div>
+          <template #actions>
+            <button type="button" class="ghost sm cron-runs-btn" @click.stop="openRuns(job)">
+              {{ t('settings.cronShowRuns') }}
+            </button>
+            <NSwitch
+              size="small"
+              class="cron-switch"
+              :value="Boolean(job.enabled)"
+              :loading="togglingId === job.id"
+              :aria-label="t('cron.toggleEnabled')"
+              @click.stop
+              @update:value="setEnabled(job, $event)"
+            />
+            <details class="cron-more" @click.stop @toggle="onCronMenuToggle">
+              <summary :aria-label="t('cron.moreActions')">
+                <svg viewBox="0 0 16 4" width="14" height="4" aria-hidden="true">
+                  <circle cx="2" cy="2" r="1.6" /><circle cx="8" cy="2" r="1.6" /><circle cx="14" cy="2" r="1.6" />
+                </svg>
+              </summary>
+              <div class="cron-more-menu" role="menu" @click="$event.currentTarget.closest('details')?.removeAttribute('open')">
+                <button type="button" role="menuitem" @click="editJob(job)">{{ t('cron.editJob') }}</button>
+                <button type="button" role="menuitem" class="danger" @click="removeJob(job)">
+                  {{ t('common.delete') }}
+                </button>
+              </div>
+            </details>
+          </template>
         </ListRow>
       </div>
       <ListPager
@@ -1016,37 +1042,48 @@ onUnmounted(() => {
 <style scoped>
 .cron-page { width: 100%; max-width: none; }
 .cron-advice {
-  border: 1px solid var(--border);
-  background: var(--panel-2);
-  padding: 8px 12px;
-  border-radius: 10px;
+  margin: -6px 0 10px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  color: var(--muted-2);
+  font-size: 11.5px;
+  line-height: 1.45;
 }
-.cron-job-list { gap: 10px; }
-.cron-job-card { align-items: start; padding: 14px 16px; }
-.cron-job-main { min-width: 0; }
-.cron-job-head {
-  display: flex; align-items: flex-start; gap: 10px;
+.cron-job-list { gap: 6px; }
+.cron-job-card { align-items: center; padding: 10px 12px; border-radius: 9px; }
+.cron-job-main { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.cron-job-title-row {
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0;
 }
-.cron-job-heading { min-width: 0; flex: 1 1 auto; }
 .cron-job-title {
-  overflow: hidden; color: var(--fg-strong); font-size: 14px; font-weight: 650;
-  text-overflow: ellipsis; white-space: nowrap;
+  overflow: hidden; color: var(--fg-strong); font-size: 13px; font-weight: 600;
+  text-overflow: ellipsis; white-space: nowrap; max-width: 100%;
 }
-.cron-job-line {
-  overflow: hidden; margin-top: 4px; color: var(--muted); font-size: 11px;
-  text-overflow: ellipsis; white-space: nowrap;
+.cron-job-meta-line {
+  display: flex; align-items: center; gap: 0; flex-wrap: wrap; min-width: 0;
+  color: var(--muted); font-size: 11px; line-height: 1.4;
 }
+.cron-job-summary {
+  min-width: 0; max-width: min(56ch, 100%);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cron-meta-sep { margin: 0 6px; color: var(--muted-2); opacity: 0.7; user-select: none; }
 .cron-job-card.off .cron-job-title { color: var(--muted); }
-.cron-notice {
-  margin-top: 10px; padding: 6px 8px; border-radius: 7px;
-  color: var(--muted); background: var(--panel-2); font-size: 11px;
+.cron-inline-badge {
+  display: inline-flex; align-items: center;
+  max-width: 100%; white-space: normal;
+  padding: 1px 6px; border-radius: 5px;
+  color: var(--muted); background: var(--panel-2);
+  font-size: 10.5px; font-weight: 500; line-height: 1.45;
 }
-.cron-notice.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 9%, transparent); }
-.cron-meta {
-  display: flex; align-items: center; gap: 10px; row-gap: 6px; flex-wrap: wrap; margin-top: 10px;
+.cron-inline-badge.warn {
+  color: var(--warn); background: color-mix(in srgb, var(--warn) 11%, transparent);
 }
-.cron-runs-btn { margin-left: auto; }
-.cron-switch { flex: 0 0 auto; margin-top: 2px; }
+.cron-runs-btn { height: 26px; padding: 0 9px; font-size: 11.5px; }
+.cron-switch { flex: 0 0 auto; }
 .cron-more { position: relative; flex: 0 0 auto; }
 .cron-more > summary {
   display: flex; width: 26px; height: 26px; align-items: center; justify-content: center;
@@ -1061,7 +1098,11 @@ onUnmounted(() => {
   position: absolute; z-index: 20; top: calc(100% + 4px); right: 0;
   display: grid; min-width: 118px; padding: 5px;
   border: 1px solid var(--border-strong); border-radius: 9px;
-  background: var(--card-bg); box-shadow: 0 10px 28px rgba(0, 0, 0, .18);
+  background: var(--popover-bg); box-shadow: 0 10px 28px rgba(0, 0, 0, .18);
+}
+.cron-job-card:nth-child(n+2):nth-last-child(-n+2) .cron-more-menu {
+  top: auto;
+  bottom: calc(100% + 4px);
 }
 .cron-more-menu button {
   min-height: 30px; padding: 0 8px; border: 0; border-radius: 6px;
@@ -1071,34 +1112,12 @@ onUnmounted(() => {
 .cron-more-menu button:hover { background: var(--panel-hover); }
 .cron-more-menu button.danger { color: var(--err); }
 .cron-run-status {
-  padding: 3px 7px; border-radius: 6px; color: var(--muted); font-weight: 600;
-  background: var(--panel-2); font-size: 10.5px;
+  padding: 1px 6px; border-radius: 5px; color: var(--muted); font-weight: 600;
+  background: var(--panel-2); font-size: 10.5px; line-height: 1.45; white-space: nowrap;
 }
 .cron-run-status.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 10%, transparent); }
 .cron-run-status.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); }
 .cron-run-status.bad { color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); }
-.cron-runs-modal {
-  width: min(680px, 94vw);
-  max-height: min(820px, calc(100dvh - var(--titlebar-h, 0px) - 40px));
-  display: flex; flex-direction: column; overflow: hidden; margin: 0; padding: 0;
-}
-.cron-runs-modal .panel-head {
-  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
-  flex: 0 0 auto; margin: 0; padding: 16px 20px 13px; border-bottom: 1px solid var(--border);
-}
-.cron-runs-heading h2 {
-  margin: 0; color: var(--fg-strong); font-size: 16px; font-weight: 600;
-  text-transform: none; letter-spacing: normal;
-}
-.cron-runs-heading p {
-  overflow: hidden; margin: 3px 0 0; color: var(--muted); font-size: 11px;
-  text-overflow: ellipsis; white-space: nowrap;
-}
-.modal-close-btn {
-  padding: 4px 8px; border: none; border-radius: 6px;
-  background: transparent; color: var(--muted); font-size: 16px; cursor: pointer;
-}
-.modal-close-btn:hover { background: var(--panel-hover); color: var(--fg); }
 .cron-runs-search {
   display: flex; align-items: center; gap: 10px; flex: 0 0 auto;
   padding: 0 0 12px; border-bottom: 1px solid var(--border);
@@ -1122,29 +1141,6 @@ onUnmounted(() => {
   -webkit-box-orient: vertical; -webkit-line-clamp: 4;
 }
 .cron-run-text.bad { color: var(--err); }
-.cron-runs-modal .modal-actions {
-  display: flex; justify-content: flex-end; gap: 8px; flex: 0 0 auto;
-  padding: 13px 20px 16px; border-top: 1px solid var(--border); background: var(--panel);
-}
-.modal-overlay {
-  position: fixed; top: var(--titlebar-h, 0); right: 0; bottom: 0; left: 0; z-index: 1000;
-  display: flex; align-items: center; justify-content: center; padding: 28px 18px;
-  background: rgba(0, 0, 0, .6); backdrop-filter: blur(4px);
-}
-.cron-form-panel {
-  width: min(680px, 100%); max-height: min(860px, calc(100dvh - var(--titlebar-h, 0px) - 40px));
-  display: flex; flex-direction: column; overflow: hidden; padding: 0;
-}
-.cron-form-head {
-  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
-  padding: 16px 20px 13px; border-bottom: 1px solid var(--border); flex: 0 0 auto;
-}
-.cron-form-head h2 { margin: 0; color: var(--fg-strong); font-size: 16px; }
-.cron-form-head p { margin: 3px 0 0; color: var(--muted); font-size: 11px; }
-.cron-modal-close {
-  width: 30px; height: 30px; padding: 0; border-color: transparent;
-  background: transparent; color: var(--muted);
-}
 .cron-form-body {
   min-height: 0; flex: 1 1 auto; overflow-y: auto; padding: 2px 0 4px;
 }
@@ -1199,9 +1195,6 @@ onUnmounted(() => {
 }
 @media (max-width: 620px) {
   .cron-form-body .row.split { grid-template-columns: 1fr; }
-  .modal-overlay { padding: 8px; }
-  .cron-form-panel,
-  .cron-runs-modal { max-height: calc(100dvh - var(--titlebar-h, 0px) - 16px); }
   .cron-form-actions button { flex: 1 1 auto; }
   .cron-path-picker { flex-wrap: wrap; }
   .cron-path-picker input { flex-basis: 100%; }

@@ -455,7 +455,7 @@ watch(taskId, async () => {
   <div class="page task-detail-page">
     <div class="page-head task-head">
       <div>
-        <a href="#/" class="link back-link">{{ t('detail.backToList') }}</a>
+        <a href="#/" class="back-link">{{ t('detail.backToList') }}</a>
         <h3>{{ task?.meta?.name || task?.meta?.target_url || taskId }}</h3>
         <p class="mono">{{ taskId }} · {{ t('detail.checks') }} {{ checksDone }}/{{ checksTotal || '—' }}</p>
       </div>
@@ -467,7 +467,7 @@ watch(taskId, async () => {
         </button>
         <button class="ghost" type="button" @click="loadOnce">{{ t('common.refresh') }}</button>
         <button v-if="isRunning" class="ghost danger" type="button" :disabled="cancelRequested" @click="cancelTask">{{ t('detail.cancelBtn') }}</button>
-        <button class="btn primary" type="button" :disabled="isRunning" @click="rescanTask">{{ t('detail.rescanBtn') }}</button>
+        <button class="primary" type="button" :disabled="isRunning" @click="rescanTask">{{ t('detail.rescanBtn') }}</button>
         <button class="ghost danger" type="button" @click="deleteTask">{{ t('detail.deleteBtn') }}</button>
       </div>
     </div>
@@ -484,7 +484,7 @@ watch(taskId, async () => {
       <section class="task-meta-ribbon" :aria-label="t('detail.metaTitle')">
         <div class="meta-cell">
           <span>{{ t('detail.target') }}</span>
-          <strong class="mono" :title="task.meta.target_url">{{ task.meta.target_url || '—' }}</strong>
+          <strong class="mono" :title="task?.meta?.target_url">{{ task?.meta?.target_url || '—' }}</strong>
         </div>
         <div class="meta-cell">
           <span>{{ t('detail.scope') }}</span>
@@ -544,7 +544,7 @@ watch(taskId, async () => {
               :aria-pressed="findingFilters.severity === severity"
               @click="findingFilters.severity = severity"
             >
-              <span class="severity-dot" :class="severity" aria-hidden="true"></span>
+              <span class="sev-dot" :class="severity" aria-hidden="true"></span>
               {{ t(`severity.${severity}`) }} {{ severityCounts[severity] }}
             </button>
           </div>
@@ -578,7 +578,7 @@ watch(taskId, async () => {
                 @click="selectFinding(finding)"
                 @keydown="onFindingKeydown"
               >
-                <span class="severity-dot" :class="finding.severity" aria-hidden="true"></span>
+                <span class="sev-dot" :class="finding.severity" aria-hidden="true"></span>
                 <span class="finding-row-copy">
                   <strong>{{ finding.title || finding.id }}</strong>
                   <small class="mono">{{ finding.url || '—' }}</small>
@@ -606,7 +606,7 @@ watch(taskId, async () => {
                   <p>{{ selectedFinding.category || selectedFinding.check || selectedFinding.id }}</p>
                 </div>
                 <button type="button" class="ghost sm" @click="referenceFinding">{{ t('assistant.referenceInChat') }}</button>
-                <span class="severity-badge" :class="selectedFinding.severity">
+                <span class="sev-pill severity-badge" :class="selectedFinding.severity">
                   {{ t(`severity.${selectedFinding.severity}`) }}
                 </span>
               </header>
@@ -745,7 +745,7 @@ watch(taskId, async () => {
 .meta-cell > span {
   display: block;
   color: var(--muted-2);
-  font-size: 10px;
+  font-size: 10.5px;
 }
 
 .meta-cell > strong,
@@ -824,7 +824,7 @@ watch(taskId, async () => {
 .pane-head p {
   margin: 2px 0 0;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 10.5px;
 }
 
 .severity-filters {
@@ -846,7 +846,7 @@ watch(taskId, async () => {
   border-radius: 999px;
   background: var(--panel-2);
   color: var(--muted);
-  font-size: 10px;
+  font-size: 10.5px;
 }
 
 .severity-filter.selected {
@@ -855,19 +855,10 @@ watch(taskId, async () => {
   color: var(--fg-strong);
 }
 
-.severity-dot {
-  width: 8px;
-  height: 8px;
+.sev-dot {
   flex: 0 0 auto;
-  border-radius: 50%;
-  background: var(--info);
+  margin-right: 0;
 }
-
-.severity-dot.critical { background: var(--crit); }
-.severity-dot.high { background: var(--high); }
-.severity-dot.medium { background: var(--med); }
-.severity-dot.low { background: var(--low); }
-.severity-dot.info { background: var(--info); }
 
 .finding-list {
   flex: 1 1 auto;
@@ -910,7 +901,7 @@ watch(taskId, async () => {
   outline-offset: -2px;
 }
 
-.finding-row .severity-dot {
+.finding-row .sev-dot {
   margin-top: 4px;
 }
 
@@ -935,13 +926,13 @@ watch(taskId, async () => {
 .finding-row-copy small {
   margin-top: 2px;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 10.5px;
 }
 
 .finding-row-copy > span {
   margin-top: 3px;
   color: var(--muted-2);
-  font-size: 9px;
+  font-size: 10.5px;
   text-transform: uppercase;
   letter-spacing: 0.04em;
 }
@@ -972,6 +963,7 @@ watch(taskId, async () => {
 
 .evidence-title {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
@@ -992,42 +984,11 @@ watch(taskId, async () => {
 .evidence-title p {
   margin: 3px 0 0;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 10.5px;
 }
 
 .severity-badge {
   flex: 0 0 auto;
-  padding: 3px 9px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: var(--panel-2);
-  color: var(--info);
-  font-size: 10px;
-  font-weight: 700;
-}
-
-.severity-badge.critical {
-  border-color: color-mix(in srgb, var(--crit) 36%, var(--border));
-  background: color-mix(in srgb, var(--crit) 10%, transparent);
-  color: var(--crit);
-}
-
-.severity-badge.high {
-  border-color: color-mix(in srgb, var(--high) 36%, var(--border));
-  background: color-mix(in srgb, var(--high) 10%, transparent);
-  color: var(--high);
-}
-
-.severity-badge.medium {
-  border-color: color-mix(in srgb, var(--med) 36%, var(--border));
-  background: color-mix(in srgb, var(--med) 10%, transparent);
-  color: var(--med);
-}
-
-.severity-badge.low {
-  border-color: color-mix(in srgb, var(--low) 36%, var(--border));
-  background: color-mix(in srgb, var(--low) 10%, transparent);
-  color: var(--low);
 }
 
 .finding-section {
@@ -1100,7 +1061,7 @@ watch(taskId, async () => {
   gap: 6px 14px;
   margin: 8px 0 0;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 10.5px;
 }
 
 .evidence-note-warn {
@@ -1136,14 +1097,14 @@ watch(taskId, async () => {
 
 .metadata-item dt {
   color: var(--muted-2);
-  font-size: 9px;
+  font-size: 10.5px;
 }
 
 .metadata-item dd {
   margin: 3px 0 0;
   overflow-wrap: anywhere;
   color: var(--fg);
-  font-size: 10px;
+  font-size: 11px;
   white-space: pre-wrap;
 }
 
@@ -1167,7 +1128,6 @@ watch(taskId, async () => {
 
 .event-log {
   max-height: 220px;
-  overflow-y: auto;
   padding: 9px 10px;
   border: 0;
   border-radius: 0;
@@ -1177,25 +1137,15 @@ watch(taskId, async () => {
   flex-direction: column;
   gap: 4px;
 }
-.event-log .line {
-  color: var(--fg);
-}
-.event-log .line .ts {
-  color: var(--muted);
-  margin-right: 8px;
-}
-
-.event-log .line.error { color: var(--err); }
-.event-log .line.warn { color: var(--warn); }
-.event-log .line.info { color: var(--accent); }
 .event-log .line.finding { color: var(--fg-strong); }
 
 .reports-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   min-height: 48px;
-  padding: 8px 12px;
+  padding: 8px var(--assistant-fab-clearance, 68px) 8px 12px;
   border-top: 1px solid var(--border);
   background: color-mix(in srgb, var(--panel-2) 42%, var(--card-bg));
 }
@@ -1203,11 +1153,11 @@ watch(taskId, async () => {
 .reports-bar > span {
   margin-right: auto;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 600;
 }
 
-@media (max-width: 1200px) {
+@container workbench-main (max-width: 1200px) {
   .task-meta-ribbon {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -1223,7 +1173,7 @@ watch(taskId, async () => {
   }
 }
 
-@media (max-width: 900px) {
+@container workbench-main (max-width: 900px) {
   .task-detail-page {
     overflow-y: auto;
   }
@@ -1245,7 +1195,7 @@ watch(taskId, async () => {
   }
 }
 
-@media (max-width: 620px) {
+@container workbench-main (max-width: 620px) {
   .task-meta-ribbon {
     grid-template-columns: minmax(0, 1fr);
   }

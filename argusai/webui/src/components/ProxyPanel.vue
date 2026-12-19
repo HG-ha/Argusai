@@ -13,9 +13,26 @@ provide('proxyWorkbench', wb)
 const { status, busy } = wb
 
 const view = ref('traffic')
+const tabTrafficEl = ref(null)
+const tabSettingsEl = ref(null)
 const settingsMounted = ref(false)
 watch(view, (v) => { if (v === 'settings') settingsMounted.value = true }, { immediate: true })
 const settingsNeedAttention = computed(() => !wb.caTrusted.value || wb.configDirty.value)
+
+function onTabKeydown(e) {
+  const order = ['traffic', 'settings']
+  const idx = order.indexOf(view.value)
+  let nextIdx = -1
+  if (e.key === 'ArrowRight') nextIdx = (idx + 1) % order.length
+  else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + order.length) % order.length
+  else if (e.key === 'Home') nextIdx = 0
+  else if (e.key === 'End') nextIdx = order.length - 1
+  if (nextIdx < 0) return
+  e.preventDefault()
+  const nextView = order[nextIdx]
+  view.value = nextView
+  ;(nextView === 'traffic' ? tabTrafficEl.value : tabSettingsEl.value)?.focus?.()
+}
 
 const ioItems = computed(() => [
   { key: 'exportHar', label: t('proxy.exportHar'), disabled: !status.flow_count },
@@ -68,35 +85,61 @@ onUnmounted(() => { wb.stopPolling() })
       </div>
     </header>
 
-    <nav class="proxy-tabs" role="tablist" :aria-label="t('proxy.title')">
+    <nav class="proxy-tabs" role="tablist" :aria-label="t('proxy.title')" @keydown="onTabKeydown">
       <button
+        id="proxy-tab-traffic"
+        ref="tabTrafficEl"
         type="button"
         role="tab"
         class="proxy-tab"
         :class="{ on: view === 'traffic' }"
         :aria-selected="view === 'traffic'"
+        aria-controls="proxy-panel-traffic"
+        :tabindex="view === 'traffic' ? 0 : -1"
         @click="view = 'traffic'"
       >
         {{ t('proxy.tabTraffic') }}
         <span class="proxy-tab-count mono">{{ status.flow_count }}</span>
       </button>
       <button
+        id="proxy-tab-settings"
+        ref="tabSettingsEl"
         type="button"
         role="tab"
         class="proxy-tab"
         :class="{ on: view === 'settings' }"
         :aria-selected="view === 'settings'"
+        aria-controls="proxy-panel-settings"
+        :tabindex="view === 'settings' ? 0 : -1"
         @click="view = 'settings'"
       >
         {{ t('proxy.tabSettings') }}
-        <span v-if="settingsNeedAttention" class="proxy-tab-alert" :title="t('proxy.settingsNeedAttention')"></span>
+        <span v-if="settingsNeedAttention" class="proxy-tab-alert" :title="t('proxy.settingsNeedAttention')">
+          <span class="sr-only">{{ t('proxy.settingsNeedAttention') }}</span>
+        </span>
       </button>
     </nav>
 
-    <ProxyBreakpoints v-show="view === 'traffic'" />
-
-    <ProxyTrafficView v-show="view === 'traffic'" @open-settings="view = 'settings'" />
-    <ProxySettingsView v-if="settingsMounted" v-show="view === 'settings'" />
+    <div
+      v-show="view === 'traffic'"
+      id="proxy-panel-traffic"
+      role="tabpanel"
+      aria-labelledby="proxy-tab-traffic"
+      class="proxy-tabpanel"
+    >
+      <ProxyBreakpoints />
+      <ProxyTrafficView @open-settings="view = 'settings'" />
+    </div>
+    <div
+      v-if="settingsMounted"
+      v-show="view === 'settings'"
+      id="proxy-panel-settings"
+      role="tabpanel"
+      aria-labelledby="proxy-tab-settings"
+      class="proxy-tabpanel"
+    >
+      <ProxySettingsView />
+    </div>
   </div>
 </template>
 
@@ -205,10 +248,27 @@ onUnmounted(() => { wb.stopPolling() })
   font-size: 11px;
   font-weight: 500;
 }
+.proxy-tabpanel {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
 .proxy-tab-alert {
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--warn);
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 </style>

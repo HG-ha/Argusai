@@ -41,6 +41,11 @@ const props = defineProps({
 
 const emit = defineEmits(['update:value', 'directory-picked'])
 
+const fieldUid = typeof crypto !== 'undefined' && crypto.randomUUID
+  ? crypto.randomUUID().slice(0, 8)
+  : Math.random().toString(36).slice(2, 10)
+const inputId = computed(() => `storage-dir-${props.fieldKey || 'field'}-${fieldUid}`)
+
 const localValue = computed({
   get: () => props.value,
   set: (v) => emit('update:value', v),
@@ -118,7 +123,7 @@ async function chooseDirectory() {
 <template>
   <div class="storage-field">
     <div class="storage-field-head">
-      <label class="storage-field-label">{{ label }}</label>
+      <label class="storage-field-label" :for="inputId">{{ label }}</label>
       <div class="storage-field-actions">
         <NButton
           v-if="pickable"
@@ -148,16 +153,12 @@ async function chooseDirectory() {
     </div>
     <NInput
       v-model:value="localValue"
+      :input-props="{ id: inputId }"
       :placeholder="defaultPath || t('settings.storage.defaultPlaceholder')"
       size="small"
     />
-    <div class="storage-field-meta">
-      <code
-        class="storage-field-effective"
-        :class="{ 'using-default': isUsingDefault }"
-        :title="effectivePath"
-      >{{ effectivePath || '—' }}</code>
-      <span v-if="isUsingDefault" class="storage-field-badge">{{ t('settings.storage.usingDefault') }}</span>
+    <div v-if="isUsingDefault" class="storage-field-meta">
+      <span class="storage-field-badge">{{ t('settings.storage.usingDefault') }}</span>
     </div>
     <div v-if="hint" class="storage-field-hint">{{ hint }}</div>
     <div v-if="openError" class="storage-field-error">{{ openError }}</div>
@@ -203,12 +204,12 @@ async function chooseDirectory() {
   min-height: 18px;
 }
 .storage-field-effective {
-  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 11px;
   padding: 1px 6px;
   border-radius: 3px;
-  background: color-mix(in srgb, var(--fg, #fff) 6%, transparent);
-  color: var(--fg, inherit);
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  color: var(--fg);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -225,8 +226,8 @@ async function chooseDirectory() {
   letter-spacing: 0.3px;
   padding: 1px 6px;
   border-radius: 2px;
-  background: color-mix(in srgb, var(--accent, #4e8cff) 16%, transparent);
-  color: color-mix(in srgb, var(--accent, #4e8cff) 80%, var(--fg, #fff));
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: color-mix(in srgb, var(--accent) 80%, var(--fg));
   flex-shrink: 0;
 }
 .storage-field-hint {

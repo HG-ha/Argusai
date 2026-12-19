@@ -36,6 +36,7 @@
         </div>
         <button
           v-if="preview.kind === 'image' && preview.content"
+          type="button"
           class="ghost tiny"
           :title="t('explorer.fullscreenTitle')"
           @click="openImageFullscreen"
@@ -62,6 +63,7 @@
         </button>
         <button
           v-if="preview.path && canOpenInOs"
+          type="button"
           class="ghost tiny"
           :title="t('explorer.revealFileTitle')"
           @click="openInOs"
@@ -166,13 +168,16 @@
         </div>
         <div
           v-if="selectionMenu.visible"
+          ref="selectionMenuRef"
           class="sb-selection-menu"
           :style="selectionMenuStyle"
           role="menu"
+          tabindex="-1"
           :aria-label="t('explorer.selectionActionsAria')"
           @pointerdown.prevent.stop
           @pointerup.prevent.stop
           @click.stop
+          @keydown="onSelectionMenuKeydown"
         >
           <button type="button" role="menuitem" @click.prevent.stop="copyTextSelection">{{ t('common.copy') }}</button>
           <button type="button" role="menuitem" :disabled="!sessionId" @click.prevent.stop="askTextSelection">{{ t('explorer.ask') }}</button>
@@ -186,7 +191,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api.js'
 import { t } from '../i18n.js'
 import { showToast } from '../state.js'
@@ -213,6 +218,7 @@ const preview = computed(() => browserState.preview || {})
 
 const textContentRef = ref(null)
 const textWrapRef = ref(null)
+const selectionMenuRef = ref(null)
 const markdownPreviewWrapRef = ref(null)
 const mdViewMode = ref('preview')
 const previewSelection = ref(null)
@@ -559,6 +565,27 @@ function onTextKeyup(event) {
   handleTextSelection(event)
 }
 
+function onSelectionMenuKeydown(event) {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    hideSelectionUi()
+    return
+  }
+  const items = Array.from(selectionMenuRef.value?.querySelectorAll?.('button:not(:disabled)') || [])
+  if (!items.length) return
+  const idx = items.indexOf(document.activeElement)
+  let next = null
+  if (event.key === 'ArrowDown') next = items[(idx + 1 + items.length) % items.length]
+  else if (event.key === 'ArrowUp') next = items[(idx - 1 + items.length) % items.length]
+  else if (event.key === 'Home') next = items[0]
+  else if (event.key === 'End') next = items[items.length - 1]
+  if (!next) return
+  event.preventDefault()
+  event.stopPropagation()
+  next.focus()
+}
+
 function handleContextMenu(event) {
   // Same guarantee as handleTextSelection: only show UI when the user
   // really has a selection. Right-clicking empty space inside the
@@ -574,6 +601,9 @@ function handleContextMenu(event) {
   const pos = uiPositionFromEvent(event, MENU_W, MENU_H)
   selectionPill.value = { visible: false, left: 0, top: 0 }
   selectionMenu.value = { visible: true, left: pos.left, top: pos.top }
+  nextTick(() => {
+    selectionMenuRef.value?.querySelector?.('button:not(:disabled)')?.focus()
+  })
 }
 
 async function copyTextSelection() {
@@ -871,7 +901,7 @@ watch(() => preview.value.path, () => {
 .sb-preview-empty .muted {
   margin-top: 6px;
   font-size: 11px;
-  opacity: 0.75;
+  color: var(--muted-2);
 }
 .sb-preview-image-wrap {
   width: 100%;
@@ -928,7 +958,7 @@ watch(() => preview.value.path, () => {
   overflow: auto;
   color: var(--fg);
   background: transparent;
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 12px;
   line-height: 1.55;
   white-space: pre-wrap;
@@ -1007,7 +1037,7 @@ watch(() => preview.value.path, () => {
   padding: 4px;
   border-radius: 8px;
   border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--card-bg, var(--panel)) 96%, transparent);
+  background: var(--card-bg);
   box-shadow: var(--shadow-md);
   display: flex;
   flex-direction: column;
@@ -1029,37 +1059,8 @@ watch(() => preview.value.path, () => {
 .sb-selection-menu button:hover,
 .sb-selection-menu button:focus-visible {
   background: color-mix(in srgb, var(--accent) 18%, transparent);
-  outline: none;
-}
-.sb-preview-foot {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 10px 12px;
-  border-top: 1px solid var(--border);
-  background: color-mix(in srgb, var(--panel) 94%, #000 6%);
-}
-.preview-foot-pill {
-  padding: 5px 14px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
-  background: color-mix(in srgb, var(--accent-2, var(--accent)) 92%, #000 8%);
-  color: #fff;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
-  white-space: nowrap;
-}
-.preview-foot-pill:hover:not(:disabled) {
-  background: var(--accent);
-  border-color: var(--accent);
-}
-.preview-foot-pill:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 @container sandbox-panel (max-width: 680px) {
   .sb-preview-head {

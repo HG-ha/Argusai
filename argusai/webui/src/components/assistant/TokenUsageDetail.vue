@@ -37,7 +37,14 @@ function exactTokenCount(value) {
           <span>/ {{ context.windowLabel }} {{ t('assistant.tokenUnit') }}</span>
         </div>
       </div>
-      <div class="usage-bar context-bar" role="img" :aria-label="context.percentLabel">
+      <div
+        class="usage-bar context-bar"
+        role="progressbar"
+        :aria-label="context.percentLabel"
+        aria-valuemin="0"
+        aria-valuemax="100"
+        :aria-valuenow="Math.round(Math.min(100, Math.max(0, Number(context.percent) || 0)))"
+      >
         <span
           class="context-bar-fill"
           :class="'tone-' + context.tone"
@@ -73,7 +80,14 @@ function exactTokenCount(value) {
           <span>{{ t('assistant.tokenUsageCache') }}</span>
           <strong>{{ usage.hitRateLabel }}</strong>
         </div>
-        <div class="usage-bar cache-bar" role="img" :aria-label="usage.hitRateLabel">
+        <div
+          class="usage-bar cache-bar"
+          role="progressbar"
+          :aria-label="usage.hitRateLabel"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          :aria-valuenow="Math.round(Math.min(100, Math.max(0, Number(usage.hitPct) || 0)))"
+        >
           <span class="usage-bar-hit" :style="{ width: usage.hitPct + '%' }"></span>
           <span class="usage-bar-write" :style="{ width: usage.writePct + '%' }"></span>
           <span class="usage-bar-miss" :style="{ width: usage.missPct + '%' }"></span>
@@ -120,20 +134,20 @@ function exactTokenCount(value) {
   min-height: 0;
   flex: 1 1 auto;
   flex-direction: column;
-  gap: 14px;
-  padding: 14px;
+  gap: 11px;
+  padding: 12px;
   overflow-y: auto;
 }
 .context-summary {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
 }
 .context-summary-top {
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
 }
 .context-primary {
   display: flex;
@@ -175,13 +189,13 @@ function exactTokenCount(value) {
 }
 .context-caption {
   color: var(--muted-2, var(--muted));
-  font-size: 9.5px;
+  font-size: 10.5px;
 }
 .usage-section {
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding-top: 12px;
+  gap: 8px;
+  padding-top: 10px;
   border-top: 1px solid var(--border);
 }
 .usage-section-head,
@@ -199,12 +213,12 @@ function exactTokenCount(value) {
 }
 .usage-section-head small {
   color: var(--muted);
-  font-size: 9.5px;
+  font-size: 10.5px;
 }
 .usage-pair {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px 20px;
+  gap: 10px 14px;
   margin: 0;
 }
 .usage-pair > div,
@@ -231,9 +245,10 @@ function exactTokenCount(value) {
   white-space: nowrap;
 }
 .usage-group {
-  padding: 10px;
-  border: 1px solid var(--border);
-  border-radius: 9px;
+  padding: 10px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
 }
 .usage-group-head strong {
   color: var(--success, #3ba55d);
@@ -263,8 +278,8 @@ function exactTokenCount(value) {
 .usage-bar-miss { background: var(--danger, #e74c3c); }
 .usage-breakdown {
   display: grid;
-  gap: 6px;
-  margin: 9px 0 0;
+  gap: 5px;
+  margin: 7px 0 0;
 }
 .usage-breakdown > div {
   display: flex;
@@ -298,8 +313,9 @@ function exactTokenCount(value) {
 .output-group {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 16px 20px;
-  padding: 2px 0 0;
+  gap: 10px 14px;
+  padding: 10px 0 0;
   border: 0;
+  border-top: 1px solid var(--border);
 }
 </style>

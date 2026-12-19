@@ -2,6 +2,7 @@
 import { computed, inject, onUnmounted, ref, watch } from 'vue'
 import { api } from '../../api.js'
 import { t } from '../../i18n.js'
+import { isImeKeydown } from '../../ime.js'
 import { showToast } from '../../state.js'
 import {
   base64ToBytes,
@@ -37,6 +38,7 @@ const WRAP_KEY = 'argusai.proxy.wrapBody'
 const detailCache = new Map()
 const blobUrls = new Map()
 
+const inspectorEl = ref(null)
 const detail = ref(null)
 const loading = ref(false)
 const loadingFull = ref(false)
@@ -301,10 +303,19 @@ function saveBodyAs() {
     (r) => t('proxy.bodySaved', { size: formatSize(r.size_bytes) }),
   )
 }
+function onInspectorKeydown(e) {
+  if (e.key !== 'Escape' || isImeKeydown(e)) return
+  const container = inspectorEl.value?.closest?.('.workbench-card')
+  const w = container?.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 0)
+  if (w > 980) return
+  e.preventDefault()
+  e.stopPropagation()
+  emit('close')
+}
 </script>
 
 <template>
-  <aside class="proxy-inspector" :aria-label="t('proxy.inspectorAria')">
+  <aside ref="inspectorEl" class="proxy-inspector" :aria-label="t('proxy.inspectorAria')" @keydown="onInspectorKeydown">
     <header class="proxy-inspector-head">
       <div class="proxy-inspector-line">
         <span class="proxy-method-tag">{{ flow.method }}</span>
@@ -346,7 +357,7 @@ function saveBodyAs() {
         <button type="button" role="tab" :aria-selected="part === 'request'" :class="{ on: part === 'request' }" @click="part = 'request'">{{ t('proxy.partRequest') }}</button>
         <button type="button" role="tab" :aria-selected="part === 'response'" :class="{ on: part === 'response' }" @click="part = 'response'">{{ t('proxy.partResponse') }}</button>
       </div>
-      <div class="proxy-pane-tabs" role="tablist">
+      <div class="proxy-pane-tabs" role="tablist" :aria-label="t('proxy.inspectorAria')">
         <button type="button" role="tab" :aria-selected="pane === 'body'" :class="{ on: pane === 'body' }" @click="pane = 'body'">{{ t('proxy.paneBody') }}</button>
         <button type="button" role="tab" :aria-selected="pane === 'headers'" :class="{ on: pane === 'headers' }" @click="pane = 'headers'">
           {{ t('proxy.paneHeaders') }} <span class="proxy-pane-count">{{ headers.length }}</span>
@@ -534,6 +545,7 @@ function saveBodyAs() {
   color: var(--rail);
 }
 .proxy-status-tag.is-2xx { --rail: var(--ok); }
+:global(:root[data-theme="light"]) .proxy-status-tag.is-2xx { --rail: #065f46; }
 .proxy-status-tag.is-3xx { --rail: var(--accent-3); }
 .proxy-status-tag.is-4xx { --rail: var(--warn); }
 .proxy-status-tag.is-5xx,

@@ -302,7 +302,7 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
 </script>
 
 <template>
-  <div :class="embedded ? 'new-scan-card new-scan-embedded' : 'page'">
+  <div :class="embedded ? 'new-scan-card new-scan-embedded' : 'page new-scan-page'">
     <div class="card new-scan-inner">
       <div class="head">
         <div>
@@ -315,8 +315,8 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
       </div>
 
       <form class="form new-scan-form" @submit.prevent="submit">
-        <div class="scan-grid">
-          <div class="scan-stack">
+        <div class="scan-layout">
+          <div class="scan-config-col">
             <fieldset class="scan-group">
               <legend>{{ t('newScan.targetLegend') }}</legend>
               <p class="group-help">{{ t('newScan.targetHelp') }}</p>
@@ -354,7 +354,7 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
             <fieldset class="scan-group">
               <legend>{{ t('newScan.envLegend') }}</legend>
               <p class="group-help">{{ t('newScan.envHelp') }}</p>
-              <div class="grid3">
+              <div class="env-grid">
                 <div class="field">
                   <label for="scan-browser">{{ t('newScan.browserMode') }}</label>
                   <NSelect
@@ -410,114 +410,125 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
                 <textarea id="scan-paths" v-model="form.paths" class="mono" rows="3" :placeholder="t('newScan.pathsPlaceholder')"></textarea>
               </div>
             </fieldset>
+
+            <fieldset class="scan-group check-plan">
+              <legend>{{ t('newScan.planLegend') }}</legend>
+              <p class="group-help">{{ t('newScan.planHelp') }}</p>
+
+              <div class="check-groups">
+                <section v-for="group in checkGroups" :key="group.id" class="check-group-card">
+                  <div class="check-group-head">
+                    <label>
+                      <input
+                        type="checkbox"
+                        :checked="group.checks.length > 0 && group.selectedCount === group.checks.length"
+                        :indeterminate="group.selectedCount > 0 && group.selectedCount < group.checks.length"
+                        :aria-label="t('newScan.selectGroupAria', { title: group.title })"
+                        @change="toggleGroup(group, $event.target.checked)"
+                      />
+                      <span>
+                        <strong>{{ group.title }}</strong>
+                        <small>{{ group.help }}</small>
+                      </span>
+                    </label>
+                    <div class="check-group-actions">
+                      <span class="check-count">{{ t('newScan.itemCount', { selected: group.selectedCount, total: group.checks.length }) }}</span>
+                      <button
+                        type="button"
+                        class="check-group-toggle"
+                        :aria-expanded="expandedCheckGroups.has(group.id)"
+                        @click="toggleGroupDetails(group.id)"
+                      >
+                        {{ expandedCheckGroups.has(group.id) ? t('common.collapse') : t('common.expand') }}
+                      </button>
+                    </div>
+                  </div>
+                  <div class="group-flags">
+                    <span v-if="group.activeCount" class="check-flag active">{{ t('newScan.groupActive', { n: group.activeCount }) }}</span>
+                    <span v-if="group.browserCount" class="check-flag browser">{{ t('newScan.groupBrowser', { n: group.browserCount }) }}</span>
+                    <span v-if="group.aiCount" class="check-flag ai">{{ t('newScan.groupAi', { n: group.aiCount }) }}</span>
+                  </div>
+                  <div v-if="expandedCheckGroups.has(group.id)" class="group-check-list">
+                    <label
+                      v-for="check in group.checks"
+                      :key="check.id"
+                      class="check-row"
+                      :class="{ on: form.checks.has(check.id) }"
+                    >
+                      <input
+                        type="checkbox"
+                        :checked="form.checks.has(check.id)"
+                        @change="toggleCheck(check.id)"
+                      />
+                      <span class="check-copy">
+                        <strong>{{ t(`check.${check.id}`, {}, check.name || check.id) }}</strong>
+                        <small>{{ t(`check.${check.id}.desc`, {}, check.description || check.id) }}</small>
+                        <span class="check-row-flags">
+                          <span v-if="ACTIVE_CHECK_IDS.has(check.id)" class="check-flag active">{{ t('newScan.flagActive') }}</span>
+                          <span v-if="check.needs_browser" class="check-flag browser">{{ t('newScan.flagBrowser') }}</span>
+                          <span v-if="AI_CHECK_IDS.has(check.id)" class="check-flag ai">{{ t('newScan.flagAi') }}</span>
+                          <span v-if="!GROUP_BY_CHECK_ID[check.id]" class="check-flag">{{ t('newScan.flagUncategorized') }}</span>
+                        </span>
+                      </span>
+                      <code>{{ check.id }}</code>
+                    </label>
+                  </div>
+                </section>
+              </div>
+
+              <div class="row-actions plan-actions">
+                <button class="ghost sm" type="button" @click="selectRecommended">{{ t('newScan.recommended') }}</button>
+                <button class="ghost sm" type="button" @click="selectAll">{{ t('newScan.selectAll') }}</button>
+                <button class="ghost sm" type="button" @click="clearAll">{{ t('newScan.clearAll') }}</button>
+              </div>
+            </fieldset>
           </div>
 
-          <fieldset class="scan-group check-plan">
-            <legend>{{ t('newScan.planLegend') }}</legend>
-            <p class="group-help">{{ t('newScan.planHelp') }}</p>
+          <aside class="scan-summary-col" :aria-label="t('newScan.launchSummaryAria')">
+            <div class="scan-summary-card">
+              <div class="summary-card-head">
+                <strong>{{ t('newScan.launchSummaryAria') }}</strong>
+                <code class="summary-target" :class="{ empty: !form.url.trim() }" :title="form.url.trim() || ''">
+                  {{ form.url.trim() || t('newScan.urlPlaceholder') }}
+                </code>
+              </div>
 
-            <div class="check-groups">
-              <section v-for="group in checkGroups" :key="group.id" class="check-group-card">
-                <div class="check-group-head">
-                  <label>
-                    <input
-                      type="checkbox"
-                      :checked="group.checks.length > 0 && group.selectedCount === group.checks.length"
-                      :indeterminate="group.selectedCount > 0 && group.selectedCount < group.checks.length"
-                      :aria-label="t('newScan.selectGroupAria', { title: group.title })"
-                      @change="toggleGroup(group, $event.target.checked)"
-                    />
-                    <span>
-                      <strong>{{ group.title }}</strong>
-                      <small>{{ group.help }}</small>
-                    </span>
-                  </label>
-                  <div class="check-group-actions">
-                    <span class="check-count">{{ t('newScan.itemCount', { selected: group.selectedCount, total: group.checks.length }) }}</span>
-                    <button
-                      type="button"
-                      class="check-group-toggle"
-                      :aria-expanded="expandedCheckGroups.has(group.id)"
-                      @click="toggleGroupDetails(group.id)"
-                    >
-                      {{ expandedCheckGroups.has(group.id) ? t('common.collapse') : t('common.expand') }}
-                    </button>
-                  </div>
+              <div class="launch-summary">
+                <div><span>{{ t('newScan.summaryChecks') }}</span><strong>{{ selectedChecksCount }} / {{ totalChecksCount }}</strong></div>
+                <div><span>{{ t('newScan.summaryActive') }}</span><strong>{{ t('newScan.checkCount', { n: selectedActiveCount }) }}</strong></div>
+                <div><span>{{ t('newScan.summaryBrowser') }}</span><strong>{{ t('newScan.checkCount', { n: selectedBrowserCount }) }}</strong></div>
+                <div><span>{{ t('newScan.summaryScope') }}</span><strong class="mono">{{ scopeSummary }}</strong></div>
+                <div><span>{{ t('newScan.summaryHeaders') }}</span><strong>{{ parsedHeaders.ok ? t('newScan.headerCount', { n: parsedHeaders.count }) : t('newScan.headersInvalidShort') }}</strong></div>
+                <div><span>{{ t('newScan.summaryAi') }}</span><strong>{{ aiRouteSummary }}</strong></div>
+                <div><span>{{ t('newScan.summaryProxy') }}</span><strong class="mono">{{ proxyRouteSummary }}</strong></div>
+              </div>
+
+              <div v-if="selectedActiveCount" class="scan-note">
+                <strong>{{ t('newScan.activeNoteTitle') }}</strong>
+                <span>{{ t('newScan.activeNote', { n: selectedActiveCount }) }}</span>
+              </div>
+              <div v-if="selectedAiCount && !aiAvailable" class="scan-note warning">
+                <strong>{{ t('newScan.aiMissingTitle') }}</strong>
+                <span>{{ t('newScan.aiMissingNote', { n: selectedAiCount }) }}</span>
+              </div>
+
+              <div class="launch-actions">
+                <span class="environment-summary" :title="browserModeLabel">{{ browserModeLabel }}</span>
+                <div class="launch-buttons">
+                  <button
+                    v-if="browserMode !== 'cdp'"
+                    class="ghost sm"
+                    type="button"
+                    :disabled="launchingChrome"
+                    @click="launchChrome"
+                  >{{ launchingChrome ? t('common.loading') : t('newScan.launchChromeCdp') }}</button>
+                  <button class="primary launch-submit" type="submit" :disabled="submitting || !form.checks.size">
+                    {{ submitting ? t('common.loading') : t('newScan.startBtn') }}
+                  </button>
                 </div>
-                <div class="group-flags">
-                  <span v-if="group.activeCount" class="check-flag active">{{ t('newScan.groupActive', { n: group.activeCount }) }}</span>
-                  <span v-if="group.browserCount" class="check-flag browser">{{ t('newScan.groupBrowser', { n: group.browserCount }) }}</span>
-                  <span v-if="group.aiCount" class="check-flag ai">{{ t('newScan.groupAi', { n: group.aiCount }) }}</span>
-                </div>
-                <div v-if="expandedCheckGroups.has(group.id)" class="group-check-list">
-                  <label
-                    v-for="check in group.checks"
-                    :key="check.id"
-                    class="check-row"
-                    :class="{ on: form.checks.has(check.id) }"
-                  >
-                    <input
-                      type="checkbox"
-                      :checked="form.checks.has(check.id)"
-                      @change="toggleCheck(check.id)"
-                    />
-                    <span class="check-copy">
-                      <strong>{{ t(`check.${check.id}`, {}, check.name || check.id) }}</strong>
-                      <small>{{ t(`check.${check.id}.desc`, {}, check.description || check.id) }}</small>
-                      <span class="check-row-flags">
-                        <span v-if="ACTIVE_CHECK_IDS.has(check.id)" class="check-flag active">{{ t('newScan.flagActive') }}</span>
-                        <span v-if="check.needs_browser" class="check-flag browser">{{ t('newScan.flagBrowser') }}</span>
-                        <span v-if="AI_CHECK_IDS.has(check.id)" class="check-flag ai">{{ t('newScan.flagAi') }}</span>
-                        <span v-if="!GROUP_BY_CHECK_ID[check.id]" class="check-flag">{{ t('newScan.flagUncategorized') }}</span>
-                      </span>
-                    </span>
-                    <code>{{ check.id }}</code>
-                  </label>
-                </div>
-              </section>
-            </div>
-
-            <div class="row-actions plan-actions">
-              <button class="ghost sm" type="button" @click="selectRecommended">{{ t('newScan.recommended') }}</button>
-              <button class="ghost sm" type="button" @click="selectAll">{{ t('newScan.selectAll') }}</button>
-              <button class="ghost sm" type="button" @click="clearAll">{{ t('newScan.clearAll') }}</button>
-            </div>
-
-            <div v-if="selectedActiveCount" class="scan-note">
-              <strong>{{ t('newScan.activeNoteTitle') }}</strong>
-              {{ t('newScan.activeNote', { n: selectedActiveCount }) }}
-            </div>
-            <div v-if="selectedAiCount && !aiAvailable" class="scan-note warning">
-              <strong>{{ t('newScan.aiMissingTitle') }}</strong>
-              {{ t('newScan.aiMissingNote', { n: selectedAiCount }) }}
-            </div>
-
-            <div class="launch-summary" :aria-label="t('newScan.launchSummaryAria')">
-              <div><span>{{ t('newScan.summaryChecks') }}</span><strong>{{ selectedChecksCount }} / {{ totalChecksCount }}</strong></div>
-              <div><span>{{ t('newScan.summaryActive') }}</span><strong>{{ t('newScan.checkCount', { n: selectedActiveCount }) }}</strong></div>
-              <div><span>{{ t('newScan.summaryBrowser') }}</span><strong>{{ t('newScan.checkCount', { n: selectedBrowserCount }) }}</strong></div>
-              <div><span>{{ t('newScan.summaryScope') }}</span><strong class="mono">{{ scopeSummary }}</strong></div>
-              <div><span>{{ t('newScan.summaryHeaders') }}</span><strong>{{ parsedHeaders.ok ? t('newScan.headerCount', { n: parsedHeaders.count }) : t('newScan.headersInvalidShort') }}</strong></div>
-              <div><span>{{ t('newScan.summaryAi') }}</span><strong>{{ aiRouteSummary }}</strong></div>
-              <div><span>{{ t('newScan.summaryProxy') }}</span><strong class="mono">{{ proxyRouteSummary }}</strong></div>
-            </div>
-
-            <div class="launch-actions">
-              <span class="environment-summary">{{ browserModeLabel }}</span>
-              <div class="row-actions">
-                <button
-                  v-if="browserMode !== 'cdp'"
-                  class="ghost sm"
-                  type="button"
-                  :disabled="launchingChrome"
-                  @click="launchChrome"
-                >{{ launchingChrome ? t('common.loading') : t('newScan.launchChromeCdp') }}</button>
-                <button class="primary btn" type="submit" :disabled="submitting || !form.checks.size">
-                  {{ submitting ? t('common.loading') : t('newScan.startBtn') }}
-                </button>
               </div>
             </div>
-          </fieldset>
+          </aside>
         </div>
       </form>
     </div>
@@ -532,17 +543,22 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
   min-height: 0;
 }
 .new-scan-inner {
+  width: 100%;
+  max-width: 820px;
   height: 100%;
+  margin: 0 auto;
   display: flex;
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
+  box-sizing: border-box;
 }
 .new-scan-form {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   padding-right: 4px;
+  padding-bottom: 24px;
 }
 .new-scan-embedded,
 .new-scan-embedded .new-scan-inner {
@@ -555,15 +571,53 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
 .new-scan-embedded .new-scan-form {
   padding-right: 0;
 }
-.scan-grid {
+.scan-layout {
   display: grid;
-  grid-template-columns: minmax(0, 0.92fr) minmax(380px, 1.08fr);
-  gap: 12px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
   align-items: start;
 }
-.scan-stack {
+.scan-config-col {
   display: grid;
   gap: 12px;
+  min-width: 0;
+}
+.scan-summary-col {
+  min-width: 0;
+}
+.scan-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--panel-2) 56%, var(--card-bg));
+}
+.summary-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.summary-card-head strong {
+  color: var(--fg-strong);
+  font-size: 12px;
+  font-weight: 700;
+}
+.summary-target {
+  display: block;
+  overflow: hidden;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--card-bg);
+  color: var(--fg);
+  font: 11px/1.35 var(--mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.summary-target.empty {
+  color: var(--muted-2);
 }
 .scan-group {
   min-width: 0;
@@ -583,6 +637,11 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
   margin: -2px 0 10px;
   color: var(--muted);
   font-size: 11px;
+}
+.env-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
 }
 .field-spaced {
   margin-top: 10px;
@@ -656,7 +715,7 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
 .check-copy small {
   margin-top: 2px;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 400;
   line-height: 1.35;
 }
@@ -666,7 +725,7 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
   border-radius: 5px;
   background: var(--panel-2);
   color: var(--muted);
-  font: 10px/1.4 Consolas, monospace;
+  font: 10.5px/1.4 var(--mono);
   white-space: nowrap;
 }
 .check-group-actions {
@@ -682,7 +741,7 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
   border-radius: 5px;
   background: transparent;
   color: var(--accent);
-  font-size: 10px;
+  font-size: 10.5px;
   cursor: pointer;
 }
 .check-group-toggle:hover {
@@ -731,7 +790,7 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
   border-radius: 5px;
   background: var(--panel-2);
   color: var(--muted);
-  font: 9px/1.4 Consolas, monospace;
+  font: 10.5px/1.4 var(--mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -746,7 +805,7 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
   border-radius: 5px;
   background: var(--panel-2);
   color: var(--muted);
-  font-size: 9px;
+  font-size: 10.5px;
   font-weight: 600;
 }
 .check-flag.active {
@@ -792,8 +851,7 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
-  margin-top: 10px;
-  padding: 10px 0;
+  padding: 10px 0 2px;
   border-top: 1px solid var(--border);
 }
 .launch-summary div {
@@ -805,7 +863,7 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
 }
 .launch-summary span {
   color: var(--muted-2);
-  font-size: 9px;
+  font-size: 10.5px;
 }
 .launch-summary strong {
   overflow: hidden;
@@ -815,28 +873,81 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.scan-summary-card .scan-note {
+  margin-top: 0;
+}
 .launch-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding-top: 10px;
+  padding-right: 0;
   border-top: 1px solid var(--border);
+}
+.launch-buttons {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 .environment-summary {
   min-width: 0;
   overflow: hidden;
   color: var(--muted);
-  font: 10px/1.4 Consolas, monospace;
+  font: 10.5px/1.4 var(--mono);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-@media (max-width: 1200px) {
-  .scan-grid {
+@container workbench-main (min-width: 980px) {
+  .new-scan-inner {
+    max-width: 1120px;
+  }
+  .scan-layout {
+    grid-template-columns: minmax(0, 1fr) 292px;
+    gap: 16px;
+    align-items: start;
+  }
+  .scan-summary-col {
+    position: sticky;
+    top: 0;
+  }
+  .launch-summary {
     grid-template-columns: 1fr;
+    gap: 7px;
+  }
+  .launch-summary div {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .launch-summary span {
+    flex: 0 0 auto;
+  }
+  .launch-summary strong {
+    margin-top: 0;
+    min-width: 0;
+    text-align: right;
+  }
+  .launch-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .launch-buttons {
+    flex-direction: column-reverse;
+    align-items: stretch;
+  }
+  .launch-submit {
+    width: 100%;
+    justify-content: center;
+  }
+  .environment-summary {
+    white-space: normal;
   }
 }
-@media (max-width: 760px) {
+@container workbench-main (max-width: 760px) {
   .new-scan-inner {
     height: auto;
     overflow: visible;
@@ -845,7 +956,7 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
     overflow: visible;
   }
   .grid2,
-  .grid3,
+  .env-grid,
   .check-groups {
     grid-template-columns: 1fr;
   }
@@ -853,6 +964,11 @@ onMounted(async () => { await Promise.all([loadChecks(), loadSettings()]) })
   .launch-actions {
     align-items: stretch;
     flex-direction: column;
+  }
+  .launch-buttons {
+    width: 100%;
+    flex-direction: column-reverse;
+    align-items: stretch;
   }
   .launch-summary {
     grid-template-columns: 1fr 1fr;

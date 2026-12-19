@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import { NSelect } from 'naive-ui'
 import { api } from '../api.js'
 import { t } from '../i18n.js'
@@ -275,7 +275,38 @@ function handleRowKeydown(event, index, item) {
   rows[next]?.focus()
 }
 
-onMounted(reload)
+function closeOpenTodoMenus(exceptDetails = null) {
+  document.querySelectorAll('.todo-more[open]').forEach((el) => {
+    if (exceptDetails && el === exceptDetails) return
+    el.removeAttribute('open')
+  })
+}
+
+function onTodoMenuDocPointerDown(e) {
+  const details = e.target?.closest?.('.todo-more') || null
+  closeOpenTodoMenus(details)
+}
+
+function onTodoMenuKeydown(e) {
+  if (e.key !== 'Escape') return
+  const open = document.querySelectorAll('.todo-more[open]')
+  if (!open.length) return
+  open.forEach((el) => {
+    const summary = el.querySelector('summary')
+    el.removeAttribute('open')
+    if (el.contains(document.activeElement)) summary?.focus?.()
+  })
+}
+
+onMounted(() => {
+  reload()
+  document.addEventListener('pointerdown', onTodoMenuDocPointerDown, true)
+  document.addEventListener('keydown', onTodoMenuKeydown, true)
+})
+onUnmounted(() => {
+  document.removeEventListener('pointerdown', onTodoMenuDocPointerDown, true)
+  document.removeEventListener('keydown', onTodoMenuKeydown, true)
+})
 </script>
 
 <template>
@@ -308,37 +339,38 @@ onMounted(reload)
         @keydown.meta.enter.stop.prevent="saveTodo"
       >
           <div class="field">
-            <label>{{ t('userTodos.titleLabel') }}</label>
-            <input ref="titleInput" type="text" v-model="draftTitle" :placeholder="t('userTodos.titlePlaceholder')" />
+            <label for="todo-title">{{ t('userTodos.titleLabel') }}</label>
+            <input id="todo-title" ref="titleInput" type="text" v-model="draftTitle" :placeholder="t('userTodos.titlePlaceholder')" />
           </div>
           <div class="field">
-            <label>{{ t('userTodos.bodyLabel') }}</label>
-            <textarea v-model="draftBody" rows="4" :placeholder="t('userTodos.bodyPlaceholder')"></textarea>
+            <label for="todo-body">{{ t('userTodos.bodyLabel') }}</label>
+            <textarea id="todo-body" v-model="draftBody" rows="4" :placeholder="t('userTodos.bodyPlaceholder')"></textarea>
           </div>
           <div class="todo-form-grid">
             <div class="field">
-              <label>{{ t('userTodos.statusLabel') }}</label>
+              <label id="todo-status-label">{{ t('userTodos.statusLabel') }}</label>
               <NSelect
                 v-model:value="draftStatus"
                 size="medium"
                 :options="editStatusOptions"
+                aria-labelledby="todo-status-label"
               />
             </div>
             <div class="field">
-              <label>{{ t('userTodos.dueLabel') }}</label>
-              <input type="datetime-local" v-model="draftDueAt" />
+              <label for="todo-due">{{ t('userTodos.dueLabel') }}</label>
+              <input id="todo-due" type="datetime-local" v-model="draftDueAt" />
             </div>
           </div>
           <div class="field">
-            <label>{{ t('userTodos.tagsLabel') }}</label>
-            <input type="text" v-model="draftTags" :placeholder="t('userTodos.tagsPlaceholder')" />
+            <label for="todo-tags">{{ t('userTodos.tagsLabel') }}</label>
+            <input id="todo-tags" type="text" v-model="draftTags" :placeholder="t('userTodos.tagsPlaceholder')" />
           </div>
       </div>
       <template #footer>
         <div class="todo-modal-actions">
             <span class="todo-key-hint">{{ t('userTodos.saveShortcut') }}</span>
             <button class="ghost sm" type="button" :disabled="saving" @click="closeEditor">{{ t('common.cancel') }}</button>
-            <button class="primary sm btn" type="button" :disabled="!draftTitle.trim() || saving" @click="saveTodo">
+            <button class="primary sm" type="button" :disabled="!draftTitle.trim() || saving" @click="saveTodo">
               {{ saving ? t('userTodos.saving') : t(editingId ? 'userTodos.saveChanges' : 'userTodos.addTodo') }}
             </button>
         </div>
@@ -373,7 +405,7 @@ onMounted(reload)
     <div v-else-if="loading" class="todo-loading" role="status">{{ t('common.loading') }}</div>
 
     <template v-else>
-      <div class="list-body">
+      <div class="list-body" role="list">
         <ListRow
           v-for="(item, index) in todoPageItems"
           :key="item.id"
@@ -402,10 +434,10 @@ onMounted(reload)
             <button v-else class="ghost sm" type="button" @click.stop="setStatus(item, 'pending')">{{ t('userTodos.reopen') }}</button>
             <details class="todo-more" @click.stop>
               <summary :aria-label="t('userTodos.moreActions')">•••</summary>
-              <div class="todo-more-menu" @click="$event.currentTarget.closest('details')?.removeAttribute('open')">
-                <button v-if="item.status === 'pending'" type="button" @click="setStatus(item, 'completed')">{{ t('userTodos.markComplete') }}</button>
-                <button type="button" @click="openEditModal(item)">{{ t('userTodos.edit') }}</button>
-                <button type="button" class="danger" @click="remove(item)">{{ t('common.delete') }}</button>
+              <div class="todo-more-menu" role="menu" @click="$event.currentTarget.closest('details')?.removeAttribute('open')">
+                <button v-if="item.status === 'pending'" type="button" role="menuitem" @click="setStatus(item, 'completed')">{{ t('userTodos.markComplete') }}</button>
+                <button type="button" role="menuitem" @click="openEditModal(item)">{{ t('userTodos.edit') }}</button>
+                <button type="button" role="menuitem" class="danger" @click="remove(item)">{{ t('common.delete') }}</button>
               </div>
             </details>
           </template>
@@ -495,7 +527,7 @@ onMounted(reload)
   padding: 5px;
   border: 1px solid var(--border-strong);
   border-radius: 9px;
-  background: var(--card-bg);
+  background: var(--popover-bg);
   box-shadow: var(--shadow-sm);
 }
 .todo-more-menu button {
@@ -509,50 +541,10 @@ onMounted(reload)
 }
 .todo-more-menu button:hover { background: var(--panel-hover); }
 .todo-more-menu button.danger { color: var(--err); }
-.todo-modal-backdrop {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(4px);
-  z-index: 1000;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-.todo-modal {
-  width: min(560px, calc(100vw - 32px));
-  max-height: min(760px, calc(100vh - 48px));
-  overflow: auto;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 0;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
-}
-.todo-modal-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 16px 18px 12px;
-  border-bottom: 1px solid var(--border);
-}
-.todo-modal-head h3 { margin: 0; font-size: 16px; }
-.todo-modal-head p { margin: 3px 0 0; color: var(--muted); font-size: 12px; }
-.todo-modal .form { padding: 16px 18px 18px; }
 .todo-form-grid {
   display: grid;
   grid-template-columns: minmax(130px, .7fr) minmax(210px, 1.3fr);
   gap: 12px;
-}
-.todo-modal select {
-  width: 100%;
-  min-height: 34px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--bg-sunken);
-  color: var(--fg);
-  padding: 0 9px;
 }
 .todo-modal-actions {
   display: flex;
@@ -566,20 +558,14 @@ onMounted(reload)
   color: var(--muted);
   font-size: 11px;
 }
-@media (max-width: 720px) {
+@container workbench-main (max-width: 720px) {
   .user-todos-page { padding: 14px; }
   .user-todos-page .page-head { align-items: flex-start; }
   .user-todos-page .page-head .row-gap-sm { width: 100%; }
-  .todo-modal-backdrop { align-items: flex-end; }
-  .todo-modal {
-    width: 100%;
-    max-height: calc(100vh - var(--titlebar-h, 0px) - 12px);
-    border-radius: 14px 14px 0 0;
-  }
   .todo-form-grid { grid-template-columns: 1fr; gap: 10px; }
   .todo-modal-actions { flex-wrap: wrap; }
   .todo-key-hint { flex-basis: 100%; }
-  .todo-modal-actions .btn,
+  .todo-modal-actions .primary,
   .todo-modal-actions .ghost { flex: 1; }
 }
 </style>

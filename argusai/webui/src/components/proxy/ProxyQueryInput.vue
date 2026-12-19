@@ -2,7 +2,7 @@
 // Field-style traffic filter (host:/re/ status:4xx resp.body:/token/ …),
 // evaluated by the backend. Shows the parse error with a caret and a
 // clickable cheat sheet.
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { t } from '../../i18n.js'
 import { isImeKeydown } from '../../ime.js'
 
@@ -33,7 +33,10 @@ const FIELDS = [
 
 const rootEl = ref(null)
 const inputEl = ref(null)
+const helpBtnEl = ref(null)
+const helpEl = ref(null)
 const helpOpen = ref(false)
+const helpStyle = ref({})
 
 const value = computed({
   get: () => props.modelValue,
@@ -47,6 +50,12 @@ const caret = computed(() => {
   return { before: src.slice(0, pos), at: src.slice(pos, pos + 1) || ' ', after: src.slice(pos + 1) }
 })
 
+function closeHelp({ restoreFocus = false } = {}) {
+  if (!helpOpen.value) return
+  helpOpen.value = false
+  if (restoreFocus) nextTick(() => helpBtnEl.value?.focus?.())
+}
+
 function onKeydown(e) {
   if (isImeKeydown(e)) return
   if (e.key === 'Enter') {
@@ -56,7 +65,7 @@ function onKeydown(e) {
     if (helpOpen.value) {
       e.preventDefault()
       e.stopPropagation()
-      helpOpen.value = false
+      closeHelp({ restoreFocus: true })
     } else if (props.modelValue) {
       e.preventDefault()
       e.stopPropagation()
@@ -78,17 +87,64 @@ function insertField(name) {
   inputEl.value?.focus()
 }
 
+function positionHelp() {
+  const r = rootEl.value?.getBoundingClientRect()
+  if (!r) return
+  const pad = 8
+  const titlebarH = document.body.classList.contains('app-has-titlebar') ? 36 : 0
+  const maxW = Math.min(760, window.innerWidth - pad * 2)
+  const left = Math.max(pad, Math.min(r.left, window.innerWidth - maxW - pad))
+  const spaceBelow = window.innerHeight - r.bottom - pad - 6
+  const spaceAbove = r.top - titlebarH - pad - 6
+  const up = spaceBelow < 220 && spaceAbove > spaceBelow
+  helpStyle.value = {
+    position: 'fixed',
+    left: `${left}px`,
+    width: `${Math.min(maxW, Math.max(Math.min(r.width, maxW), 680))}px`,
+    maxHeight: `${Math.min(460, Math.max(160, up ? spaceAbove : spaceBelow))}px`,
+    ...(up
+      ? { bottom: `${window.innerHeight - r.top + 6}px`, top: 'auto' }
+      : { top: `${r.bottom + 6}px`, bottom: 'auto' }),
+  }
+}
+
 function onDocPointer(e) {
-  if (rootEl.value && !rootEl.value.contains(e.target)) helpOpen.value = false
+  if (rootEl.value?.contains(e.target) || helpEl.value?.contains(e.target)) return
+  helpOpen.value = false
+}
+function onDocKeydown(e) {
+  if (!helpOpen.value || isImeKeydown(e) || e.key !== 'Escape') return
+  e.preventDefault()
+  e.stopPropagation()
+  closeHelp({ restoreFocus: true })
+}
+function onReposition() {
+  if (helpOpen.value) positionHelp()
 }
 function toggleHelp() {
   helpOpen.value = !helpOpen.value
 }
-watch(helpOpen, (open) => {
-  if (open) document.addEventListener('pointerdown', onDocPointer, true)
-  else document.removeEventListener('pointerdown', onDocPointer, true)
+watch(helpOpen, async (open) => {
+  if (open) {
+    document.addEventListener('pointerdown', onDocPointer, true)
+    document.addEventListener('keydown', onDocKeydown, true)
+    window.addEventListener('resize', onReposition)
+    window.addEventListener('scroll', onReposition, true)
+    await nextTick()
+    positionHelp()
+  } else {
+    document.removeEventListener('pointerdown', onDocPointer, true)
+    document.removeEventListener('keydown', onDocKeydown, true)
+    window.removeEventListener('resize', onReposition)
+    window.removeEventListener('scroll', onReposition, true)
+  }
 })
-onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocPointer, true))
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', onDocPointer, true)
+  document.removeEventListener('keydown', onDocKeydown, true)
+  window.removeEventListener('resize', onReposition)
+  window.removeEventListener('scroll', onReposition, true)
+})
 
 defineExpose({ focus: () => inputEl.value?.focus() })
 </script>
@@ -122,6 +178,7 @@ defineExpose({ focus: () => inputEl.value?.focus() })
         @click="value = ''; emit('apply', '')"
       >×</button>
       <button
+        ref="helpBtnEl"
         type="button"
         class="pq-btn pq-help-btn"
         :class="{ on: helpOpen }"
@@ -134,36 +191,38 @@ defineExpose({ focus: () => inputEl.value?.focus() })
       <code v-if="caret" class="pq-caret mono">{{ caret.before }}<mark>{{ caret.at }}</mark>{{ caret.after }}</code>
       <span>{{ error }}</span>
     </div>
-    <div v-if="helpOpen" class="pq-help" role="dialog" :aria-label="t('proxy.query.help')">
-      <p class="pq-lead">{{ t('proxy.query.helpLead') }}</p>
-      <div class="pq-help-grid">
-        <section>
-          <h4>{{ t('proxy.query.grammar') }}</h4>
-          <dl class="pq-rules">
-            <dt><code>a b</code></dt><dd>{{ t('proxy.query.ruleAnd') }}</dd>
-            <dt><code>a OR b</code></dt><dd>{{ t('proxy.query.ruleOr') }}</dd>
-            <dt><code>-a</code></dt><dd>{{ t('proxy.query.ruleNot') }}</dd>
-            <dt><code>( … )</code></dt><dd>{{ t('proxy.query.ruleGroup') }}</dd>
-            <dt><code>host:/re/i</code></dt><dd>{{ t('proxy.query.ruleRegex') }}</dd>
-            <dt><code>method:GET,POST</code></dt><dd>{{ t('proxy.query.ruleAny') }}</dd>
-            <dt><code>host:*.x.com</code></dt><dd>{{ t('proxy.query.ruleGlob') }}</dd>
-            <dt><code>status:&gt;=400</code></dt><dd>{{ t('proxy.query.ruleCompare') }}</dd>
-          </dl>
-          <h4>{{ t('proxy.query.fields') }}</h4>
-          <div class="pq-fields">
-            <button v-for="f in FIELDS" :key="f" type="button" class="pq-field mono" @click="insertField(f)">{{ f }}:</button>
-          </div>
-        </section>
-        <section>
-          <h4>{{ t('proxy.query.examples') }}</h4>
-          <button v-for="ex in EXAMPLES" :key="ex.key" type="button" class="pq-example" @click="useExample(ex.q)">
-            <code class="mono">{{ ex.q }}</code>
-            <span>{{ t(`proxy.query.ex.${ex.key}`) }}</span>
-          </button>
-        </section>
+    <Teleport to="body">
+      <div v-if="helpOpen" ref="helpEl" class="pq-help" :style="helpStyle" role="dialog" :aria-label="t('proxy.query.help')">
+        <p class="pq-lead">{{ t('proxy.query.helpLead') }}</p>
+        <div class="pq-help-grid">
+          <section>
+            <h4>{{ t('proxy.query.grammar') }}</h4>
+            <dl class="pq-rules">
+              <dt><code>a b</code></dt><dd>{{ t('proxy.query.ruleAnd') }}</dd>
+              <dt><code>a OR b</code></dt><dd>{{ t('proxy.query.ruleOr') }}</dd>
+              <dt><code>-a</code></dt><dd>{{ t('proxy.query.ruleNot') }}</dd>
+              <dt><code>( … )</code></dt><dd>{{ t('proxy.query.ruleGroup') }}</dd>
+              <dt><code>host:/re/i</code></dt><dd>{{ t('proxy.query.ruleRegex') }}</dd>
+              <dt><code>method:GET,POST</code></dt><dd>{{ t('proxy.query.ruleAny') }}</dd>
+              <dt><code>host:*.x.com</code></dt><dd>{{ t('proxy.query.ruleGlob') }}</dd>
+              <dt><code>status:&gt;=400</code></dt><dd>{{ t('proxy.query.ruleCompare') }}</dd>
+            </dl>
+            <h4>{{ t('proxy.query.fields') }}</h4>
+            <div class="pq-fields">
+              <button v-for="f in FIELDS" :key="f" type="button" class="pq-field mono" @click="insertField(f)">{{ f }}:</button>
+            </div>
+          </section>
+          <section>
+            <h4>{{ t('proxy.query.examples') }}</h4>
+            <button v-for="ex in EXAMPLES" :key="ex.key" type="button" class="pq-example" @click="useExample(ex.q)">
+              <code class="mono">{{ ex.q }}</code>
+              <span>{{ t(`proxy.query.ex.${ex.key}`) }}</span>
+            </button>
+          </section>
+        </div>
+        <p class="pq-foot">{{ t('proxy.query.helpFoot') }}</p>
       </div>
-      <p class="pq-foot">{{ t('proxy.query.helpFoot') }}</p>
-    </div>
+    </Teleport>
   </div>
 </template>
 
@@ -228,6 +287,9 @@ defineExpose({ focus: () => inputEl.value?.focus() })
   animation: pq-spin 0.7s linear infinite;
 }
 @keyframes pq-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .pq-spin { animation: none; }
+}
 .pq-timeout {
   display: inline-grid;
   place-items: center;
@@ -241,16 +303,16 @@ defineExpose({ focus: () => inputEl.value?.focus() })
 }
 .pq-error,
 .pq-help {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--popover-bg);
+  box-shadow: var(--shadow-md);
+}
+.pq-error {
   position: absolute;
   z-index: 30;
   top: calc(100% + 6px);
   left: 0;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--input-bg);
-  box-shadow: var(--shadow-md);
-}
-.pq-error {
   display: grid;
   gap: 6px;
   width: min(420px, 100%);
@@ -272,36 +334,36 @@ defineExpose({ focus: () => inputEl.value?.focus() })
   text-decoration: underline wavy var(--err);
 }
 .pq-help {
-  width: min(720px, 100%);
-  max-height: min(56vh, 460px);
+  position: fixed;
+  z-index: var(--z-popover);
+  max-height: min(62dvh, 460px);
   overflow-y: auto;
-  padding: 14px 16px 12px;
+  padding: 10px 14px;
   color: var(--fg);
   font-size: 12px;
+  box-sizing: border-box;
 }
-.pq-lead { margin: 0 0 10px; color: var(--muted); }
+.pq-lead { margin: 0 0 8px; color: var(--muted); font-size: 11.5px; }
 .pq-help-grid {
   display: grid;
-  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
-  gap: 18px;
-}
-@container (max-width: 680px) {
-  .pq-help-grid { grid-template-columns: 1fr; gap: 12px; }
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
 }
 .pq-help h4 {
-  margin: 0 0 7px;
+  margin: 0 0 5px;
   color: var(--muted-2);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
-.pq-help h4 + * { margin-bottom: 14px; }
+.pq-help h4 + * { margin-bottom: 10px; }
 .pq-rules {
   display: grid;
   grid-template-columns: auto 1fr;
-  gap: 5px 10px;
+  gap: 3px 8px;
   margin: 0;
+  font-size: 11.5px;
 }
 .pq-rules dt { margin: 0; }
 .pq-rules dd { margin: 0; color: var(--muted); }
@@ -325,25 +387,25 @@ defineExpose({ focus: () => inputEl.value?.focus() })
 .pq-field:hover { border-color: color-mix(in srgb, var(--accent) 50%, var(--border)); color: var(--fg-strong); }
 .pq-example {
   display: grid;
-  gap: 3px;
+  gap: 1px;
   width: 100%;
-  padding: 6px 8px;
+  padding: 4px 7px;
   border: 0;
   border-radius: 7px;
   background: transparent;
   text-align: left;
   white-space: normal;
 }
-.pq-example + .pq-example { margin-top: 2px; }
+.pq-example + .pq-example { margin-top: 1px; }
 .pq-example:hover { background: var(--panel-hover); }
 .pq-example code { justify-self: start; word-break: break-all; }
-.pq-example span { color: var(--muted); font-size: 11.5px; }
+.pq-example span { color: var(--muted); font-size: 11px; }
 .pq-foot {
-  margin: 10px 0 0;
-  padding-top: 9px;
+  margin: 8px 0 0;
+  padding-top: 6px;
   border-top: 1px solid var(--border);
   color: var(--muted);
-  font-size: 11.5px;
+  font-size: 11px;
 }
 @media (max-width: 760px) {
   .pq-help-grid { grid-template-columns: 1fr; }

@@ -78,7 +78,13 @@ function hintLabel(hint) {
           </template>
         </span>
         <span class="pd-actions">
-          <button v-if="item.text" type="button" class="ghost tiny" @click="emit('copy', item.text)">{{ t('proxy.copyContent') }}</button>
+          <button
+            v-if="item.text"
+            type="button"
+            class="ghost tiny"
+            :aria-label="`${t('proxy.copyContent')}: ${locationLabel(item.location)}`"
+            @click="emit('copy', item.text)"
+          >{{ t('proxy.copyContent') }}</button>
           <button v-if="ruleActions && (item.cipher_hint || item.error)" type="button" class="ghost tiny" @click="emit('create-rule', item)">
             {{ item.source === 'rule' ? t('proxy.decode.editRule') : t('proxy.decode.createRule') }}
           </button>
@@ -135,6 +141,9 @@ function hintLabel(hint) {
   background: color-mix(in srgb, var(--ok) 15%, transparent);
   color: var(--ok);
 }
+:global(:root[data-theme="light"]) .pd-source.is-rule {
+  color: #065f46;
+}
 .pd-loc {
   max-width: 220px;
   overflow: hidden;
@@ -177,7 +186,7 @@ function hintLabel(hint) {
 .pd-cipher strong { color: var(--warn); font-weight: 600; }
 .pd-cipher span { color: var(--muted); font-size: 11px; }
 .pd-text {
-  max-height: 420px;
+  max-height: min(420px, 45dvh);
   margin: 0;
   padding: 8px 10px;
   overflow: auto;

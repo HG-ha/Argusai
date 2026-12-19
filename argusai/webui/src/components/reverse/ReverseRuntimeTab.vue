@@ -282,10 +282,10 @@ watch(() => props.jobId, () => {
 .rev-info-card {
   padding: 12px 14px;
   border-radius: 10px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
-  background: color-mix(in srgb, var(--fg, #fff) 2%, transparent);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--fg) 2%, transparent);
 }
-.rev-info-card h4, .rev-info-card h5 { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: 0.3px; color: var(--muted, #888); }
+.rev-info-card h4, .rev-info-card h5 { margin: 0; font-size: 11px; text-transform: uppercase; letter-spacing: 0.3px; color: var(--muted); }
 .rev-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
 .rev-info-card dl {
   display: grid;
@@ -294,29 +294,29 @@ watch(() => props.jobId, () => {
   margin: 0;
   font-size: 11.5px;
 }
-.rev-info-card dt { color: var(--muted, #888); }
+.rev-info-card dt { color: var(--muted); }
 .rev-info-card dd { margin: 0; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
-.rev-hash { font-size: 10px; }
+.rev-hash { font-size: 10.5px; }
 .rev-pill {
   display: inline-block;
   padding: 1px 6px;
   border-radius: 3px;
-  font-size: 10px;
-  background: color-mix(in srgb, var(--accent, #4e8cff) 14%, transparent);
-  color: var(--accent, #4e8cff);
+  font-size: 10.5px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
 }
-.rev-muted { color: var(--muted, #888); font-size: 12px; padding: 8px 0; }
-.rev-muted-inline { color: var(--muted, #888); font-size: 11px; }
-.rev-inline-error { color: var(--danger, #f55); font-size: 11px; margin: 4px 0; }
-.rev-inline-tools { margin-left: 6px; font-size: 11px; color: var(--muted, #888); }
+.rev-muted { color: var(--muted); font-size: 12px; padding: 8px 0; }
+.rev-muted-inline { color: var(--muted); font-size: 11px; }
+.rev-inline-error { color: var(--err); font-size: 11px; margin: 4px 0; }
+.rev-inline-tools { margin-left: 6px; font-size: 11px; color: var(--muted); }
 .rev-risk-tag {
   display: inline-block;
   margin-left: 4px;
   padding: 0 5px;
   border-radius: 3px;
-  font-size: 10px;
-  background: color-mix(in srgb, var(--warning, #d29c4a) 16%, transparent);
-  color: var(--warning, #d29c4a);
+  font-size: 10.5px;
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
 }
 .rev-tool-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 4px; }
 .rev-tool-list li {
@@ -326,24 +326,24 @@ watch(() => props.jobId, () => {
   padding: 4px 8px;
   border-radius: 6px;
   font-size: 11px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.15));
+  border: 1px solid var(--border);
 }
-.rev-tool-list li.ok { border-color: color-mix(in srgb, var(--success, #4ad27a) 35%, transparent); }
+.rev-tool-list li.ok { border-color: color-mix(in srgb, var(--ok) 35%, transparent); }
 .rev-tool-list li.miss { opacity: 0.7; }
-.rev-tool-name { font-family: "Cascadia Code", Consolas, monospace; }
-.rev-tool-state { color: var(--muted, #888); font-size: 10px; }
+.rev-tool-name { font-family: var(--mono); }
+.rev-tool-state { color: var(--muted); font-size: 10.5px; }
 .rev-tool-path { opacity: 0.75; word-break: break-all; }
 .rev-decompile-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
 .rev-decompile-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 4px; }
 .rev-decompile-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.rev-decompile-path { font-size: 10px; word-break: break-all; max-width: 100%; }
+.rev-decompile-path { font-size: 10.5px; word-break: break-all; max-width: 100%; }
 .rev-session-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 11.5px; }
 .rev-session-list li { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.rev-session-state { font-size: 10px; text-transform: uppercase; padding: 1px 5px; border-radius: 3px; background: color-mix(in srgb, var(--fg, #fff) 8%, transparent); }
-.rev-session-state[data-state="running"] { color: var(--success, #4ad27a); }
-.rev-session-state[data-state="failed"] { color: var(--danger, #f55); }
-.rev-frida-live { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--border, rgba(127, 127, 127, 0.2)); }
-.rev-link-label { font-size: 11px; color: var(--muted, #888); margin: 6px 0 4px; }
+.rev-session-state { font-size: 10.5px; text-transform: uppercase; padding: 1px 5px; border-radius: 3px; background: color-mix(in srgb, var(--fg) 8%, transparent); }
+.rev-session-state[data-state="running"] { color: var(--ok); }
+.rev-session-state[data-state="failed"] { color: var(--err); }
+.rev-frida-live { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--border); }
+.rev-link-label { font-size: 11px; color: var(--muted); margin: 6px 0 4px; }
 .rev-link-list { list-style: none; margin: 0 0 8px; padding: 0; font-size: 11px; }
 .rev-link-list li { padding: 2px 0; }
 .rev-agent-hint {
@@ -351,8 +351,8 @@ watch(() => props.jobId, () => {
   padding: 10px 12px;
   border-radius: 8px;
   font-size: 11.5px;
-  color: var(--muted, #888);
-  border: 1px dashed color-mix(in srgb, var(--accent, #4e8cff) 30%, transparent);
-  background: color-mix(in srgb, var(--accent, #4e8cff) 5%, transparent);
+  color: var(--muted);
+  border: 1px dashed color-mix(in srgb, var(--accent) 30%, transparent);
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
 }
 </style>

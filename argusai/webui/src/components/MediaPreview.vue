@@ -87,6 +87,7 @@ const previewHint = computed(() => {
 
 const textContentRef = ref(null)
 const textWrapRef = ref(null)
+const selectionMenuRef = ref(null)
 const previewSelection = ref(null)
 const wholeFilePillMode = ref(false)
 const PILL_W = 168
@@ -394,6 +395,28 @@ async function copyTextSelection() {
   hideSelectionAnchor()
 }
 
+function onSelectionMenuKeydown(event) {
+  if (isImeKeydown(event)) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    hideSelectionAnchor()
+    return
+  }
+  const items = Array.from(selectionMenuRef.value?.querySelectorAll?.('button:not(:disabled)') || [])
+  if (!items.length) return
+  const idx = items.indexOf(document.activeElement)
+  let next = null
+  if (event.key === 'ArrowDown') next = items[(idx + 1 + items.length) % items.length]
+  else if (event.key === 'ArrowUp') next = items[(idx - 1 + items.length) % items.length]
+  else if (event.key === 'Home') next = items[0]
+  else if (event.key === 'End') next = items[items.length - 1]
+  if (!next) return
+  event.preventDefault()
+  event.stopPropagation()
+  next.focus()
+}
+
 function handleContextMenu(event) {
   if (!captureTextSelection()) {
     clearTextSelection()
@@ -403,6 +426,9 @@ function handleContextMenu(event) {
   recordSelectionPointer(event)
   wholeFilePillMode.value = false
   showSelectionMenu(event)
+  nextTick(() => {
+    selectionMenuRef.value?.querySelector?.('button:not(:disabled)')?.focus()
+  })
 }
 
 async function askTextSelection() {
@@ -473,9 +499,13 @@ function stopDrag() {
 
 function trapPreviewFocus(e) {
   if (e.key !== 'Tab' || !previewShellRef.value) return
-  const focusable = Array.from(previewShellRef.value.querySelectorAll(
-    'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), iframe, [tabindex]:not([tabindex="-1"])',
-  )).filter(el => el.getClientRects().length > 0)
+  const selector = 'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), iframe, [tabindex]:not([tabindex="-1"])'
+  const isVisible = el => el.getClientRects().length > 0
+  const roots = [previewShellRef.value]
+  document.querySelectorAll('.sb-explain-popover').forEach((pop) => {
+    if (isVisible(pop)) roots.push(pop)
+  })
+  const focusable = roots.flatMap(root => Array.from(root.querySelectorAll(selector))).filter(isVisible)
   if (!focusable.length) {
     e.preventDefault()
     previewShellRef.value.focus()
@@ -483,10 +513,15 @@ function trapPreviewFocus(e) {
   }
   const first = focusable[0]
   const last = focusable[focusable.length - 1]
-  if (e.shiftKey && document.activeElement === first) {
+  const active = document.activeElement
+  const inside = roots.some(root => root.contains(active))
+  if (!inside) {
+    e.preventDefault()
+    ;(e.shiftKey ? last : first).focus()
+  } else if (e.shiftKey && active === first) {
     e.preventDefault()
     last.focus()
-  } else if (!e.shiftKey && document.activeElement === last) {
+  } else if (!e.shiftKey && active === last) {
     e.preventDefault()
     first.focus()
   }
@@ -1065,12 +1100,15 @@ onUnmounted(() => {
             </div>
             <div
               v-if="selectionMenu.visible"
+              ref="selectionMenuRef"
               class="preview-selection-menu"
               :style="selectionMenuStyle"
               role="menu"
+              tabindex="-1"
               @pointerdown.prevent.stop
               @pointerup.prevent.stop
               @click.stop
+              @keydown="onSelectionMenuKeydown"
             >
               <button type="button" role="menuitem" @click.prevent.stop="copyTextSelection">{{ t('common.copy') }}</button>
               <button
@@ -1108,8 +1146,7 @@ onUnmounted(() => {
   right: 0;
   bottom: 0;
   left: 0;
-  /* Layer stack: sandbox 40 < preview 44 < assistant FAB 45 < assistant panel 50 */
-  z-index: 55;
+  z-index: var(--z-media);
   display: flex;
   align-items: stretch;
   justify-content: stretch;
@@ -1126,7 +1163,7 @@ onUnmounted(() => {
   flex-direction: column;
   overflow: hidden;
   color: var(--fg);
-  background: var(--panel);
+  background: var(--card-bg);
   border: 1px solid var(--border-strong, var(--border));
   border-radius: 14px;
   box-shadow: var(--shadow-md);
@@ -1139,7 +1176,7 @@ onUnmounted(() => {
   gap: 14px;
   padding: 12px 14px;
   border-bottom: 1px solid var(--border);
-  background: color-mix(in srgb, var(--panel) 94%, var(--panel-2) 6%);
+  background: var(--chrome);
 }
 .media-preview-title {
   flex: 1 1 260px;
@@ -1212,11 +1249,11 @@ onUnmounted(() => {
   color: var(--fg);
   font-size: 12px;
 }
-.tiny {
+.media-preview-shell .tiny {
   padding: 5px 9px;
   font-size: 12px;
 }
-.tiny.active {
+.media-preview-shell .tiny.active {
   border-color: var(--accent, #4e8cff);
   color: var(--accent, #4e8cff);
 }
@@ -1310,7 +1347,7 @@ onUnmounted(() => {
   overflow: auto;
   color: var(--fg);
   background: var(--bg-sunken);
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 12px;
   line-height: 1.55;
   white-space: pre-wrap;
@@ -1398,7 +1435,7 @@ onUnmounted(() => {
   padding: 4px;
   border-radius: 10px;
   border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--card-bg, var(--panel)) 96%, transparent);
+  background: var(--popover-bg);
   box-shadow: var(--shadow-md);
 }
 .preview-selection-menu button {
@@ -1417,9 +1454,6 @@ onUnmounted(() => {
 .preview-selection-menu button:disabled {
   opacity: 0.45;
   cursor: not-allowed;
-}
-.media-preview-textwrap :deep(.sb-explain-popover) {
-  z-index: 22;
 }
 /* Floating selection pills anchored near the pointer. */
 .text-selection-pill {
@@ -1458,50 +1492,6 @@ onUnmounted(() => {
   color: var(--fg-strong, var(--fg));
 }
 
-.media-preview-foot {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 10px;
-  padding: 12px 16px;
-  border-top: 1px solid var(--border);
-  background: color-mix(in srgb, var(--panel) 94%, #000 6%);
-}
-.preview-foot-pill {
-  padding: 6px 16px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
-  background: color-mix(in srgb, var(--accent-2, var(--accent)) 92%, #000 8%);
-  color: #fff;
-  font-size: 12px;
-  font-weight: 600;
-  cursor: pointer;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
-  white-space: nowrap;
-}
-.preview-foot-pill.muted {
-  border-color: var(--border);
-  background: color-mix(in srgb, var(--panel-2, var(--panel)) 88%, transparent);
-  color: var(--fg);
-  font-weight: 500;
-  box-shadow: none;
-}
-.preview-foot-pill:hover:not(:disabled) {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #fff;
-}
-.preview-foot-pill.muted:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--accent) 14%, var(--panel));
-  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
-  color: var(--fg-strong, var(--fg));
-}
-.preview-foot-pill:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
 .media-preview-state {
   width: min(440px, calc(100% - 32px));
   display: grid;
@@ -1510,7 +1500,7 @@ onUnmounted(() => {
   padding: 28px;
   border: 1px solid var(--border);
   border-radius: 12px;
-  background: color-mix(in srgb, var(--panel) 94%, transparent);
+  background: var(--card-bg);
   color: var(--muted);
   text-align: center;
 }
@@ -1620,7 +1610,7 @@ onUnmounted(() => {
 
 @media (prefers-reduced-motion: reduce) {
   .media-preview-spinner {
-    animation-duration: 1.8s;
+    animation: none;
   }
 }
 

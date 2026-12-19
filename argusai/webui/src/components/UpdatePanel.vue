@@ -157,7 +157,7 @@ onMounted(() => refreshUpdateStatus())
 .update-heading p, .update-hint { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.65; }
 .update-status { margin: 16px 0 8px; font-size: 14px; color: var(--fg-strong); }
 .update-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
-.update-error { margin: 10px 0; color: var(--danger, #dc5353); font-size: 13px; overflow-wrap: anywhere; }
+.update-error { margin: 10px 0; color: var(--err); font-size: 13px; overflow-wrap: anywhere; }
 .update-notes { margin: 16px 0; border-top: 1px solid var(--border); padding-top: 14px; }
 .update-notes summary { cursor: pointer; color: var(--fg-strong); font-size: 13px; }
 .update-note-body { max-height: 260px; overflow: auto; overflow-wrap: anywhere; margin-top: 10px; font-size: 13px; line-height: 1.7; }
@@ -173,5 +173,5 @@ onMounted(() => refreshUpdateStatus())
 .update-progress span { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .update-preference { display: flex; align-items: center; gap: 8px; margin: 18px 0 5px; font-size: 13px; color: var(--fg); }
 .update-preference input { accent-color: var(--accent); }
-@media (max-width: 620px) { .update-panel { padding: 18px; } .update-heading { flex-wrap: wrap; align-items: flex-start; } }
+@container workbench-main (max-width: 620px) { .update-panel { padding: 18px; } .update-heading { flex-wrap: wrap; align-items: flex-start; } }
 </style>

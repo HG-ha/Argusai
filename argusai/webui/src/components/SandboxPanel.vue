@@ -244,6 +244,7 @@
               <div class="sb-move-row">
                 <input
                   v-model="moveDestination"
+                  type="text"
                   :aria-label="t('explorer.moveDestAria')"
                   :placeholder="t('explorer.moveDestPlaceholder')"
                   @keydown="onMoveDestKeydown"
@@ -322,7 +323,7 @@
 </template>
 
 <script setup>
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api.js'
 import { t } from '../i18n.js'
 import { showToast } from '../state.js'
@@ -842,6 +843,27 @@ watch(() => props.sessionId, (sid) => {
   if (viewMode.value === 'flat' || searchTerm.value.trim()) prepareFlatData()
 })
 
+function onGlobalKeydown(event) {
+  if (!state.open || event.key !== 'Escape' || event.defaultPrevented || isImeKeydown(event)) return
+  if (
+    ctxMenu.value.open
+    || document.querySelector('.sb-ctx-menu, .sb-explain-popover, .media-preview-overlay, .tm-overlay, .workbench-overlay, .n-dialog, .n-modal, .n-popconfirm, .n-base-select-menu, .n-dropdown-menu, [role="dialog"][aria-modal="true"]')
+  ) {
+    return
+  }
+  event.preventDefault()
+  event.stopPropagation()
+  closeWorkspace()
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', onGlobalKeydown)
+})
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onGlobalKeydown)
+})
+
 watch(searchTerm, (term) => {
   if (String(term || '').trim()) prepareFlatData()
 })
@@ -850,13 +872,13 @@ watch(searchTerm, (term) => {
 <style scoped>
 .sandbox-workspace {
   position: fixed;
-  /* Below assistant fab (45) and panel (50) — sandbox is a tool pane, not a global launcher. */
-  z-index: 40;
+  /* Workspace pane below docked assistant (--z-assistant: 1000) and modals. */
+  z-index: var(--z-workspace);
   display: flex;
   flex-direction: column;
   container-name: sandbox-panel;
   container-type: inline-size;
-  background: color-mix(in srgb, var(--panel) 96%, var(--bg-sunken));
+  background: var(--card-bg);
   border: 1px solid var(--border-strong, var(--border));
   border-radius: 14px;
   overflow: visible;
@@ -1060,7 +1082,7 @@ watch(searchTerm, (term) => {
 }
 .sb-head-copy small {
   color: var(--muted-2);
-  font-size: 9px;
+  font-size: 10.5px;
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -1137,7 +1159,7 @@ watch(searchTerm, (term) => {
   min-width: 0;
   overflow: hidden;
   color: var(--fg);
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1263,9 +1285,10 @@ watch(searchTerm, (term) => {
   color: var(--muted-2);
 }
 .sb-searchbox:focus-within {
-  outline: none;
-  border-color: color-mix(in srgb, var(--accent) 62%, var(--border));
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 12%, transparent);
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent);
 }
 .sb-searchbox > svg {
   width: 13px;
@@ -1417,8 +1440,12 @@ watch(searchTerm, (term) => {
   color: var(--fg);
 }
 .sb-move-row input:focus {
-  outline: none;
   border-color: color-mix(in srgb, var(--accent) 58%, var(--border));
+}
+.sb-move-row input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-color: var(--accent);
 }
 
 .sb-tree-scroll {
@@ -1446,7 +1473,7 @@ watch(searchTerm, (term) => {
   margin: 0;
 }
 .sb-empty.error { color: var(--err); }
-.sb-empty .muted { margin-top: 4px; opacity: 0.6; font-size: 11px; }
+.sb-empty .muted { margin-top: 4px; color: var(--muted-2); font-size: 11px; }
 .sb-empty .link {
   margin-top: 8px;
   background: none;
@@ -1502,7 +1529,7 @@ watch(searchTerm, (term) => {
 
 @media (prefers-reduced-motion: reduce) {
   .sb-tool-btn svg.spinning {
-    animation-duration: 1.5s;
+    animation: none;
   }
   .sb-contextbar,
   .sb-splitter::after,

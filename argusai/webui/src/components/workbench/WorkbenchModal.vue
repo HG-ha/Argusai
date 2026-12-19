@@ -11,7 +11,7 @@ const modalStack = globalThis.__argusModalStack || (globalThis.__argusModalStack
 function hasTransientPopupOpen() {
   if (typeof document === 'undefined') return false
   const nodes = document.querySelectorAll(
-    '.list-dd-menu--portal, .locale-dd-menu, .n-base-select-menu, .n-dropdown-menu, .n-dialog, .n-popconfirm',
+    '.list-dd-menu--portal, .locale-dd-menu, .pq-help, .proxy-menu, .sb-ctx-menu, .sb-explain-popover, .n-base-select-menu, .n-dropdown-menu, .n-dialog, .n-popconfirm',
   )
   return [...nodes].some(el => el.getClientRects?.().length > 0)
 }
@@ -50,7 +50,7 @@ function focusableElements() {
   return [...(shell.value?.querySelectorAll?.(
     'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), '
     + 'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-  ) || [])].filter(el => !el.hidden && el.getAttribute('aria-hidden') !== 'true')
+  ) || [])].filter(el => !el.hidden && el.getAttribute('aria-hidden') !== 'true' && el.getClientRects().length > 0)
 }
 
 const modalToken = Symbol('workbench-modal')
@@ -190,7 +190,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   border: 1px solid var(--border-strong, var(--border));
   border-radius: 16px;
-  background: var(--card-bg, var(--panel));
+  background: var(--popover-bg);
   color: var(--fg);
   box-shadow: var(--shadow-md);
 }
@@ -250,6 +250,7 @@ onBeforeUnmount(() => {
   min-height: 0;
   overflow: auto;
   padding: 16px 18px;
+  container-type: inline-size;
 }
 .workbench-modal-foot {
   display: flex;

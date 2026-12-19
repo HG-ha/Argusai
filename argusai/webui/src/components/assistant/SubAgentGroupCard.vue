@@ -348,8 +348,8 @@ const groupEyebrow = computed(() => (hasTeams.value ? t('subAgentGroup.teamEyebr
               <strong>{{ agent.role || t('subAgentGroup.unknownRole') }}</strong>
               <span class="state-text">{{ statusLabel(agent) }}</span>
             </span>
-            <span class="subagent-objective">{{ agent.objective || t('subAgentGroup.unknownObjective') }}</span>
-            <span class="subagent-summary">{{ summaryFor(agent) }}</span>
+            <span class="subagent-objective" :title="agent.objective || t('subAgentGroup.unknownObjective')">{{ agent.objective || t('subAgentGroup.unknownObjective') }}</span>
+            <span class="subagent-summary" :title="summaryFor(agent)">{{ summaryFor(agent) }}</span>
           </span>
           <span v-if="progressFor(agent)" class="subagent-progress-copy">
             <span
@@ -385,17 +385,17 @@ const groupEyebrow = computed(() => (hasTeams.value ? t('subAgentGroup.teamEyebr
           >
             <div class="request-title">
               <span class="request-kind" :class="`kind-${row.kind}`">{{ requestTypeLabel(row) }}</span>
-              <strong>{{ requestName(row) }}</strong>
+              <strong :title="requestName(row)">{{ requestName(row) }}</strong>
               <span class="risk-chip" :class="`risk-${String(requestRisk(row) || 'unknown').toLowerCase()}`">
                 {{ t('subAgentGroup.riskValue', { risk: valueOrUnknown(requestRisk(row)) }) }}
               </span>
             </div>
             <dl class="request-facts">
-              <div><dt>{{ t('subAgentGroup.factName') }}</dt><dd><code>{{ requestName(row) }}</code></dd></div>
-              <div><dt>{{ t('subAgentGroup.factArguments') }}</dt><dd><code>{{ valueOrUnknown(requestArguments(row)) }}</code></dd></div>
-              <div><dt>{{ t('subAgentGroup.factScope') }}</dt><dd>{{ valueOrUnknown(requestScope(agent, row)) }}</dd></div>
-              <div><dt>{{ t('subAgentGroup.factPermission') }}</dt><dd>{{ valueOrUnknown(requestPermission(agent, row)) }}</dd></div>
-              <div><dt>{{ t('subAgentGroup.factRisk') }}</dt><dd>{{ valueOrUnknown(requestRisk(row)) }}</dd></div>
+              <div><dt>{{ t('subAgentGroup.factName') }}</dt><dd :title="requestName(row)"><code>{{ requestName(row) }}</code></dd></div>
+              <div><dt>{{ t('subAgentGroup.factArguments') }}</dt><dd :title="valueOrUnknown(requestArguments(row))"><code>{{ valueOrUnknown(requestArguments(row)) }}</code></dd></div>
+              <div><dt>{{ t('subAgentGroup.factScope') }}</dt><dd :title="valueOrUnknown(requestScope(agent, row))">{{ valueOrUnknown(requestScope(agent, row)) }}</dd></div>
+              <div><dt>{{ t('subAgentGroup.factPermission') }}</dt><dd :title="valueOrUnknown(requestPermission(agent, row))">{{ valueOrUnknown(requestPermission(agent, row)) }}</dd></div>
+              <div><dt>{{ t('subAgentGroup.factRisk') }}</dt><dd :title="valueOrUnknown(requestRisk(row))">{{ valueOrUnknown(requestRisk(row)) }}</dd></div>
             </dl>
           </section>
 
@@ -448,9 +448,9 @@ const groupEyebrow = computed(() => (hasTeams.value ? t('subAgentGroup.teamEyebr
   min-width: 0;
   margin: 10px 0 4px;
   overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  border: 1px solid var(--border);
   border-radius: 14px;
-  background: color-mix(in srgb, var(--panel-2) 72%, var(--card-bg));
+  background: var(--card-bg);
   color: var(--fg);
 }
 .subagent-group-head,

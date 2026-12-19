@@ -31,12 +31,15 @@ def snapshot(controller, session_id='', include_history=True):
         controller.chat_session_id = sid
     history = controller.api.get_assistant_history(sid).get('history', []) if sid and include_history else []
     messages = []
-    for item in history[-30:]:
+    for item in reversed(history):
         content = item.get('content', '')
         if isinstance(content, list):
             content = '\n'.join(str(block.get('text', '')) for block in content if isinstance(block, dict) and block.get('type') == 'text')
         if content:
             messages.append({'role': item['role'], 'text': str(content)[-16000:]})
+            if len(messages) >= 12:
+                break
+    messages.reverse()
     hub = getattr(controller.api, '_assistant_stream_hub', None)
     active = []
     if hub is not None:
@@ -45,13 +48,18 @@ def snapshot(controller, session_id='', include_history=True):
         for rid, record in records:
             if record.get('session_id') == sid and not record.get('done'):
                 active.append(rid)
+    selected_rows = list(rows[:50])
+    if sid and not any(str(row['id']) == sid for row in selected_rows):
+        selected = next((row for row in rows if str(row['id']) == sid), None)
+        if selected is not None:
+            selected_rows.append(selected)
     return {'ok': True, 'session_id': sid, 'messages': messages,
             'snap': bool(getattr(controller.api.settings_mgr.get(), 'gui_pet_snap', False)),
             'active_run': active[-1] if active else '',
             'pending': _pending(controller, sid) or any(str(row['id']) == sid and row.get('pending_count') for row in rows),
             'sessions': [{'id': row['id'], 'name': row.get('name') or 'Agent 对话',
                           'running': bool(row.get('is_running')), 'pending': bool(row.get('pending_count'))}
-                         for row in rows[:50]]}
+                         for row in selected_rows]}
 
 
 def send(controller, session_id, message):

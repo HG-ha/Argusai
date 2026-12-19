@@ -955,8 +955,8 @@ onUnmounted(() => {
       @select-all="mcpSelectAllFiltered(true)"
       @clear="mcpClearSelection()"
     >
-      <button type="button" class="ghost list-batch-btn" @click="batchSetEnabled(true)">{{ t('mcp.enabledYes') }}</button>
-      <button type="button" class="ghost list-batch-btn" @click="batchSetEnabled(false)">{{ t('mcp.enabledNo') }}</button>
+      <button type="button" class="ghost list-batch-btn" @click="batchSetEnabled(true)">{{ t('mcp.enable') }}</button>
+      <button type="button" class="ghost list-batch-btn" @click="batchSetEnabled(false)">{{ t('mcp.disable') }}</button>
       <button type="button" class="danger list-batch-btn" @click="batchDeleteServers">{{ t('common.delete') }}</button>
     </ListBatchBar>
     <div v-if="loading" class="muted" style="padding: 20px; text-align: center">{{ t('common.loading') }}</div>
@@ -975,74 +975,97 @@ onUnmounted(() => {
           class="list-item mcp-server-card"
           :class="{ sel: mcpIsSelected(server.id), selected: mcpIsSelected(server.id) }"
         >
-          <div class="mcp-server-head">
-            <div class="mcp-server-identity">
-              <div class="mcp-server-name">
-                <input
-                  class="list-row-check"
-                  type="checkbox"
-                  :checked="mcpIsSelected(server.id)"
-                  @click.stop
-                  @change="mcpToggle(server.id, $event.target.checked)"
-                />
-                {{ server.name || server.id }}
-                <span class="mcp-transport-badge">{{ transportLabel(server.transport) }}</span>
-                <span v-if="isRiskyServer(server)" class="mcp-risk-badge">{{ t('mcp.highRiskBadge') }}</span>
+          <div class="mcp-card-layout">
+            <div class="mcp-card-main">
+              <div class="mcp-server-head">
+                <div class="mcp-server-name">
+                  <input
+                    class="list-row-check"
+                    type="checkbox"
+                    :checked="mcpIsSelected(server.id)"
+                    :aria-label="server.name || server.id"
+                    @click.stop
+                    @change="mcpToggle(server.id, $event.target.checked)"
+                  />
+                  <span class="mcp-name-text" :title="server.name || server.id">{{ server.name || server.id }}</span>
+                  <span class="mcp-transport-badge">{{ transportLabel(server.transport) }}</span>
+                  <span v-if="isRiskyServer(server)" class="mcp-risk-badge">{{ t('mcp.highRiskBadge') }}</span>
+                  <span :class="['mcp-status', effectiveStatus(server)]">
+                    <span v-if="effectiveStatus(server) === 'pending'" class="dot-spinner"></span>
+                    {{ statusLabel(server) }}
+                    <span v-if="server.last_probe?.elapsed_ms && effectiveStatus(server) === 'alive'" class="muted">
+                      {{ server.last_probe.elapsed_ms }}ms
+                    </span>
+                  </span>
+                  <code class="mcp-id-code">{{ server.id }}</code>
+                  <span v-if="server.server_info?.name" class="mcp-real-name">
+                    {{ server.server_info.name }}<span v-if="server.server_info.version">@{{ server.server_info.version }}</span>
+                  </span>
+                </div>
               </div>
-              <code>{{ server.id }}</code>
-              <div v-if="server.server_info?.name" class="mcp-real-name">
-                <span class="muted">{{ t('mcp.serverInfoLabel') }}:</span>
-                <code>{{ server.server_info.name }}<span v-if="server.server_info.version">@{{ server.server_info.version }}</span></code>
+
+              <div v-if="server.transport === 'stdio'" class="mcp-command" :title="[server.command || t('mcp.unknownCommand'), ...(server.args || [])].join(' ').trim()">
+                <code>{{ [server.command || t('mcp.unknownCommand'), ...(server.args || [])].join(' ').trim() }}</code>
               </div>
+              <div v-else class="mcp-command" :title="server.url || t('mcp.unknownUrl')">
+                <code>{{ server.url || t('mcp.unknownUrl') }}</code>
+              </div>
+
+              <div class="mcp-facts-inline">
+                <span class="mcp-fact"><span class="mcp-fact-k">{{ t('mcp.source') }}</span> <span class="mcp-fact-v" :title="provenanceSource(server)">{{ provenanceSource(server) }}</span></span>
+                <span class="mcp-fact"><span class="mcp-fact-k">{{ t('mcp.version') }}</span> <span class="mcp-fact-v">{{ detectedVersion(server) }}</span></span>
+                <span class="mcp-fact"><span class="mcp-fact-k">{{ t('mcp.permissions') }}</span> <span class="mcp-fact-v" :title="permissionSummary(server)">{{ permissionSummary(server) }}</span></span>
+                <span class="mcp-fact">
+                  <span class="mcp-fact-k">{{ server.transport === 'stdio' ? t('mcp.envVars') : t('mcp.authHeadersLabel') }}</span>
+                  <span class="mcp-fact-v" :title="server.transport === 'stdio' ? envSummary(server) : headerSummary(server)">
+                    {{ server.transport === 'stdio' ? envSummary(server) : headerSummary(server) }}
+                  </span>
+                </span>
+                <span class="mcp-fact"><span class="mcp-fact-k">{{ t('mcp.timeout') }}</span> <span class="mcp-fact-v">{{ server.timeout_seconds || t('mcp.unknown') }}<template v-if="server.timeout_seconds">s</template></span></span>
+                <span v-if="server.transport === 'stdio' && server.cwd" class="mcp-fact"><span class="mcp-fact-k">{{ t('mcp.cwd') }}</span> <span class="mcp-fact-v mono" :title="server.cwd">{{ server.cwd }}</span></span>
+                <span class="mcp-fact"><span class="mcp-fact-v">{{ probeMeta(server) }}</span></span>
+              </div>
+
+              <div v-if="health[server.id]?.runtime" class="mcp-runtime">
+                <span v-if="health[server.id].runtime.node_source" :title="health[server.id].runtime.runtime_dir || ''">
+                  Node: {{ nodeSourceLabel(health[server.id].runtime.node_source) }}
+                </span>
+                <span v-if="health[server.id].runtime.url_origin">
+                  {{ t('mcp.endpointOrigin') }}: {{ health[server.id].runtime.url_origin }}
+                </span>
+                <span v-if="health[server.id].runtime.auth_header_keys?.length">
+                  {{ t('mcp.authHeaders') }}: {{ health[server.id].runtime.auth_header_keys.join(', ') }}
+                </span>
+              </div>
+
+              <p v-if="server.notes" class="mcp-notes" :title="server.notes">{{ server.notes }}</p>
             </div>
-            <span :class="['mcp-status', effectiveStatus(server)]">
-              <span v-if="effectiveStatus(server) === 'pending'" class="dot-spinner"></span>
-              {{ statusLabel(server) }}
-              <span v-if="server.last_probe?.elapsed_ms && effectiveStatus(server) === 'alive'" class="muted">
-                ({{ server.last_probe.elapsed_ms }}ms)
-              </span>
-            </span>
+
+            <div class="mcp-actions">
+              <button
+                type="button"
+                class="ghost small mcp-tools-trigger"
+                :disabled="toolsLoading && toolsServer?.id === server.id"
+                :title="server.enabled === false ? t('mcp.toolsDisabledTitle') : t('mcp.toolsConnectTitle')"
+                @click="openServerTools(server)"
+              >
+                {{ toolsLoading && toolsServer?.id === server.id ? t('mcp.readingTools') : t('mcp.toolsList') }}
+              </button>
+              <button type="button" class="ghost small" @click="serverToForm(server)">{{ t('mcp.edit') }}</button>
+              <button type="button" class="ghost small" :disabled="testing[server.id] || server.enabled === false" @click="testServer(server)">
+                {{ testing[server.id] ? t('mcp.testing') : t('mcp.test') }}
+              </button>
+              <button
+                type="button"
+                :class="[server.enabled === false && isRiskyServer(server) ? 'danger' : 'ghost', 'small']"
+                @click="toggleServerEnabled(server)"
+              >
+                {{ server.enabled === false && isRiskyServer(server) ? t('mcp.reviewAndEnable') : (server.enabled === false ? t('mcp.enable') : t('mcp.disable')) }}
+              </button>
+              <button type="button" class="danger small" @click="deleteServer(server)">{{ t('common.delete') }}</button>
+            </div>
           </div>
 
-          <div v-if="server.transport === 'stdio'" class="mcp-command" :title="t('mcp.actualCommand')">
-            <code>{{ server.command || t('mcp.unknownCommand') }}</code>
-            <span v-for="arg in server.args || []" :key="arg">{{ arg }}</span>
-          </div>
-          <div v-else class="mcp-command">
-            <code>{{ server.url || t('mcp.unknownUrl') }}</code>
-          </div>
-
-          <div class="mcp-service-facts">
-            <span><small>{{ t('mcp.source') }}</small><b :title="provenanceSource(server)">{{ provenanceSource(server) }}</b></span>
-            <span><small>{{ t('mcp.version') }}</small><b>{{ detectedVersion(server) }}</b></span>
-            <span><small>{{ t('mcp.permissions') }}</small><b :title="permissionSummary(server)">{{ permissionSummary(server) }}</b></span>
-            <span>
-              <small>{{ server.transport === 'stdio' ? t('mcp.envVars') : t('mcp.authHeadersLabel') }}</small>
-              <b :title="server.transport === 'stdio' ? envSummary(server) : headerSummary(server)">
-                {{ server.transport === 'stdio' ? envSummary(server) : headerSummary(server) }}
-              </b>
-            </span>
-          </div>
-
-          <div class="mcp-meta">
-            <span>{{ t('mcp.timeout') }}: {{ server.timeout_seconds || t('mcp.unknown') }}<template v-if="server.timeout_seconds">s</template></span>
-            <span v-if="server.transport === 'stdio' && server.cwd">{{ t('mcp.cwd') }}: {{ server.cwd }}</span>
-            <span>{{ probeMeta(server) }}</span>
-          </div>
-
-          <div v-if="health[server.id]?.runtime" class="mcp-runtime">
-            <span v-if="health[server.id].runtime.node_source" :title="health[server.id].runtime.runtime_dir || ''">
-              Node: {{ nodeSourceLabel(health[server.id].runtime.node_source) }}
-            </span>
-            <span v-if="health[server.id].runtime.url_origin">
-              {{ t('mcp.endpointOrigin') }}: {{ health[server.id].runtime.url_origin }}
-            </span>
-            <span v-if="health[server.id].runtime.auth_header_keys?.length">
-              {{ t('mcp.authHeaders') }}: {{ health[server.id].runtime.auth_header_keys.join(', ') }}
-            </span>
-          </div>
-
-          <p v-if="server.notes" class="mcp-notes" :title="server.notes">{{ server.notes }}</p>
           <div v-if="probeError(server)" class="mcp-error">
             <div>
               <strong>{{ t('mcp.probeFailedTitle') }}</strong>
@@ -1053,29 +1076,6 @@ onUnmounted(() => {
               <button type="button" class="ghost small" :disabled="testing[server.id] || server.enabled === false" @click="testServer(server)">{{ t('mcp.retest') }}</button>
               <button type="button" class="ghost small" @click="serverToForm(server)">{{ t('mcp.editFix') }}</button>
             </div>
-          </div>
-          <div class="mcp-actions">
-            <button
-              type="button"
-              class="ghost small mcp-tools-trigger"
-              :disabled="toolsLoading && toolsServer?.id === server.id"
-              :title="server.enabled === false ? t('mcp.toolsDisabledTitle') : t('mcp.toolsConnectTitle')"
-              @click="openServerTools(server)"
-            >
-              {{ toolsLoading && toolsServer?.id === server.id ? t('mcp.readingTools') : t('mcp.toolsList') }}
-            </button>
-            <button type="button" class="ghost small" @click="serverToForm(server)">{{ t('mcp.edit') }}</button>
-            <button type="button" class="ghost small" :disabled="testing[server.id] || server.enabled === false" @click="testServer(server)">
-              {{ testing[server.id] ? t('mcp.testing') : t('mcp.test') }}
-            </button>
-            <button
-              type="button"
-              :class="[server.enabled === false && isRiskyServer(server) ? 'danger' : 'ghost', 'small']"
-              @click="toggleServerEnabled(server)"
-            >
-              {{ server.enabled === false && isRiskyServer(server) ? t('mcp.reviewAndEnable') : (server.enabled === false ? t('mcp.enabledYes') : t('mcp.enabledNo')) }}
-            </button>
-            <button type="button" class="danger small" @click="deleteServer(server)">{{ t('common.delete') }}</button>
           </div>
         </article>
       </div>
@@ -1539,8 +1539,6 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
-.panel-head h2 { margin: 0; font-size: 16px; }
 .row { margin-bottom: 12px; }
 .row.split { display: grid; gap: 12px; grid-template-columns: 1fr 1fr; }
 .row label { display: block; font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
@@ -1549,86 +1547,205 @@ onUnmounted(() => {
 .mcp-switch { display: flex; align-items: center; gap: 8px; min-height: 36px; color: var(--text-muted); }
 .policy-flags { display: flex; flex-direction: column; gap: 4px; }
 .policy-toggle { margin-bottom: 4px; }
-.policy-block { border: 1px solid var(--border); border-radius: 12px; padding: 12px; background: rgba(127, 127, 127, 0.04); margin-bottom: 12px; }
+.policy-block { border: 1px solid var(--border); border-radius: 12px; padding: 12px; background: var(--panel-2); margin-bottom: 12px; }
 .hint { margin: 6px 0 0; color: var(--text-muted); font-size: 12px; }
-.actions, .mcp-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-.small { padding: 6px 10px; font-size: 12px; }
-.danger { border: 1px solid color-mix(in srgb, var(--err) 35%, var(--border)); background: color-mix(in srgb, var(--err) 10%, transparent); color: var(--err); border-radius: 10px; }
+.actions, .mcp-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.small { height: 26px; padding: 0 8px; font-size: 11.5px; border-radius: 6px; display: inline-flex; align-items: center; }
+.mcp-actions button.ghost { border: 1px solid var(--border); background: transparent; color: var(--muted); }
+.mcp-actions button.ghost:hover:not(:disabled) { border-color: var(--border-strong); background: var(--panel-hover); color: var(--fg-strong); }
+.mcp-actions button.danger { border: 1px solid color-mix(in srgb, var(--err) 30%, var(--border)); background: transparent; color: var(--err); border-radius: 6px; }
+.mcp-actions button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--err) 10%, transparent); border-color: color-mix(in srgb, var(--err) 48%, var(--border)); }
 .mcp-server-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
   align-content: start;
 }
-.mcp-server-card { border: 1px solid var(--border); border-radius: 10px; padding: 9px 12px; background: var(--card-bg, rgba(127, 127, 127, 0.04)); display: flex; flex-direction: column; box-shadow: none; }
-.mcp-server-card.selected { border-color: color-mix(in srgb, var(--accent) 30%, var(--border)); background: color-mix(in srgb, var(--accent) 8%, var(--card-bg, rgba(127, 127, 127, 0.04))); }
-.mcp-server-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 5px; }
-.mcp-server-identity { min-width: 0; }
-.mcp-server-name { font-weight: 600; font-size: 13px; margin-bottom: 3px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.mcp-transport-badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: rgba(99, 102, 241, 0.14); color: #6366f1; font-weight: 600; }
-.mcp-risk-badge {
-  padding: 2px 7px; border-radius: 6px;
-  color: var(--err); background: color-mix(in srgb, var(--err) 11%, transparent);
-  font-size: 10px; font-weight: 600;
+.mcp-server-card {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px 12px;
+  background: var(--card-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-shadow: none;
+  transition: border-color 140ms ease, background 140ms ease;
 }
-.mcp-status { border-radius: 999px; padding: 4px 9px; font-size: 12px; background: rgba(100, 116, 139, 0.16); color: var(--text-muted); white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
-.mcp-status.alive { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }
-.mcp-status.dead { background: color-mix(in srgb, var(--err) 14%, transparent); color: var(--err); }
-.mcp-status.pending { background: color-mix(in srgb, var(--warn) 14%, transparent); color: var(--warn); }
-.mcp-status.unknown { background: rgba(100, 116, 139, 0.16); color: var(--text-muted); }
-.mcp-status.disabled { background: rgba(148, 163, 184, 0.14); color: var(--text-muted); }
-.mcp-status .muted { opacity: 0.65; font-size: 11px; }
+.mcp-server-card:hover { border-color: var(--border-strong); }
+.mcp-server-card.selected { border-color: color-mix(in srgb, var(--accent) 34%, var(--border)); background: color-mix(in srgb, var(--accent) 8%, var(--card-bg)); }
+.mcp-card-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px 14px;
+  min-width: 0;
+}
+.mcp-card-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.mcp-server-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mcp-server-name {
+  min-width: 0;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--fg-strong);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.mcp-name-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mcp-id-code {
+  color: var(--muted-2);
+  font-size: 11px;
+  font-weight: 400;
+  font-family: var(--mono);
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+.mcp-transport-badge {
+  font-size: 10.5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent-3) 12%, transparent);
+  color: var(--accent-3);
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+.mcp-risk-badge {
+  padding: 1px 6px;
+  border-radius: 5px;
+  color: var(--err);
+  background: color-mix(in srgb, var(--err) 10%, transparent);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+.mcp-status {
+  border-radius: 999px;
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  background: var(--panel-2);
+  color: var(--text-muted);
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.mcp-status.alive { background: color-mix(in srgb, var(--ok) 12%, transparent); color: var(--ok); }
+.mcp-status.dead { background: color-mix(in srgb, var(--err) 12%, transparent); color: var(--err); }
+.mcp-status.pending { background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--warn); }
+.mcp-status.unknown { background: var(--panel-2); color: var(--text-muted); }
+.mcp-status.disabled { background: var(--bg-sunken); color: var(--text-muted); }
+.mcp-status .muted { opacity: 0.72; font-size: 10.5px; font-weight: 500; font-family: var(--mono); }
 .mcp-startup-probe.running,
 .mcp-startup-probe.starting { color: var(--warn); }
 .mcp-startup-probe.failed { color: var(--err); }
 .mcp-startup-probe.done { color: var(--muted); }
-.mcp-real-name { margin-top: 4px; display: flex; gap: 6px; align-items: center; font-size: 11px; }
-.mcp-real-name code { font-size: 11px; background: color-mix(in srgb, var(--ok) 12%, transparent); color: var(--ok); padding: 1px 6px; border-radius: 6px; }
+.mcp-real-name {
+  color: var(--ok);
+  font-size: 11px;
+  font-family: var(--mono);
+  font-weight: 500;
+}
 .dot-spinner { width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: mcpDotPulse 1s ease-in-out infinite; }
 @keyframes mcpDotPulse { 0%, 100% { opacity: 0.3; } 50% { opacity: 1; } }
-.mcp-command { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 4px; color: var(--text-muted); }
-.mcp-command span, .mcp-command code, .mcp-server-head code { font-size: 11px; background: rgba(100, 116, 139, 0.12); border-radius: 7px; padding: 1px 6px; word-break: break-all; }
-.mcp-service-facts {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px;
-  margin: 4px 0 5px;
+.mcp-command {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  line-height: 1.4;
 }
-@media (max-width: 1100px) {
-  .mcp-service-facts {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .registry-list {
-    grid-template-columns: 1fr;
-  }
+.mcp-command code {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  font-size: 11.5px;
+  font-family: var(--mono);
+  color: var(--fg);
+  background: transparent;
+  border: 0;
+  padding: 0;
 }
-.mcp-service-facts > span {
-  min-width: 0; padding: 4px 7px; border-radius: 6px; background: var(--panel-2);
+.mcp-facts-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 0;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
 }
-.mcp-service-facts small { display: block; color: var(--muted-2); font-size: 9px; }
-.mcp-service-facts b {
-  display: block; overflow: hidden; margin-top: 2px; color: var(--fg-strong);
-  font-size: 10px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap;
+.mcp-fact {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
 }
-.mcp-meta { display: flex; gap: 10px; flex-wrap: wrap; color: var(--text-muted); font-size: 11px; }
+.mcp-fact + .mcp-fact::before {
+  content: '·';
+  margin: 0 7px;
+  color: var(--muted-2);
+  opacity: 0.7;
+}
+.mcp-fact-k {
+  color: var(--muted-2);
+  white-space: nowrap;
+}
+.mcp-fact-v {
+  overflow: hidden;
+  max-width: 32ch;
+  color: var(--fg);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 /* Secondary, less-critical detail — kept to one wrapped line so it reads
    as a muted footnote rather than another stacked block. */
-.mcp-runtime { margin-top: 4px; display: flex; flex-direction: row; flex-wrap: wrap; gap: 3px 10px; font-size: 11px; color: var(--muted-2); }
+.mcp-runtime { display: flex; flex-direction: row; flex-wrap: wrap; gap: 2px 10px; font-size: 11px; color: var(--muted-2); }
 .mcp-notes {
-  margin: 5px 0 0; color: var(--text-muted); font-size: 11px;
+  margin: 0; color: var(--muted); font-size: 11px;
   max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .mcp-error {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  margin: 6px 0 0; padding: 6px 9px; border-radius: 8px;
+  margin: 0; padding: 6px 9px; border-radius: 7px;
   color: var(--err); background: color-mix(in srgb, var(--err) 8%, transparent);
   font-size: 11px; word-break: break-word;
 }
 .mcp-error > div:first-child { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
 .mcp-error small { color: var(--muted); }
 .mcp-error-actions { display: flex; flex: 0 0 auto; gap: 6px; }
-.mcp-actions { margin-top: auto; padding-top: 8px; }
+.mcp-actions {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  margin-top: 0;
+  padding-top: 0;
+}
 .mcp-tools-trigger {
-  color: var(--accent);
-  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+  color: var(--accent) !important;
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border)) !important;
 }
 .mcp-tools-body { display: flex; min-height: 360px; flex-direction: column; gap: 10px; }
 .mcp-tools-toolbar {
@@ -1662,7 +1779,7 @@ onUnmounted(() => {
   overflow: hidden; max-width: 100%; color: var(--fg-strong); font-size: 12px;
   font-weight: 600; text-overflow: ellipsis; white-space: nowrap;
 }
-.mcp-tool-title span { padding: 2px 6px; border-radius: 5px; font-size: 9px; font-weight: 600; }
+.mcp-tool-title span { padding: 2px 6px; border-radius: 5px; font-size: 10.5px; font-weight: 600; }
 .mcp-tool-risk { color: var(--muted); background: var(--panel-2); }
 .mcp-tool-risk.risk-low { color: var(--ok); background: color-mix(in srgb, var(--ok) 9%, transparent); }
 .mcp-tool-risk.risk-medium-low,
@@ -1681,10 +1798,10 @@ onUnmounted(() => {
 .mcp-tool-param { min-width: 0; padding: 7px 8px; border-radius: 7px; background: var(--panel); }
 .mcp-tool-param > div { display: flex; min-width: 0; align-items: center; flex-wrap: wrap; gap: 6px; }
 .mcp-tool-param code { color: var(--fg-strong); font-size: 11px; word-break: break-word; }
-.mcp-tool-param span { color: var(--muted-2); font-size: 9px; }
+.mcp-tool-param span { color: var(--muted-2); font-size: 10.5px; }
 .mcp-tool-param b {
   padding: 1px 5px; border-radius: 4px; color: var(--warn);
-  background: color-mix(in srgb, var(--warn) 9%, transparent); font-size: 9px;
+  background: color-mix(in srgb, var(--warn) 9%, transparent); font-size: 10.5px;
 }
 .mcp-tool-param p { margin: 4px 0 0; color: var(--muted); font-size: 10px; line-height: 1.45; }
 .mcp-tool-no-params { margin: 0; padding-top: 10px; color: var(--muted); font-size: 11px; }
@@ -1699,19 +1816,19 @@ onUnmounted(() => {
 }
 .mcp-security-summary strong { color: var(--fg-strong); }
 .inline-note {
-  display: flex; align-items: center; gap: 8px; padding: 8px 10px; margin: 0 0 8px;
+  display: flex; align-items: baseline; gap: 8px; padding: 0 0 8px; margin: -4px 0 8px;
   flex-shrink: 0;
-  border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--border));
-  border-radius: 9px; background: color-mix(in srgb, var(--warn) 8%, var(--panel));
-  color: var(--fg); font-size: 11px;
+  border: 0;
+  border-radius: 0; background: transparent;
+  color: var(--muted-2); font-size: 11.5px; line-height: 1.45;
 }
-.inline-note strong { color: var(--warn); flex-shrink: 0; }
+.inline-note strong { color: var(--warn); flex-shrink: 0; font-weight: 600; }
 .registry-trigger { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
 .registry-body {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  height: min(640px, calc(100dvh - var(--titlebar-h, 0px) - 170px));
+  height: min(640px, calc(100dvh - var(--titlebar-h, 0px) - 220px));
   min-height: 380px;
   overflow: hidden;
 }
@@ -1803,7 +1920,7 @@ onUnmounted(() => {
 .registry-tags span {
   overflow: hidden; max-width: 150px; padding: 2px 6px; border-radius: 5px;
   background: color-mix(in srgb, var(--accent) 7%, transparent); color: var(--muted);
-  font-size: 9px; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 10.5px; text-overflow: ellipsis; white-space: nowrap;
 }
 .registry-row-meta { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 6px; color: var(--muted-2); font-size: 10px; }
 .registry-row-actions {
@@ -1811,87 +1928,37 @@ onUnmounted(() => {
   padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
 }
 .registry-import { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 30%, var(--border)); }
-.registry-more { grid-column: 1 / -1; justify-self: center; margin: 4px 0 2px; }
 
-/* Modal Overlay */
-.modal-overlay {
-  position: fixed;
-  /* Leave space for the custom titlebar (see theme.css `--titlebar-h`). */
-  top: var(--titlebar-h, 0);
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background: rgba(0, 0, 0, 0.6);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 1000;
-  padding: 40px 20px;
+@container workbench-main (max-width: 1100px) {
+  .mcp-card-layout {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .mcp-actions {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
 }
-.modal-content {
-  width: 100%;
-  max-width: 640px;
-  max-height: 90vh;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  padding: 0;
-  box-shadow: var(--shadow-md);
-}
-.modal-content .panel-head {
-  flex: 0 0 auto;
-  margin: 0;
-  padding: 18px 20px 14px;
-  border-bottom: 1px solid var(--border);
-  background: var(--panel);
-  border-radius: 16px 16px 0 0;
-}
-.modal-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 16px 20px 20px;
-}
-.modal-close-btn {
-  background: transparent;
-  border: none;
-  font-size: 16px;
-  padding: 4px 8px;
-  cursor: pointer;
-  color: var(--text-muted);
-  border-radius: 6px;
-}
-.modal-close-btn:hover {
-  background: var(--panel-hover);
-  color: var(--fg);
-}
-@media (max-width: 820px) {
-  .mcp-service-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .registry-list { grid-template-columns: 1fr; }
-}
-@media (max-width: 620px) {
-  .mcp-server-head, .mcp-error { align-items: stretch; flex-direction: column; }
-  .mcp-status { align-self: flex-start; }
-  .mcp-service-facts { grid-template-columns: 1fr; }
+@container workbench-main (max-width: 620px) {
+  .mcp-error { align-items: stretch; flex-direction: column; }
   .mcp-error-actions { width: 100%; }
   .mcp-error-actions button { flex: 1 1 auto; }
+  .mcp-fact-v { max-width: 24ch; }
+}
+@media (max-width: 1100px) {
+  .registry-list { grid-template-columns: 1fr; }
+}
+@container (max-width: 620px) {
+  .registry-list { grid-template-columns: 1fr; }
   .mcp-tools-toolbar { grid-template-columns: 1fr auto; }
   .mcp-tools-count { grid-column: 1 / -1; grid-row: 2; }
   .mcp-tool-row summary { align-items: start; grid-template-columns: minmax(0, 1fr); }
   .mcp-tool-param-count { margin-left: 0; }
   .mcp-tool-params { grid-template-columns: 1fr; }
-  .modal-overlay { padding: 8px; }
   .row.split { grid-template-columns: 1fr; }
   .registry-source-switch, .registry-filters { grid-template-columns: 1fr; }
   .registry-notice { align-items: stretch; flex-direction: column; }
   .registry-row-actions button { flex: 1 1 auto; }
-  .registry-body { height: auto; min-height: 0; overflow: visible; }
-  .registry-scroll { overflow: visible; }
-  .modal-content { max-height: calc(100dvh - var(--titlebar-h, 0px) - 16px); }
-}
-@media (max-height: 760px) {
   .registry-body { height: auto; min-height: 0; overflow: visible; }
   .registry-scroll { overflow: visible; }
 }

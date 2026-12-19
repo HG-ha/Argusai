@@ -33,7 +33,7 @@ function place() {
     maxWidth: `min(320px, ${window.innerWidth - 16}px)`,
     maxHeight: `${Math.min(260, Math.max(120, up ? spaceAbove : spaceBelow))}px`,
     overflowY: 'auto',
-    zIndex: 10050,
+    zIndex: 'var(--z-popover)',
     ...(up
       ? { bottom: `${window.innerHeight - r.top + 6}px`, top: 'auto' }
       : { top: `${r.bottom + 6}px`, bottom: 'auto' }),
@@ -51,9 +51,25 @@ async function toggle() {
   }
 }
 
+function closeMenu({ restoreFocus = false } = {}) {
+  open.value = false
+  if (restoreFocus) nextTick(() => trigger.value?.focus?.())
+}
+
+function menuItems() {
+  return Array.from(menuEl.value?.querySelectorAll?.('button:not(:disabled)') || [])
+}
+
+function focusItem(index) {
+  const items = menuItems()
+  if (!items.length) return
+  const clamped = ((index % items.length) + items.length) % items.length
+  items[clamped]?.focus?.()
+}
+
 function pick(item) {
   if (item.disabled) return
-  open.value = false
+  closeMenu({ restoreFocus: true })
   emit('select', item.key)
 }
 
@@ -64,11 +80,33 @@ function onDoc(e) {
 }
 
 function onKey(e) {
-  if (!open.value || isImeKeydown(e) || e.key !== 'Escape') return
-  e.preventDefault()
-  e.stopPropagation()
-  open.value = false
-  trigger.value?.focus()
+  if (!open.value || isImeKeydown(e)) return
+  if (e.key === 'Escape' || e.key === 'Tab') {
+    e.preventDefault()
+    e.stopPropagation()
+    closeMenu({ restoreFocus: true })
+    return
+  }
+  const items = menuItems()
+  if (!items.length) return
+  const curIdx = items.indexOf(document.activeElement)
+  if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    e.stopPropagation()
+    focusItem(curIdx < 0 ? 0 : curIdx + 1)
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault()
+    e.stopPropagation()
+    focusItem(curIdx < 0 ? items.length - 1 : curIdx - 1)
+  } else if (e.key === 'Home') {
+    e.preventDefault()
+    e.stopPropagation()
+    focusItem(0)
+  } else if (e.key === 'End') {
+    e.preventDefault()
+    e.stopPropagation()
+    focusItem(items.length - 1)
+  }
 }
 
 function onReposition() {

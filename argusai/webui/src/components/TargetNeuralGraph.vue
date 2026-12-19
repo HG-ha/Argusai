@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { t } from '../i18n.js'
+import { isImeKeydown } from '../ime.js'
 import { showToast } from '../state.js'
 import {
   KIND_META,
@@ -1040,8 +1041,28 @@ watch(
   { immediate: true },
 )
 
+function onGraphKeydown(e) {
+  if (e.key !== 'Escape' || e.defaultPrevented || isImeKeydown(e)) return
+  if (document.querySelector('.media-preview-overlay, .sb-explain-popover, .sb-ctx-menu, .workbench-overlay, .n-dialog, .n-modal, .n-popconfirm, .n-base-select-menu, .n-dropdown-menu')) {
+    return
+  }
+  if (selectedEdgeKey.value) {
+    e.preventDefault()
+    e.stopPropagation()
+    selectedEdgeKey.value = ''
+    return
+  }
+  if (props.selectedNodeId) {
+    e.preventDefault()
+    e.stopPropagation()
+    emit('select-node', '')
+    isolateSubgraph.value = false
+  }
+}
+
 onMounted(() => {
   detectTheme()
+  window.addEventListener('keydown', onGraphKeydown, true)
   if (typeof window !== 'undefined' && window.matchMedia) {
     reducedMotion.value = window.matchMedia('(prefers-reduced-motion: reduce)').matches
   }
@@ -1072,6 +1093,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', onGraphKeydown, true)
   if (rafId) window.cancelAnimationFrame(rafId)
   if (resizeObs) resizeObs.disconnect()
   if (themeObs) themeObs.disconnect()
@@ -1081,7 +1103,7 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
 </script>
 
 <template>
-  <div ref="stageRef" class="tng-stage">
+  <div ref="stageRef" class="tng-stage" :class="{ 'has-inspector': Boolean(selectedNode || selectedEdge) }">
     <canvas
       ref="canvasRef"
       class="tng-canvas"
@@ -1097,68 +1119,75 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
       @dblclick="onDoubleClick"
     />
 
-    <!-- Top-Left Layout & Search HUD -->
-    <div class="tng-hud-tl">
-      <div class="tng-seg" role="group" :aria-label="t('targetMap.layoutLabel')">
+    <!-- Top HUD: Layout, Search & Live Update Ticker -->
+    <div class="tng-hud-top">
+      <div class="tng-hud-tl">
+        <div class="tng-seg" role="group" :aria-label="t('targetMap.layoutLabel')">
+          <button
+            type="button"
+            :class="{ active: layoutMode === 'hierarchy' }"
+            :aria-pressed="layoutMode === 'hierarchy'"
+            @click="switchLayout('hierarchy')"
+          >{{ t('targetMap.layoutHierarchy') }}</button>
+          <button
+            type="button"
+            :class="{ active: layoutMode === 'neural' }"
+            :aria-pressed="layoutMode === 'neural'"
+            @click="switchLayout('neural')"
+          >{{ t('targetMap.layoutNeural') }}</button>
+          <button
+            type="button"
+            :class="{ active: layoutMode === 'radial' }"
+            :aria-pressed="layoutMode === 'radial'"
+            @click="switchLayout('radial')"
+          >{{ t('targetMap.layoutRadial') }}</button>
+        </div>
+
+        <div class="tng-search-box">
+          <input
+            v-model="searchText"
+            type="search"
+            class="tng-search-input"
+            :placeholder="t('targetMap.searchGraphPlaceholder')"
+            :aria-label="t('targetMap.searchGraphPlaceholder')"
+            @keydown.enter.prevent="onSearchEnter"
+          />
+          <span v-if="searchText.trim()" class="tng-search-count">
+            {{ searchMatches.length }}
+          </span>
+        </div>
+
         <button
           type="button"
-          :class="{ active: layoutMode === 'hierarchy' }"
-          @click="switchLayout('hierarchy')"
-        >{{ t('targetMap.layoutHierarchy') }}</button>
+          class="tng-pill-btn"
+          :class="{ active: showAllEdgeLabels }"
+          :aria-pressed="showAllEdgeLabels"
+          :title="t('targetMap.toggleRelationLabels')"
+          @click="showAllEdgeLabels = !showAllEdgeLabels"
+        >{{ t('targetMap.relationLabels') }}</button>
+
         <button
           type="button"
-          :class="{ active: layoutMode === 'neural' }"
-          @click="switchLayout('neural')"
-        >{{ t('targetMap.layoutNeural') }}</button>
-        <button
-          type="button"
-          :class="{ active: layoutMode === 'radial' }"
-          @click="switchLayout('radial')"
-        >{{ t('targetMap.layoutRadial') }}</button>
+          class="tng-pill-btn"
+          :title="t('targetMap.relayoutTitle')"
+          @click="resetLayoutAndFit"
+        >{{ t('targetMap.relayout') }}</button>
       </div>
 
-      <div class="tng-search-box">
-        <input
-          v-model="searchText"
-          type="search"
-          class="tng-search-input"
-          :placeholder="t('targetMap.searchGraphPlaceholder')"
-          @keydown.enter.prevent="onSearchEnter"
-        />
-        <span v-if="searchText.trim()" class="tng-search-count">
-          {{ searchMatches.length }}
-        </span>
-      </div>
-
-      <button
-        type="button"
-        class="tng-pill-btn"
-        :class="{ active: showAllEdgeLabels }"
-        :title="t('targetMap.toggleRelationLabels')"
-        @click="showAllEdgeLabels = !showAllEdgeLabels"
-      >{{ t('targetMap.relationLabels') }}</button>
-
-      <button
-        type="button"
-        class="tng-pill-btn"
-        :title="t('targetMap.relayoutTitle')"
-        @click="resetLayoutAndFit"
-      >{{ t('targetMap.relayout') }}</button>
+      <!-- Live Update Ticker -->
+      <transition name="tng-fade">
+        <div v-if="liveTicker" class="tng-live-ticker" role="status" aria-live="polite">
+          <span class="tng-live-pulse" aria-hidden="true"></span>
+          <span>{{ liveTicker.text }}</span>
+          <button
+            v-if="recentChangedIds.length"
+            type="button"
+            class="tng-ticker-btn"
+            @click="focusRecentUpdates"
+          >{{ t('targetMap.focusNew') }}</button>
+        </div>
+      </transition>
     </div>
-
-    <!-- Top-Center Live Update Ticker -->
-    <transition name="tng-fade">
-      <div v-if="liveTicker" class="tng-live-ticker">
-        <span class="tng-live-pulse" aria-hidden="true"></span>
-        <span>{{ liveTicker.text }}</span>
-        <button
-          v-if="recentChangedIds.length"
-          type="button"
-          class="tng-ticker-btn"
-          @click="focusRecentUpdates"
-        >{{ t('targetMap.focusNew') }}</button>
-      </div>
-    </transition>
 
     <!-- Bottom-Left Interactive Asset Kind Legend -->
     <div v-if="kindLegend.length" class="tng-legend">
@@ -1171,6 +1200,7 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
           active: activeKindFilter === item.kind,
           dimmed: activeKindFilter && activeKindFilter !== item.kind,
         }"
+        :aria-pressed="activeKindFilter === item.kind"
         @click="activeKindFilter = activeKindFilter === item.kind ? '' : item.kind"
       >
         <span class="tng-legend-dot" :style="{ background: item.color }"></span>
@@ -1181,11 +1211,11 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
 
     <!-- Bottom-Right Zoom & Export Controls -->
     <div class="tng-hud-br">
-      <button type="button" class="tng-icon-btn" :title="t('assistant.mindmapZoomOut')" @click="zoomBy(1 / 1.22)">−</button>
+      <button type="button" class="tng-icon-btn" :title="t('assistant.mindmapZoomOut')" :aria-label="t('assistant.mindmapZoomOut')" @click="zoomBy(1 / 1.22)">−</button>
       <span class="tng-scale-readout">{{ scalePercent }}</span>
-      <button type="button" class="tng-icon-btn" :title="t('assistant.mindmapZoomIn')" @click="zoomBy(1.22)">+</button>
+      <button type="button" class="tng-icon-btn" :title="t('assistant.mindmapZoomIn')" :aria-label="t('assistant.mindmapZoomIn')" @click="zoomBy(1.22)">+</button>
       <button type="button" class="tng-icon-btn wide" @click="fitNodes(engine.nodes, { animate: true })">{{ t('assistant.mindmapFit') }}</button>
-      <button type="button" class="tng-icon-btn wide" :title="t('assistant.copyTableImage')" @click="exportPng">PNG</button>
+      <button type="button" class="tng-icon-btn wide" :title="t('assistant.copyTableImage')" :aria-label="t('assistant.copyTableImage')" @click="exportPng">PNG</button>
     </div>
 
     <!-- Right Glass Inspector Drawer (Selected Node) -->
@@ -1205,7 +1235,9 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
               type="button"
               class="tng-mini-btn"
               :class="{ active: selectedNode.pinned }"
+              :aria-pressed="Boolean(selectedNode.pinned)"
               :title="selectedNode.pinned ? t('targetMap.unpinNode') : t('targetMap.pinNode')"
+              :aria-label="selectedNode.pinned ? t('targetMap.unpinNode') : t('targetMap.pinNode')"
               @click="togglePinSelected"
             >
               <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
@@ -1238,18 +1270,21 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
               type="button"
               class="tng-scope-btn"
               :class="{ active: hopDepth === 1 }"
+              :aria-pressed="hopDepth === 1"
               @click="hopDepth = 1"
             >{{ t('targetMap.hop1') }}</button>
             <button
               type="button"
               class="tng-scope-btn"
               :class="{ active: hopDepth === 2 }"
+              :aria-pressed="hopDepth === 2"
               @click="hopDepth = 2"
             >{{ t('targetMap.hop2') }}</button>
             <button
               type="button"
               class="tng-scope-btn"
               :class="{ active: isolateSubgraph }"
+              :aria-pressed="isolateSubgraph"
               @click="isolateSubgraph = !isolateSubgraph"
             >{{ t('targetMap.isolateSubgraph') }}</button>
           </div>
@@ -1352,6 +1387,8 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
   height: 100%;
   min-height: 0;
   overflow: hidden;
+  container-type: inline-size;
+  container-name: target-neural;
   border-radius: 10px;
   border: 1px solid var(--border);
   user-select: none;
@@ -1371,24 +1408,36 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
   cursor: grabbing;
 }
 
-.tng-hud-tl {
+.tng-hud-top {
   position: absolute;
   top: 12px;
   left: 12px;
+  right: 12px;
   z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  pointer-events: none;
+}
+.tng-stage.has-inspector .tng-hud-top {
+  padding-right: 304px;
+}
+.tng-hud-tl {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  max-width: calc(100% - 24px);
+  min-width: 0;
+  pointer-events: auto;
 }
 .tng-seg {
   display: inline-flex;
   padding: 2px;
   border-radius: 9px;
   border: 1px solid var(--border-strong);
-  background: color-mix(in srgb, var(--panel) 84%, transparent);
-  backdrop-filter: blur(10px);
+  background: var(--popover-bg);
 }
 .tng-seg button {
   border: 0;
@@ -1415,13 +1464,13 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
   padding: 5px 28px 5px 10px;
   border-radius: 8px;
   border: 1px solid var(--border-strong);
-  background: color-mix(in srgb, var(--panel) 84%, transparent);
-  backdrop-filter: blur(10px);
+  background: var(--popover-bg);
   color: var(--fg-strong);
   font-size: 12px;
-  outline: none;
 }
-.tng-search-input:focus {
+.tng-search-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
   border-color: var(--accent);
 }
 .tng-search-count {
@@ -1436,8 +1485,7 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
   padding: 5px 10px;
   border-radius: 8px;
   border: 1px solid var(--border-strong);
-  background: color-mix(in srgb, var(--panel) 84%, transparent);
-  backdrop-filter: blur(10px);
+  background: var(--popover-bg);
   color: var(--muted);
   font-size: 11.5px;
   font-weight: 600;
@@ -1454,36 +1502,38 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
 }
 
 .tng-live-ticker {
-  position: absolute;
-  top: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 5;
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  max-width: 100%;
   padding: 5px 12px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--accent) 48%, var(--border));
-  background: color-mix(in srgb, var(--panel) 92%, transparent);
-  backdrop-filter: blur(12px);
+  background: var(--popover-bg);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
   font-size: 11.5px;
   font-weight: 600;
   color: var(--fg-strong);
+  pointer-events: auto;
 }
 .tng-live-pulse {
   width: 7px;
   height: 7px;
+  flex: none;
   border-radius: 999px;
-  background: #38bdf8;
-  box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.7);
+  background: var(--accent);
+  box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 70%, transparent);
   animation: tngPulse 1.6s infinite;
 }
 @keyframes tngPulse {
-  0% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.7); }
-  70% { box-shadow: 0 0 0 8px rgba(56, 189, 248, 0); }
-  100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); }
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 70%, transparent); }
+  70% { box-shadow: 0 0 0 8px transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tng-live-pulse {
+    animation: none;
+  }
 }
 .tng-ticker-btn {
   border: 0;
@@ -1517,15 +1567,14 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
   padding: 3px 8px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--panel) 80%, transparent);
-  backdrop-filter: blur(8px);
+  background: var(--popover-bg);
   color: var(--fg);
   font-size: 11px;
   cursor: pointer;
   transition: opacity 150ms ease, border-color 150ms ease;
 }
 .tng-legend-chip.dimmed {
-  opacity: 0.42;
+  opacity: 0.78;
 }
 .tng-legend-chip.active {
   border-color: var(--accent);
@@ -1553,8 +1602,7 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
   padding: 3px;
   border-radius: 9px;
   border: 1px solid var(--border-strong);
-  background: color-mix(in srgb, var(--panel) 84%, transparent);
-  backdrop-filter: blur(10px);
+  background: var(--popover-bg);
 }
 .tng-icon-btn {
   display: inline-flex;
@@ -1599,8 +1647,7 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
   flex-direction: column;
   border-radius: 12px;
   border: 1px solid var(--border-strong);
-  background: color-mix(in srgb, var(--panel) 92%, transparent);
-  backdrop-filter: blur(14px);
+  background: var(--popover-bg);
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.32);
   overflow: hidden;
   user-select: text;
@@ -1645,10 +1692,10 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
   background: var(--panel-2);
   color: var(--muted);
 }
-.tng-status-pill.st-confirmed { color: #ff5c6c; background: rgba(255, 92, 108, 0.14); }
-.tng-status-pill.st-suspect { color: #f59e0b; background: rgba(245, 158, 11, 0.16); }
-.tng-status-pill.st-probing { color: #38bdf8; background: rgba(56, 189, 248, 0.16); }
-.tng-status-pill.st-clean { color: #22c55e; background: rgba(34, 197, 94, 0.14); }
+.tng-status-pill.st-confirmed { color: var(--err); background: color-mix(in srgb, var(--err) 14%, transparent); }
+.tng-status-pill.st-suspect { color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, transparent); }
+.tng-status-pill.st-probing { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.tng-status-pill.st-clean { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
 .tng-insp-tools {
   display: inline-flex;
   align-items: center;
@@ -1757,12 +1804,15 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
 }
 .tng-rel-verb {
   flex: none;
-  font-size: 10px;
+  font-size: 10.5px;
   font-weight: 700;
   padding: 1px 6px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--accent) 18%, transparent);
   color: var(--accent);
+}
+:global(:root[data-theme="dark"]) .tng-rel-verb {
+  color: color-mix(in srgb, var(--accent) 45%, var(--fg-strong));
 }
 .tng-rel-arrow {
   flex: none;
@@ -1781,7 +1831,7 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
 }
 .tng-edge-role {
   flex: none;
-  font-size: 9.5px;
+  font-size: 10.5px;
   font-weight: 700;
   color: var(--muted);
 }
@@ -1797,7 +1847,7 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
   gap: 4px;
 }
 .tng-ref-tags span {
-  font-size: 10px;
+  font-size: 10.5px;
   padding: 2px 6px;
   border-radius: 5px;
   background: var(--panel-2);
@@ -1834,7 +1884,7 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
 .tng-fade-enter-from,
 .tng-fade-leave-to {
   opacity: 0;
-  transform: translate(-50%, -8px);
+  transform: translateY(-6px);
 }
 .tng-slide-enter-active,
 .tng-slide-leave-active {
@@ -1844,5 +1894,51 @@ defineExpose({ fitNodes, flyToNode, focusRecentUpdates, exportPng })
 .tng-slide-leave-to {
   opacity: 0;
   transform: translateX(14px);
+}
+@container target-neural (max-width: 760px) {
+  .tng-hud-top {
+    top: 8px;
+    left: 8px;
+    right: 8px;
+    gap: 6px;
+  }
+  .tng-stage.has-inspector .tng-hud-top {
+    padding-right: 0;
+  }
+  .tng-search-input {
+    width: min(160px, 100%);
+  }
+  .tng-legend {
+    left: 8px;
+    right: 8px;
+    bottom: 50px;
+    max-width: none;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+  .tng-legend-chip {
+    flex: 0 0 auto;
+  }
+  .tng-stage.has-inspector .tng-legend {
+    display: none;
+  }
+  .tng-hud-br {
+    right: 8px;
+    bottom: 8px;
+  }
+  .tng-inspector {
+    top: auto;
+    left: 8px;
+    right: 8px;
+    bottom: 50px;
+    width: auto;
+    max-height: 46%;
+  }
+}
+@media (max-width: 760px) {
+  .tng-stage.has-inspector .tng-hud-top {
+    padding-right: 0;
+  }
 }
 </style>

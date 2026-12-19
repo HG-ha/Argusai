@@ -596,7 +596,7 @@ onUnmounted(() => {
   display: grid;
   min-height: 0;
   flex: 1 1 auto;
-  grid-template-columns: minmax(280px, 34%) minmax(0, 1fr);
+  grid-template-columns: minmax(310px, 38%) minmax(0, 1fr);
   overflow: hidden;
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -609,6 +609,7 @@ onUnmounted(() => {
   overflow: hidden;
 }
 .assistant-center-list {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--border);
@@ -811,10 +812,27 @@ onUnmounted(() => {
   flex-wrap: wrap;
   gap: 8px;
 }
+@container (max-width: 440px) {
+  .assistant-session-list :deep(.workbench-list-row) {
+    grid-template-columns: 18px minmax(0, 1fr);
+    row-gap: 6px;
+  }
+  .assistant-session-list :deep(.workbench-list-row-actions) {
+    grid-column: 2;
+    justify-self: start;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .assistant-session-list :deep(.workbench-list-row-actions .ghost) {
+    min-height: 24px;
+    padding: 0 7px;
+    font-size: 11px;
+  }
+}
 .assistant-detail-facts {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 0;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px 14px;
   margin: 0;
   padding: 12px 0;
   border-top: 1px solid var(--border);
@@ -822,16 +840,11 @@ onUnmounted(() => {
 }
 .assistant-detail-facts div {
   min-width: 0;
-  padding: 0 12px;
-  border-left: 1px solid var(--border);
-}
-.assistant-detail-facts div:first-child {
-  padding-left: 0;
-  border-left: 0;
+  padding: 0;
 }
 .assistant-detail-facts dt {
   color: var(--muted);
-  font-size: 9.5px;
+  font-size: 10.5px;
 }
 .assistant-detail-facts dd {
   overflow: hidden;
@@ -920,7 +933,7 @@ onUnmounted(() => {
 }
 .assistant-sandbox-item small {
   color: var(--muted);
-  font-size: 9.5px;
+  font-size: 10.5px;
 }
 .sandbox-kind {
   width: 8px;
@@ -931,9 +944,10 @@ onUnmounted(() => {
 .sandbox-kind.dir { background: var(--accent); }
 .assistant-activity-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 0;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 8px 16px;
   margin-top: 10px;
+  padding: 8px 0;
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);
 }
@@ -942,13 +956,8 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 10px 12px;
-  border-left: 1px solid var(--border);
+  padding: 4px 0;
   background: transparent;
-}
-.assistant-activity-grid div:first-child {
-  padding-left: 0;
-  border-left: 0;
 }
 .assistant-activity-grid span {
   color: var(--muted);

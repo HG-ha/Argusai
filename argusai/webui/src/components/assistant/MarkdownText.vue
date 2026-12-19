@@ -477,9 +477,11 @@ const blocks = computed(() => {
 })
 
 const expand = ref(null)
+const expandShellRef = ref(null)
 const expandCloseRef = ref(null)
 const expandTableRef = ref(null)
 const expandMindmapRef = ref(null)
+let expandTriggerEl = null
 const lightboxCopyLabel = ref('')
 let lightboxCopyTimer = null
 let lightboxCopyBusy = false
@@ -626,6 +628,7 @@ async function onChipActivate(path) {
 }
 
 function openTableExpand(html) {
+  expandTriggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null
   lightboxCopyLabel.value = ''
   expand.value = { kind: 'table', html }
   nextTick(() => expandCloseRef.value?.focus?.())
@@ -700,21 +703,47 @@ async function copyExpandedView() {
 }
 
 function openMindmapExpand(tree) {
+  expandTriggerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null
   expand.value = { kind: 'mindmap', tree }
   nextTick(() => expandCloseRef.value?.focus?.())
 }
 
 function closeExpand() {
+  const prev = expandTriggerEl
+  expandTriggerEl = null
   expand.value = null
   lightboxCopyLabel.value = ''
   lightboxCopyBusy = false
+  nextTick(() => {
+    if (prev && prev.isConnected && typeof prev.focus === 'function') prev.focus()
+  })
 }
 
 function onExpandKeydown(e) {
-  if (e.key === 'Escape' && expand.value) {
+  if (!expand.value) return
+  if (e.key === 'Escape') {
     e.preventDefault()
     e.stopPropagation()
     closeExpand()
+    return
+  }
+  if (e.key === 'Tab' && expandShellRef.value) {
+    const focusables = Array.from(expandShellRef.value.querySelectorAll(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    )).filter(el => el.offsetParent !== null)
+    if (!focusables.length) return
+    const first = focusables[0]
+    const last = focusables[focusables.length - 1]
+    const active = document.activeElement
+    if (e.shiftKey) {
+      if (active === first || !expandShellRef.value.contains(active)) {
+        e.preventDefault()
+        last.focus()
+      }
+    } else if (active === last || !expandShellRef.value.contains(active)) {
+      e.preventDefault()
+      first.focus()
+    }
   }
 }
 
@@ -852,6 +881,7 @@ onUnmounted(() => {
       @click.self="closeExpand"
     >
       <section
+        ref="expandShellRef"
         class="md-lightbox-shell"
         :class="'kind-' + expand.kind"
         role="dialog"
@@ -932,7 +962,7 @@ onUnmounted(() => {
   border-radius: 5px;
   background: var(--bg-sunken);
   border: 1px solid var(--border);
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 12px;
 }
 .markdown-text :deep(.code-wrap) {
@@ -1028,9 +1058,7 @@ onUnmounted(() => {
   display: flex;
   gap: 4px;
 }
-.markdown-text :deep(.md-table-frame .md-table-btn),
-.md-lightbox-close,
-.md-lightbox-copy {
+.markdown-text :deep(.md-table-frame .md-table-btn) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1038,9 +1066,25 @@ onUnmounted(() => {
   height: 26px;
   padding: 0;
   border-radius: 7px;
-  border: 1px solid color-mix(in srgb, var(--fg) 18%, var(--border));
-  background: color-mix(in srgb, var(--panel) 86%, transparent);
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--popover-bg);
   color: var(--fg);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.md-lightbox-close,
+.md-lightbox-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--popover-bg);
+  color: var(--fg);
+  font-size: 12px;
   cursor: pointer;
   user-select: none;
   -webkit-user-select: none;
@@ -1049,16 +1093,16 @@ onUnmounted(() => {
 .md-lightbox-close:hover,
 .md-lightbox-copy:hover {
   color: var(--fg-strong);
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-  background: var(--panel);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong, var(--border)));
+  background: var(--panel-2);
 }
 .markdown-text :deep(.md-table-frame .md-table-btn.is-ok) {
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
 }
 .markdown-text :deep(.md-table-frame .md-table-btn.is-fail) {
-  color: var(--danger, #e36b6b);
-  border-color: color-mix(in srgb, #e36b6b 45%, var(--border));
+  color: var(--err);
+  border-color: color-mix(in srgb, var(--err) 45%, var(--border));
 }
 .md-lightbox {
   position: fixed;
@@ -1066,13 +1110,19 @@ onUnmounted(() => {
   right: 0;
   bottom: 0;
   left: 0;
-  z-index: 9500;
+  z-index: var(--z-lightbox);
   display: flex;
   align-items: stretch;
   justify-content: stretch;
   padding: 16px;
   background: rgba(8, 10, 14, 0.64);
   backdrop-filter: blur(8px);
+}
+@media (prefers-reduced-transparency: reduce) {
+  .md-lightbox {
+    background: rgba(8, 10, 14, 0.92);
+    backdrop-filter: none;
+  }
 }
 .md-lightbox-shell {
   min-width: 0;
@@ -1081,7 +1131,7 @@ onUnmounted(() => {
   flex-direction: column;
   overflow: hidden;
   color: var(--fg);
-  background: var(--panel);
+  background: var(--popover-bg);
   border: 1px solid var(--border-strong, var(--border));
   border-radius: 14px;
   box-shadow: var(--shadow-md);
@@ -1119,13 +1169,6 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
   flex: 0 0 auto;
-}
-.md-lightbox-close,
-.md-lightbox-copy {
-  width: auto;
-  height: 28px;
-  padding: 0 10px;
-  font-size: 12px;
 }
 .md-lightbox-body {
   flex: 1;
@@ -1182,12 +1225,9 @@ onUnmounted(() => {
   vertical-align: baseline;
 }
 .markdown-text :deep(.md-link) {
-  color: var(--md-link-color, var(--accent, #4e8cff));
+  color: var(--accent);
   text-decoration: none;
-  border-bottom: 1px dashed var(
-    --md-link-underline,
-    color-mix(in srgb, var(--md-link-color, var(--accent, #4e8cff)) 45%, transparent)
-  );
+  border-bottom: 1px dashed color-mix(in srgb, var(--accent) 45%, transparent);
   cursor: pointer;
 }
 .markdown-text :deep(.md-link:hover) {
@@ -1213,7 +1253,7 @@ onUnmounted(() => {
   background: color-mix(in srgb, var(--accent, #4e8cff) 10%, var(--bg-sunken, transparent));
   border: 1px solid color-mix(in srgb, var(--accent, #4e8cff) 28%, var(--border, transparent));
   color: var(--fg-strong, inherit);
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 12px;
   line-height: 1.5;
   cursor: pointer;

@@ -110,6 +110,16 @@ kbPageSize.value = 20
 const selectedEntries = computed(() => entries.value.filter((entry) => kbSelectedIds.value.includes(entry.id)))
 const selectedActiveCount = computed(() => selectedEntries.value.filter((entry) => !entry.trashed).length)
 const selectedTrashedCount = computed(() => selectedEntries.value.filter((entry) => entry.trashed).length)
+const showEmptyWorkspace = computed(() => (
+  !loading.value
+  && !error.value
+  && !editing.value
+  && entries.value.length === 0
+  && !queryText.value.trim()
+  && !tagFilter.value.trim()
+  && !includeSuperseded.value
+  && !includeTrashed.value
+))
 const realChangelog = computed(() => {
   const raw = fullEntry.value?.changelog
   if (!Array.isArray(raw)) return []
@@ -455,21 +465,10 @@ function handleKnowledgeEmptyAction() {
   else startNew()
 }
 
-function handleEntryKeydown(event, index, entry) {
-  if (event.target !== event.currentTarget) return
-  if (event.key === 'Enter') {
-    event.preventDefault()
-    selectEntry(entry.id)
-    return
-  }
-  if (event.key === ' ') {
-    event.preventDefault()
-    kbToggle(entry.id, !kbIsSelected(entry.id))
-    return
-  }
+function handleEntryKeydown(event, index) {
   if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
   event.preventDefault()
-  const rows = event.currentTarget.parentElement?.querySelectorAll('.kb-list-item') || []
+  const rows = event.currentTarget.closest('.kb-list-items')?.querySelectorAll('.kb-list-row-btn') || []
   const next = event.key === 'ArrowDown'
     ? Math.min(index + 1, rows.length - 1)
     : Math.max(index - 1, 0)
@@ -553,7 +552,9 @@ watch(() => route.params && route.params.id, (newId) => {
       <div>
         <h2>{{ t('kb.title') }}</h2>
         <p v-if="root" class="kb-root">
-          <code @click="openInFolder" :title="t('kb.openInFolder')">{{ root }}</code>
+          <button type="button" class="kb-root-btn" :title="t('kb.openInFolder')" @click="openInFolder">
+            <code>{{ root }}</code>
+          </button>
         </p>
       </div>
       <div class="kb-actions row-gap-sm">
@@ -571,7 +572,7 @@ watch(() => route.params && route.params.id, (newId) => {
       <button type="button" class="kb-trash-banner-dismiss" :title="t('kb.purge.bannerDismiss')" :aria-label="t('kb.purge.bannerDismiss')" @click="trashBanner.visible = false">×</button>
     </div>
 
-    <ListToolbar v-model="queryText" :placeholder="t('kb.searchPlaceholder')">
+    <ListToolbar v-if="!showEmptyWorkspace" v-model="queryText" :placeholder="t('kb.searchPlaceholder')">
       <template #filters>
         <ListSelect
           v-model="tagFilter"
@@ -598,8 +599,16 @@ watch(() => route.params && route.params.id, (newId) => {
 
     <div v-if="error" class="kb-error" role="alert">{{ error }}</div>
 
-    <div class="kb-body">
-      <div class="kb-list">
+    <div v-if="showEmptyWorkspace" class="kb-empty-stage">
+      <PageEmpty
+        :title="t('kb.empty')"
+        :description="t('kb.emptyHint')"
+        :action-label="t('kb.new')"
+        @action="startNew"
+      />
+    </div>
+    <div v-else :class="['kb-body', { 'kb-body-solo': editing && !entries.length }]">
+      <div v-if="!(editing && !entries.length)" class="kb-list">
         <ListBatchBar
           :count="kbSelectedCount"
           :total="kbFilteredTotal"
@@ -620,37 +629,41 @@ watch(() => route.params && route.params.id, (newId) => {
           @action="handleKnowledgeEmptyAction"
         />
         <template v-else>
-          <div class="kb-list-items list-body" role="listbox">
+          <div class="kb-list-items list-body" role="list">
             <div
               v-for="(e, index) in kbPageItems"
               :key="e.id"
               :class="['kb-list-item', { active: e.id === selectedId, selected: kbIsSelected(e.id), trashed: e.trashed, superseded: e.superseded_by }]"
-              tabindex="0"
-              role="option"
-              :aria-selected="e.id === selectedId"
-              @click="selectEntry(e.id)"
-              @keydown="handleEntryKeydown($event, index, e)"
+              role="listitem"
             >
-              <div class="kb-list-title">
-                <input
-                  class="list-row-check"
-                  type="checkbox"
-                  :checked="kbIsSelected(e.id)"
-                  @click.stop
-                  @change="kbToggle(e.id, $event.target.checked)"
-                />
-                <span>{{ e.title }}</span>
-                <NTag v-if="e.trashed" size="tiny" type="error">{{ t('kb.list.trashed') }}</NTag>
-                <NTag v-else-if="e.superseded_by" size="tiny" type="warning">{{ t('kb.list.superseded') }}</NTag>
-                <NTag v-else size="tiny" :type="e.confidence === 'confirmed' ? 'success' : e.confidence === 'experimental' ? 'warning' : 'default'">{{ t('kb.confidence.' + e.confidence, null, e.confidence) }}</NTag>
-              </div>
-              <div class="kb-list-meta">
-                <code class="kb-id">{{ e.id }}</code>
-                <span v-if="e.updated_at" class="hint">· {{ e.updated_at }}</span>
-              </div>
-              <div class="kb-list-tags" v-if="e.tags && e.tags.length">
-                <NTag v-for="tg in e.tags.slice(0, 5)" :key="tg" size="tiny" :bordered="false">{{ tg }}</NTag>
-              </div>
+              <input
+                class="list-row-check kb-list-check"
+                type="checkbox"
+                :checked="kbIsSelected(e.id)"
+                :aria-label="e.title || e.id"
+                @change="kbToggle(e.id, $event.target.checked)"
+              />
+              <button
+                type="button"
+                class="kb-list-row-btn"
+                :aria-pressed="e.id === selectedId"
+                @click="selectEntry(e.id)"
+                @keydown="handleEntryKeydown($event, index)"
+              >
+                <div class="kb-list-title">
+                  <span>{{ e.title }}</span>
+                  <NTag v-if="e.trashed" size="tiny" type="error">{{ t('kb.list.trashed') }}</NTag>
+                  <NTag v-else-if="e.superseded_by" size="tiny" type="warning">{{ t('kb.list.superseded') }}</NTag>
+                  <NTag v-else size="tiny" :type="e.confidence === 'confirmed' ? 'success' : e.confidence === 'experimental' ? 'warning' : 'default'">{{ t('kb.confidence.' + e.confidence, null, e.confidence) }}</NTag>
+                </div>
+                <div class="kb-list-meta">
+                  <code class="kb-id">{{ e.id }}</code>
+                  <span v-if="e.updated_at" class="hint">· {{ e.updated_at }}</span>
+                </div>
+                <div class="kb-list-tags" v-if="e.tags && e.tags.length">
+                  <NTag v-for="tg in e.tags.slice(0, 5)" :key="tg" size="tiny" :bordered="false">{{ tg }}</NTag>
+                </div>
+              </button>
             </div>
           </div>
           <ListPager
@@ -717,34 +730,34 @@ watch(() => route.params && route.params.id, (newId) => {
           </div>
           <div class="kb-form">
             <div class="kb-field">
-              <label>{{ t('kb.edit.fieldTitle') }} *</label>
-              <NInput v-model:value="draft.title" :placeholder="t('kb.edit.titlePlaceholder')" />
+              <label for="kb-field-title">{{ t('kb.edit.fieldTitle') }} *</label>
+              <NInput v-model:value="draft.title" :input-props="{ id: 'kb-field-title' }" :placeholder="t('kb.edit.titlePlaceholder')" />
             </div>
             <div class="kb-field kb-field-row">
               <div style="flex:1;min-width:0">
-                <label>{{ t('kb.edit.fieldTags') }}</label>
-                <NInput v-model:value="draft.tagsText" :placeholder="t('kb.edit.tagsPlaceholder')" />
+                <label for="kb-field-tags">{{ t('kb.edit.fieldTags') }}</label>
+                <NInput v-model:value="draft.tagsText" :input-props="{ id: 'kb-field-tags' }" :placeholder="t('kb.edit.tagsPlaceholder')" />
               </div>
               <div style="width:180px">
-                <label>{{ t('kb.edit.fieldConfidence') }}</label>
-                <NSelect v-model:value="draft.confidence" :options="confidenceOptions" />
+                <label id="kb-label-confidence">{{ t('kb.edit.fieldConfidence') }}</label>
+                <NSelect v-model:value="draft.confidence" :options="confidenceOptions" aria-labelledby="kb-label-confidence" />
               </div>
             </div>
             <div class="kb-field">
-              <label>{{ t('kb.edit.fieldTrigger') }}</label>
-              <NInput v-model:value="draft.triggerText" :placeholder="t('kb.edit.triggerPlaceholder')" />
+              <label for="kb-field-trigger">{{ t('kb.edit.fieldTrigger') }}</label>
+              <NInput v-model:value="draft.triggerText" :input-props="{ id: 'kb-field-trigger' }" :placeholder="t('kb.edit.triggerPlaceholder')" />
             </div>
             <div class="kb-field">
-              <label>{{ t('kb.edit.fieldApplies') }}</label>
-              <NInput type="textarea" v-model:value="draft.appliesText" :placeholder="t('kb.edit.appliesPlaceholder')" :autosize="{ minRows: 2, maxRows: 4 }" />
+              <label for="kb-field-applies">{{ t('kb.edit.fieldApplies') }}</label>
+              <NInput type="textarea" v-model:value="draft.appliesText" :input-props="{ id: 'kb-field-applies' }" :placeholder="t('kb.edit.appliesPlaceholder')" :autosize="{ minRows: 2, maxRows: 4 }" />
             </div>
             <div class="kb-field">
-              <label>{{ t('kb.edit.fieldBody') }} * ({{ t('kb.edit.markdown') }})</label>
-              <NInput type="textarea" v-model:value="draft.body" :autosize="{ minRows: 12, maxRows: 30 }" :placeholder="t('kb.edit.bodyPlaceholder')" />
+              <label for="kb-field-body">{{ t('kb.edit.fieldBody') }} * ({{ t('kb.edit.markdown') }})</label>
+              <NInput type="textarea" v-model:value="draft.body" :input-props="{ id: 'kb-field-body' }" :autosize="{ minRows: 12, maxRows: 30 }" :placeholder="t('kb.edit.bodyPlaceholder')" />
             </div>
             <div class="kb-field" v-if="fullEntry && fullEntry.id">
-              <label>{{ t('kb.edit.fieldReason') }}</label>
-              <NInput v-model:value="draft.reason" :placeholder="t('kb.edit.reasonPlaceholder')" />
+              <label for="kb-field-reason">{{ t('kb.edit.fieldReason') }}</label>
+              <NInput v-model:value="draft.reason" :input-props="{ id: 'kb-field-reason' }" :placeholder="t('kb.edit.reasonPlaceholder')" />
             </div>
           </div>
         </div>
@@ -767,46 +780,67 @@ watch(() => route.params && route.params.id, (newId) => {
   gap: 14px;
   padding: 18px 20px;
 }
-.kb-toolbar,
 .kb-trash-banner {
   flex-shrink: 0;
 }
 .kb-error {
   flex-shrink: 0;
   padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--danger, #f55) 35%, var(--border));
+  border: 1px solid color-mix(in srgb, var(--err) 35%, var(--border));
   border-radius: 8px;
-  background: color-mix(in srgb, var(--danger, #f55) 8%, transparent);
-  color: var(--danger, #f55);
+  background: color-mix(in srgb, var(--err) 8%, transparent);
+  color: var(--err);
   font-size: 12px;
 }
-.kb-root code {
+.kb-root-btn {
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  box-shadow: none;
+}
+.kb-root-btn:hover:not(:disabled) {
+  background: transparent;
+  color: var(--fg);
+}
+.kb-root-btn:active:not(:disabled) {
+  transform: none;
+}
+.kb-root-btn code {
   cursor: pointer;
+  font-family: var(--mono);
+  font-size: 12px;
   text-decoration: underline dotted;
   text-underline-offset: 3px;
-  font-size: 12px;
 }
 .kb-actions {
   display: flex;
   gap: 8px;
-}
-.kb-toolbar {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  flex-wrap: wrap;
-  padding: 10px 12px;
-  border: 1px solid var(--border, #2a2a2a);
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--panel-2, #252526) 72%, transparent);
 }
 .kb-check {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   font-size: 12px;
-  color: var(--muted, #888);
+  color: var(--muted);
   cursor: pointer;
+}
+.kb-empty-stage {
+  flex: 1;
+  min-height: 260px;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+.kb-empty-stage :deep(.page-empty) {
+  width: 100%;
+  max-width: 520px;
+  padding: 48px 28px;
 }
 .kb-body {
   display: grid;
@@ -815,11 +849,14 @@ watch(() => route.params && route.params.id, (newId) => {
   flex: 1;
   min-height: 0;
 }
+.kb-body.kb-body-solo {
+  grid-template-columns: minmax(0, 1fr);
+}
 .kb-list,
 .kb-detail {
-  border: 1px solid var(--border, #2a2a2a);
+  border: 1px solid var(--border);
   border-radius: 14px;
-  background: color-mix(in srgb, var(--panel-2, #252526) 72%, transparent);
+  background: color-mix(in srgb, var(--panel-2) 72%, transparent);
   padding: 12px;
   min-height: 0;
 }
@@ -853,26 +890,51 @@ watch(() => route.params && route.params.id, (newId) => {
   padding: 18px 20px;
 }
 .kb-list-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
   padding: 10px 11px;
   border-radius: 9px;
-  cursor: pointer;
   border: 1px solid transparent;
   transition: background 120ms ease, border-color 120ms ease;
 }
-.kb-list-item:focus-visible {
-  outline: 2px solid var(--accent, #4e8cff);
-  outline-offset: -2px;
+.kb-list-check {
+  margin-top: 2px;
+  flex: 0 0 auto;
+}
+.kb-list-row-btn {
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  white-space: normal;
+  box-shadow: none;
+}
+.kb-list-row-btn:hover:not(:disabled) {
+  background: transparent;
+}
+.kb-list-row-btn:active:not(:disabled) {
+  transform: none;
+}
+.kb-list-row-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .kb-list-item:hover {
-  background: color-mix(in srgb, var(--accent, #4e8cff) 8%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 .kb-list-item.active {
-  background: color-mix(in srgb, var(--accent, #4e8cff) 14%, transparent);
-  border-color: color-mix(in srgb, var(--accent, #4e8cff) 50%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
 }
 .kb-list-item.selected:not(.active) {
-  border-color: color-mix(in srgb, var(--accent, #4e8cff) 35%, transparent);
-  background: color-mix(in srgb, var(--accent, #4e8cff) 8%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 .kb-list-item.trashed {
   opacity: 0.55;
@@ -918,8 +980,9 @@ watch(() => route.params && route.params.id, (newId) => {
   position: sticky;
   top: -18px;
   z-index: 3;
-  padding: 6px 0 8px;
-  background: var(--card-bg, var(--panel));
+  margin: -18px -20px 8px;
+  padding: 14px 20px 10px;
+  background: var(--popover-bg);
   border-bottom: 1px solid var(--border);
 }
 .kb-view-head h3 {
@@ -937,16 +1000,16 @@ watch(() => route.params && route.params.id, (newId) => {
   gap: 6px;
   font-size: 12px;
   margin-bottom: 12px;
-  color: var(--muted, #888);
+  color: var(--muted);
 }
 .kb-id {
-  font-family: ui-monospace, monospace;
+  font-family: var(--mono);
   font-size: 11px;
   opacity: 0.85;
 }
 .kb-applies {
-  border-left: 2px solid var(--accent, #4e8cff);
-  background: color-mix(in srgb, var(--accent, #4e8cff) 6%, transparent);
+  border-left: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
   padding: 6px 10px;
   border-radius: 0 4px 4px 0;
   margin-bottom: 10px;
@@ -955,7 +1018,7 @@ watch(() => route.params && route.params.id, (newId) => {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.5px;
-  color: var(--muted, #888);
+  color: var(--muted);
 }
 .kb-applies ul {
   margin: 4px 0 0;
@@ -981,7 +1044,7 @@ watch(() => route.params && route.params.id, (newId) => {
 .kb-changelog {
   margin-top: 16px;
   font-size: 12px;
-  color: var(--muted, #888);
+  color: var(--muted);
 }
 .kb-changelog summary {
   cursor: pointer;
@@ -1002,7 +1065,7 @@ watch(() => route.params && route.params.id, (newId) => {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.5px;
-  color: var(--muted, #888);
+  color: var(--muted);
   margin-bottom: 4px;
 }
 .kb-field-row {
@@ -1017,26 +1080,14 @@ watch(() => route.params && route.params.id, (newId) => {
 }
 
 /* --- Trash / purge UI ------------------------------------------------ */
-.kb-trash-stats {
-  font-size: 12px;
-  color: var(--muted, #888);
-  margin-left: 4px;
-}
-.kb-trash-stats.warning {
-  color: var(--warn, #f0a020);
-  font-weight: 500;
-}
-.kb-trash-warn {
-  font-weight: 600;
-}
 .kb-trash-banner {
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 8px 12px;
   margin: 8px 0;
-  background: color-mix(in srgb, var(--warn, #f0a020) 12%, transparent);
-  border-left: 3px solid var(--warn, #f0a020);
+  background: color-mix(in srgb, var(--warn) 12%, transparent);
+  border-left: 3px solid var(--warn);
   border-radius: 4px;
   font-size: 12.5px;
 }
@@ -1047,8 +1098,8 @@ watch(() => route.params && route.params.id, (newId) => {
   align-items: center;
   justify-content: center;
   border-radius: 50%;
-  background: var(--warn, #f0a020);
-  color: var(--bg, #fff);
+  background: var(--warn);
+  color: var(--bg);
   font-weight: 700;
   font-size: 12px;
   flex-shrink: 0;
@@ -1060,16 +1111,16 @@ watch(() => route.params && route.params.id, (newId) => {
 .kb-trash-banner-dismiss {
   background: transparent;
   border: 0;
-  color: var(--muted, #888);
+  color: var(--muted);
   font-size: 18px;
   line-height: 1;
   cursor: pointer;
   padding: 0 4px;
 }
 .kb-trash-banner-dismiss:hover {
-  color: var(--fg, #fff);
+  color: var(--fg);
 }
-@container (max-width: 980px) {
+@container workbench-main (max-width: 980px) {
   .kb-page {
     padding: 18px;
   }
@@ -1078,7 +1129,7 @@ watch(() => route.params && route.params.id, (newId) => {
     gap: 10px;
   }
 }
-@container (max-width: 760px) {
+@container workbench-main (max-width: 760px) {
   .kb-page {
     padding: 12px;
     gap: 10px;
@@ -1087,18 +1138,32 @@ watch(() => route.params && route.params.id, (newId) => {
     align-items: flex-start;
     flex-wrap: wrap;
   }
-  .kb-actions { width: 100%; }
-  .kb-actions :deep(.n-button) { flex: 1; }
+  .kb-actions {
+    width: auto;
+    flex: 0 0 auto;
+    justify-content: flex-end;
+    margin-left: auto;
+  }
+  .kb-actions :deep(.n-button) {
+    flex: 0 0 auto;
+    width: auto;
+  }
   .kb-trash-banner { align-items: flex-start; flex-wrap: wrap; }
   .kb-trash-banner-text { flex-basis: calc(100% - 64px); }
   .kb-body {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(230px, 42%) minmax(260px, 1fr);
+    grid-template-rows: minmax(180px, 40%) minmax(220px, 1fr);
     gap: 10px;
+    overflow-y: auto;
   }
   .kb-list,
   .kb-detail { border-radius: 10px; }
   .kb-detail { padding: 14px; }
+  .kb-edit > .kb-view-head {
+    top: -14px;
+    margin: -14px -14px 8px;
+    padding: 12px 14px 10px;
+  }
   .kb-view-head { flex-direction: column; }
   .kb-view-actions {
     width: 100%;

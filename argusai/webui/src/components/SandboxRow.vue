@@ -15,14 +15,9 @@
     }"
     :data-level="level"
     :style="{ '--sb-level': level, paddingLeft: (10 + level * 12) + 'px' }"
-    role="treeitem"
-    :aria-level="level + 1"
-    :aria-expanded="isDir ? expanded : undefined"
-    :aria-selected="checked"
-    tabindex="0"
+    role="group"
     @click="onClick"
     @dblclick="onDblClick"
-    @keydown="onKeydown"
     @contextmenu.prevent="onContextMenu"
     draggable="true"
     @dragstart="onDragStart"
@@ -52,18 +47,28 @@
     </button>
     <span class="sb-caret" v-else aria-hidden="true">&nbsp;</span>
 
-    <span
-      class="sb-chip"
-      :class="{ dir: isDir }"
-      :style="{ background: chipBg }"
-      :title="chip.label"
-    >{{ chip.label }}</span>
+    <div
+      class="sb-row-main"
+      role="treeitem"
+      :aria-level="level + 1"
+      :aria-expanded="isDir ? expanded : undefined"
+      :aria-selected="checked"
+      tabindex="0"
+      @keydown="onKeydown"
+    >
+      <span
+        class="sb-chip"
+        :class="{ dir: isDir }"
+        :style="{ background: chipBg }"
+        :title="chip.label"
+      >{{ chip.label }}</span>
 
-    <span class="sb-name" :title="item.name">{{ item.name }}</span>
+      <span class="sb-name" :title="item.name">{{ item.name }}</span>
 
-    <span v-if="badge" class="sb-badge" :class="'tone-' + badge.tone" :title="badge.title">{{ badge.label }}</span>
+      <span v-if="badge" class="sb-badge" :class="'tone-' + badge.tone" :title="badge.title">{{ badge.label }}</span>
 
-    <span v-if="!isDir && item.size != null && !badge" class="sb-meta">{{ formatSize(item.size) }}</span>
+      <span v-if="!isDir && item.size != null && !badge" class="sb-meta">{{ formatSize(item.size) }}</span>
+    </div>
 
     <span v-if="!isDir" class="sb-actions" @click.stop>
       <button
@@ -299,6 +304,17 @@ function formatSize(bytes) {
   opacity: 0.85;
 }
 .sb-row:hover { background: var(--panel-hover, color-mix(in srgb, var(--fg) 6%, transparent)); }
+.sb-row-main {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  position: relative;
+  z-index: 1;
+  border-radius: 3px;
+}
+.sb-row-main:focus-visible,
 .sb-row:focus-visible {
   outline: 1px solid color-mix(in srgb, var(--accent) 74%, transparent);
   outline-offset: -1px;
@@ -346,7 +362,7 @@ function formatSize(bytes) {
   height: 13px;
   margin: 0;
   flex-shrink: 0;
-  opacity: 0;
+  opacity: 0.7;
   position: relative;
   z-index: 1;
   transition: opacity 80ms ease;
@@ -363,17 +379,19 @@ function formatSize(bytes) {
   align-items: center;
   justify-content: center;
   min-width: 26px;
-  height: 16px;
+  height: 17px;
   padding: 0 4px;
-  font-size: 9px;
+  font-size: 10.5px;
   font-weight: 700;
-  letter-spacing: 0.3px;
+  letter-spacing: 0.2px;
   color: #fff;
   border-radius: 2px;
   flex-shrink: 0;
 }
 .sb-chip.dir {
-  background: hsl(210deg 18% 38%);
+  background: var(--panel-2);
+  color: var(--fg-strong);
+  border: 1px solid var(--border-strong);
 }
 
 .sb-name {
@@ -389,15 +407,13 @@ function formatSize(bytes) {
   flex-shrink: 0;
   margin-left: auto;
 }
-.sb-row:hover .sb-meta,
-.sb-row:focus-within .sb-meta { display: none; }
 
 .sb-badge {
-  font-size: 9px;
+  font-size: 10.5px;
   font-weight: 600;
   padding: 1px 5px;
   border-radius: 8px;
-  letter-spacing: 0.3px;
+  letter-spacing: 0.2px;
   flex-shrink: 0;
   margin-left: auto;
   white-space: nowrap;
@@ -417,17 +433,21 @@ function formatSize(bytes) {
   color: var(--muted-2);
   border: 1px dashed color-mix(in srgb, var(--muted) 30%, transparent);
 }
-.sb-row:hover .sb-badge,
-.sb-row:focus-within .sb-badge { display: none; }
 
 .sb-actions {
-  display: none;
+  display: inline-flex;
   gap: 2px;
-  margin-left: auto;
+  margin-left: 4px;
   flex-shrink: 0;
+  opacity: 0.7;
+  transition: opacity 100ms ease;
 }
 .sb-row:hover .sb-actions,
-.sb-row:focus-within .sb-actions { display: inline-flex; }
+.sb-row:focus-within .sb-actions { opacity: 1; }
+@media (hover: none) {
+  .sb-check,
+  .sb-actions { opacity: 0.85; }
+}
 .sb-actions button {
   width: 20px;
   height: 20px;

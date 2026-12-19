@@ -123,13 +123,12 @@ watch(
           ref="searchInput"
           v-model="search"
           type="search"
-          autofocus
           autocomplete="off"
           spellcheck="false"
           :placeholder="t('assistant.acpModelSearchPlaceholder')"
           @keydown="onSearchKeydown"
         />
-        <button v-if="search" type="button" class="search-clear" :aria-label="t('common.close')" @click="search = ''">×</button>
+        <button v-if="search" type="button" class="search-clear" :aria-label="t('assistant.acpModelSearchClear')" @click="search = ''">×</button>
       </label>
 
       <p class="model-hint">{{ t('team.memberModelPickerHint') }}</p>
@@ -147,7 +146,7 @@ watch(
           class="model-group"
           :class="{ current: group.current, collapsed: isCollapsed(group.key) }"
         >
-          <button type="button" class="group-toggle" @click="toggle(group.key)">
+          <button type="button" class="group-toggle" :aria-expanded="!isCollapsed(group.key)" @click="toggle(group.key)">
             <span class="group-chevron" aria-hidden="true"></span>
             <span class="group-title">{{ group.title }}</span>
             <span class="group-meta">{{ t('assistant.acpModelCount', { n: group.models.length }) }}</span>
@@ -201,7 +200,7 @@ watch(
 }
 .default-model strong { min-width: 0; flex: 1; color: var(--fg-strong); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
 .default-model.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
-.model-groups { display: flex; max-height: 420px; flex-direction: column; gap: 8px; overflow-y: auto; }
+.model-groups { display: flex; max-height: min(420px, calc(100dvh - var(--titlebar-h, 0px) - 310px)); flex-direction: column; gap: 8px; overflow-y: auto; }
 .model-group { border: 1px solid var(--border); border-radius: 10px; background: var(--bg-sunken); }
 .model-group.current { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
 .group-toggle {

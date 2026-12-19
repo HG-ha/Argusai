@@ -167,6 +167,7 @@ function regionLabel(region) {
   min-height: 0;
   flex-direction: column;
   gap: 12px;
+  container-type: inline-size;
 }
 
 .provider-picker-controls {
@@ -216,15 +217,16 @@ function regionLabel(region) {
   border-radius: 999px;
   background: color-mix(in srgb, currentColor 10%, transparent);
   color: inherit;
-  font-size: 9px;
+  font-size: 10.5px;
   font-style: normal;
   line-height: 1.35;
   text-align: center;
 }
 
 .provider-picker-results {
+  flex: 1 1 auto;
   min-height: 0;
-  max-height: min(590px, calc(100dvh - var(--titlebar-h, 0px) - 285px));
+  max-height: min(460px, calc(100dvh - var(--titlebar-h, 0px) - 330px));
   overflow: auto;
   padding-right: 3px;
 }
@@ -334,7 +336,7 @@ function regionLabel(region) {
 .provider-result-title em {
   flex: 0 0 auto;
   color: var(--accent);
-  font-size: 9.5px;
+  font-size: 10.5px;
   font-style: normal;
   font-weight: 600;
 }
@@ -354,7 +356,7 @@ function regionLabel(region) {
 .provider-result-url {
   overflow: hidden;
   color: var(--muted-2);
-  font-size: 9.5px;
+  font-size: 10.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -366,7 +368,7 @@ function regionLabel(region) {
   gap: 6px;
   margin-top: auto;
   color: var(--muted);
-  font-size: 9.5px;
+  font-size: 10.5px;
 }
 
 .provider-result-model strong {
@@ -378,7 +380,7 @@ function regionLabel(region) {
   white-space: nowrap;
 }
 
-@media (max-width: 640px) {
+@container (max-width: 640px) {
   .provider-picker-controls {
     grid-template-columns: 1fr;
   }
@@ -398,7 +400,7 @@ function regionLabel(region) {
   }
 
   .provider-picker-results {
-    max-height: calc(100dvh - var(--titlebar-h, 0px) - 260px);
+    max-height: min(420px, calc(100dvh - var(--titlebar-h, 0px) - 360px));
   }
 }
 </style>

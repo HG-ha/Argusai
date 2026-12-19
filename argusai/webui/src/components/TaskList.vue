@@ -169,11 +169,27 @@ function clearTaskFilters() {
   taskPage.value = 1
 }
 
-function fmtTime(ts) {
-  if (!ts) return '—'
-  const d = new Date(ts * 1000)
-  const pad = n => n.toString().padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+function closeOpenTaskMenus(exceptDetails = null) {
+  document.querySelectorAll('.task-more[open]').forEach((el) => {
+    if (exceptDetails && el === exceptDetails) return
+    el.removeAttribute('open')
+  })
+}
+
+function onTaskMenuDocPointerDown(e) {
+  const details = e.target?.closest?.('.task-more') || null
+  closeOpenTaskMenus(details)
+}
+
+function onTaskMenuKeydown(e) {
+  if (e.key !== 'Escape') return
+  const open = document.querySelectorAll('.task-more[open]')
+  if (!open.length) return
+  open.forEach((el) => {
+    const summary = el.querySelector('summary')
+    el.removeAttribute('open')
+    if (el.contains(document.activeElement)) summary?.focus?.()
+  })
 }
 
 function elapsed(task, now = nowSec.value) {
@@ -227,11 +243,15 @@ onMounted(() => {
     if (hasRunningTask.value || tickCounter % 5 === 0) refresh()
   }, 2000)
   window.addEventListener('argusai:tasks-changed', onTasksChanged)
+  document.addEventListener('pointerdown', onTaskMenuDocPointerDown, true)
+  document.addEventListener('keydown', onTaskMenuKeydown, true)
 })
 onUnmounted(() => {
   if (timer) clearInterval(timer)
   if (clockTimer) clearInterval(clockTimer)
   window.removeEventListener('argusai:tasks-changed', onTasksChanged)
+  document.removeEventListener('pointerdown', onTaskMenuDocPointerDown, true)
+  document.removeEventListener('keydown', onTaskMenuKeydown, true)
 })
 </script>
 
@@ -247,8 +267,8 @@ onUnmounted(() => {
           <button class="ghost" type="button" @click="closeCreate">{{ t('tasks.backToList') }}</button>
         </template>
         <template v-else>
-          <button class="ghost" @click="refresh">{{ t('common.refresh') }}</button>
-          <button class="primary" @click="openCreate">{{ t('nav.new') }}</button>
+          <button class="ghost" type="button" @click="refresh">{{ t('common.refresh') }}</button>
+          <button class="primary" type="button" @click="openCreate">{{ t('nav.new') }}</button>
         </template>
       </div>
     </div>
@@ -314,88 +334,85 @@ onUnmounted(() => {
             @update:checked="taskToggle(task.id, $event)"
             @open="openDetail(task.id)"
           >
-            <div
-              class="task-summary"
-              role="button"
-              tabindex="0"
-              :aria-label="t('tasks.openAria', { name: task.name || task.target_url || task.id })"
-              @click="openDetail(task.id)"
-              @keydown.enter.self.prevent="openDetail(task.id)"
-              @keydown.space.self.prevent="openDetail(task.id)"
-            >
-              <span class="task-copy">
-                <span class="name">{{ task.name || task.target_url || task.id }}</span>
-                <span class="target">{{ task.target_url || '—' }} · {{ task.id }}</span>
-                <span class="meta">
-                  <span class="task-meta-info">
-                    <StatusBadge :status="task.status" />
-                    <span class="task-severity">
-                      <i class="sev-dot" :class="primarySeverity(task).key" aria-hidden="true"></i>
-                      {{ primarySeverity(task).text }}
-                    </span>
+            <div class="task-summary">
+              <div class="task-copy">
+                <button
+                  type="button"
+                  class="task-open-btn"
+                  :aria-label="t('tasks.openAria', { name: task.name || task.target_url || task.id })"
+                  @click="openDetail(task.id)"
+                >
+                  <span class="name" :title="task.name || task.target_url || task.id">{{ task.name || task.target_url || task.id }}</span>
+                  <StatusBadge :status="task.status" class="task-status-badge" />
+                </button>
+                <div class="meta">
+                  <span class="target mono" :title="`${task.target_url || '—'} · ${task.id}`">{{ task.target_url || '—' }} · {{ task.id }}</span>
+                  <span class="task-meta-sep" aria-hidden="true">·</span>
+                  <span class="task-severity">
+                    <i class="sev-dot" :class="primarySeverity(task).key" aria-hidden="true"></i>
+                    {{ primarySeverity(task).text }}
+                  </span>
+                  <span class="task-meta-sep" aria-hidden="true">·</span>
+                  <span class="task-meta-checks mono">{{ task.checks_done || 0 }}/{{ task.checks_total || (task.checks || []).length || 0 }}</span>
+                  <template v-if="task.started_at">
                     <span class="task-meta-sep" aria-hidden="true">·</span>
-                    <span class="task-meta-checks mono">{{ task.checks_done || 0 }}/{{ task.checks_total || (task.checks || []).length || 0 }}</span>
-                    <template v-if="task.started_at">
-                      <span class="task-meta-sep" aria-hidden="true">·</span>
-                      <span class="task-meta-elapsed">{{ elapsed(task, nowSec) }}</span>
-                    </template>
-                  </span>
-                  <span class="task-meta-actions">
-                    <button
-                      type="button"
-                      class="task-inline-action"
-                      :title="t('targetMap.openFromTarget')"
-                      @click.stop="onOpenTargetMap($event, task)"
-                    >
-                      <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
-                        <circle cx="8" cy="8" r="2.1" fill="currentColor" />
-                        <circle cx="3.2" cy="3.7" r="1.4" fill="currentColor" />
-                        <circle cx="12.8" cy="3.7" r="1.4" fill="currentColor" />
-                        <circle cx="3.2" cy="12.3" r="1.4" fill="currentColor" />
-                        <circle cx="12.8" cy="12.3" r="1.4" fill="currentColor" />
-                        <path d="M4.3 4.7 6.5 6.6m5.2-1.9-2.2 1.9M4.3 11.3l2.2-1.9m5.2 1.9-2.2-1.9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-                      </svg>
-                      <span>{{ t('targetMap.button') }}</span>
-                    </button>
-                    <button
-                      v-if="task.status === 'done' || task.status === 'error' || task.status === 'cancelled'"
-                      type="button"
-                      class="task-inline-action"
-                      :disabled="task.status === 'running'"
-                      @click.stop="onRescan($event, task.id)"
-                    >{{ t('tasks.rescan') }}</button>
-                    <button
-                      v-else
-                      type="button"
-                      class="task-inline-action"
-                      @click.stop="openDetail(task.id)"
-                    >{{ t('common.open') }}</button>
-                  </span>
-                </span>
+                    <span class="task-meta-elapsed">{{ elapsed(task, nowSec) }}</span>
+                  </template>
+                </div>
                 <span v-if="task.status === 'running'" class="task-progress">
-                  <ProgressBar :value="task.progress || 0" compact :indeterminate="!task.progress" />
+                  <ProgressBar :value="task.progress || 0" compact :indeterminate="!task.progress" :aria-label="task.current_check || t('status.running')" />
                   <span class="task-progress-label">
                     {{ task.checks_done || 0 }}/{{ task.checks_total || 0 }}
                     <span v-if="task.current_check"> · {{ task.current_check }}</span>
                   </span>
                 </span>
-              </span>
+              </div>
             </div>
             <template #actions>
+              <button
+                type="button"
+                class="task-inline-action"
+                :title="t('targetMap.openFromTarget')"
+                @click.stop="onOpenTargetMap($event, task)"
+              >
+                <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                  <circle cx="8" cy="8" r="2.1" fill="currentColor" />
+                  <circle cx="3.2" cy="3.7" r="1.4" fill="currentColor" />
+                  <circle cx="12.8" cy="3.7" r="1.4" fill="currentColor" />
+                  <circle cx="3.2" cy="12.3" r="1.4" fill="currentColor" />
+                  <circle cx="12.8" cy="12.3" r="1.4" fill="currentColor" />
+                  <path d="M4.3 4.7 6.5 6.6m5.2-1.9-2.2 1.9M4.3 11.3l2.2-1.9m5.2 1.9-2.2-1.9" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+                </svg>
+                <span>{{ t('targetMap.button') }}</span>
+              </button>
+              <button
+                v-if="task.status === 'done' || task.status === 'error' || task.status === 'cancelled'"
+                type="button"
+                class="task-inline-action"
+                :disabled="task.status === 'running'"
+                @click.stop="onRescan($event, task.id)"
+              >{{ t('tasks.rescan') }}</button>
+              <button
+                v-else
+                type="button"
+                class="task-inline-action"
+                @click.stop="openDetail(task.id)"
+              >{{ t('common.open') }}</button>
               <details class="task-more" @click.stop>
                 <summary :aria-label="t('common.moreActions')">
                   <svg viewBox="0 0 16 4" width="14" height="4" aria-hidden="true">
                     <circle cx="2" cy="2" r="1.5" /><circle cx="8" cy="2" r="1.5" /><circle cx="14" cy="2" r="1.5" />
                   </svg>
                 </summary>
-                <div class="task-more-menu">
-                  <button type="button" @click="onOpenTargetMap($event, task)">{{ t('targetMap.button') }}</button>
+                <div class="task-more-menu" role="menu" @click="$event.currentTarget.closest('details')?.removeAttribute('open')">
+                  <button type="button" role="menuitem" @click="onOpenTargetMap($event, task)">{{ t('targetMap.button') }}</button>
                   <button
                     type="button"
+                    role="menuitem"
                     :disabled="task.status === 'running'"
                     @click="onRescan($event, task.id)"
                   >{{ t('tasks.rescan') }}</button>
-                  <button class="danger" type="button" @click="onDelete($event, task.id)">{{ t('common.delete') }}</button>
+                  <button class="danger" type="button" role="menuitem" @click="onDelete($event, task.id)">{{ t('common.delete') }}</button>
                 </div>
               </details>
             </template>
@@ -442,10 +459,13 @@ onUnmounted(() => {
 .tasks-page :deep(.new-scan-embedded .form.panel) {
   max-width: none;
 }
+.tasks-page :deep(.list-body) {
+  gap: 6px;
+}
 .task-card {
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: 10px 14px;
-  padding: 13px 14px;
+  align-items: center;
+  padding: 9px 12px;
+  border-radius: 9px;
 }
 .task-card.selected {
   background: color-mix(in srgb, var(--accent) 9%, var(--card-bg));
@@ -453,78 +473,107 @@ onUnmounted(() => {
 }
 .task-summary {
   min-width: 0;
+}
+.task-open-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
   padding: 0;
   border: 0;
-  border-radius: 8px;
+  border-radius: 6px;
   background: transparent;
   color: inherit;
   text-align: left;
+  white-space: nowrap;
   box-shadow: none;
 }
-.task-summary:hover {
+.task-open-btn:hover:not(:disabled) {
   background: transparent;
 }
-.task-summary:focus-visible {
+.task-open-btn:active:not(:disabled) {
+  transform: none;
+}
+.task-open-btn:focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 4px;
+  outline-offset: 3px;
+}
+.task-open-btn > .name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.35;
+}
+.task-status-badge {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  font-size: 10.5px;
+  line-height: 1.3;
 }
 .task-copy {
-  display: block;
-  min-width: 0;
-}
-.task-copy > .name,
-.task-copy > .target,
-.task-copy > .task-progress {
-  display: block;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
   min-width: 0;
 }
 .task-copy > .meta {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px 14px;
-  margin-top: 10px;
-  min-width: 0;
-}
-.task-meta-info {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
+  gap: 4px 7px;
+  margin-top: 0;
   min-width: 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+.task-copy > .meta .target {
+  min-width: 0;
+  max-width: min(46ch, 100%);
+  margin-top: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  word-break: normal;
 }
 .task-meta-sep {
-  color: var(--muted-2, var(--muted));
-  opacity: 0.55;
+  color: var(--muted-2);
   user-select: none;
 }
 .task-meta-checks {
-  font-size: 11.5px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--fg);
 }
 .task-meta-elapsed {
-  font-size: 11.5px;
+  font-size: 11px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
 }
-.task-meta-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-left: auto;
-}
 .task-progress {
-  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  margin-top: 3px;
+}
+.task-progress :deep(.progress) {
+  flex: 1 1 auto;
+  min-width: 80px;
 }
 .task-progress-label {
-  margin-top: 3px;
+  flex: 0 0 auto;
+  max-width: 48%;
+  overflow: hidden;
   color: var(--muted);
-  font-family: Consolas, monospace;
-  font-size: 11px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .task-actions button,
 .list-clear-filter {
@@ -537,6 +586,7 @@ onUnmounted(() => {
   align-items: center;
   gap: 5px;
   color: var(--fg);
+  white-space: nowrap;
 }
 .task-severity .sev-dot {
   margin-right: 0;
@@ -546,32 +596,30 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 25px;
+  height: 26px;
   padding: 0 9px;
   border-radius: 6px;
   border: 1px solid var(--border);
-  background: var(--panel-2);
+  background: transparent;
   color: var(--muted);
   font-size: 11.5px;
-  font-weight: 550;
+  font-weight: 500;
   line-height: 1;
-  opacity: 0.82;
-  transition: opacity 130ms ease, border-color 130ms ease, color 130ms ease, background 130ms ease;
+  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
 }
 .task-inline-action:hover:not(:disabled) {
-  opacity: 1;
   color: var(--fg-strong);
-  border-color: color-mix(in srgb, var(--accent) 48%, var(--border-strong));
-  background: color-mix(in srgb, var(--accent) 12%, var(--panel-2));
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
 .task-card:hover .task-inline-action,
 .task-card.selected .task-inline-action,
 .task-card:focus-within .task-inline-action {
-  opacity: 1;
+  color: var(--fg);
 }
 .task-more {
   position: relative;
-  opacity: 0;
+  opacity: 0.68;
   transition: opacity 120ms ease;
 }
 .task-card:hover .task-more,
@@ -607,8 +655,12 @@ onUnmounted(() => {
   padding: 5px;
   border: 1px solid var(--border-strong);
   border-radius: 9px;
-  background: var(--card-bg);
+  background: var(--popover-bg);
   box-shadow: var(--shadow-sm);
+}
+.task-card:nth-child(n+2):nth-last-child(-n+2) .task-more-menu {
+  top: auto;
+  bottom: calc(100% + 4px);
 }
 .task-more-menu button {
   min-height: 30px;
@@ -621,7 +673,9 @@ onUnmounted(() => {
 }
 .task-more-menu button:hover:not(:disabled) { background: var(--panel-hover); }
 .task-more-menu button.danger { color: var(--err); }
-@media (max-width: 760px) {
-  .task-card { --task-mobile: 1; }
+@media (hover: none), (pointer: coarse) {
+  .task-more {
+    opacity: 1;
+  }
 }
 </style>

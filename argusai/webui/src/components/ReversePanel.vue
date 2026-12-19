@@ -150,6 +150,15 @@ const evidenceTabs = computed(() => [
 const selectedJobs = computed(() => jobs.value.filter((job) => revSelectedIds.value.includes(job.id)))
 const selectedActiveCount = computed(() => selectedJobs.value.filter((job) => !job.trashed).length)
 const selectedTrashedCount = computed(() => selectedJobs.value.filter((job) => job.trashed).length)
+const showEmptyWorkspace = computed(() => (
+  !loading.value
+  && !error.value
+  && !selectedId.value
+  && jobs.value.length === 0
+  && !queryText.value.trim()
+  && !statusFilter.value
+  && !includeTrashed.value
+))
 
 const stageSummary = computed(() => {
   const job = detail.value || {}
@@ -926,7 +935,7 @@ onUnmounted(() => {
       </div>
     </header>
 
-    <ListToolbar v-model="queryText" :placeholder="t('reverse.search.placeholder')">
+    <ListToolbar v-if="!showEmptyWorkspace" v-model="queryText" :placeholder="t('reverse.search.placeholder')">
       <template #filters>
         <ListSelect v-model="statusFilter" :options="statusOptions" min-width="130px" />
         <label class="rev-toggle">
@@ -939,7 +948,15 @@ onUnmounted(() => {
 
     <div v-if="error" class="rev-error">{{ error }}</div>
 
-    <div class="rev-body">
+    <div v-if="showEmptyWorkspace" class="rev-empty-stage">
+      <PageEmpty
+        :title="t('reverse.empty.list')"
+        :description="t('reverse.empty.importHint')"
+        :action-label="t('reverse.create.button')"
+        @action="openCreateDialog"
+      />
+    </div>
+    <div v-else class="rev-body">
       <aside class="rev-list">
         <ListBatchBar
           :count="revSelectedCount"
@@ -961,7 +978,7 @@ onUnmounted(() => {
           @action="handleReverseEmptyAction"
         />
         <template v-else>
-          <ul class="rev-list-ul list-body">
+          <ul class="rev-list-ul list-body" role="listbox" :aria-label="t('reverse.title', null, 'Reverse')">
             <li
               v-for="(job, index) in revPageItems"
               :key="job.id"
@@ -977,6 +994,7 @@ onUnmounted(() => {
                   <input
                     class="list-row-check"
                     type="checkbox"
+                    :aria-label="job.title || job.target_url || job.id"
                     :checked="revIsSelected(job.id)"
                     @click.stop
                     @change="revToggle(job.id, $event.target.checked)"
@@ -1278,18 +1296,25 @@ onUnmounted(() => {
               </div>
               <ul v-else class="rev-hooks-list">
                 <li v-for="h in detail.hooks" :key="h.id" class="rev-hook-card">
-                  <div class="rev-hook-head" @click="toggleHookExpansion(h.id)">
-                    <span class="rev-pill">{{ h.kind }}</span>
-                    <code class="rev-hook-target">{{ h.target }}</code>
-                    <span v-if="h.recipe" class="rev-tag-inline">{{ h.recipe }}</span>
-                    <span class="rev-hook-hits">
-                      <strong>{{ h.hits_count || 0 }}</strong>
-                      <span v-if="h.hits_dropped" class="rev-hook-dropped">+{{ h.hits_dropped }} dropped</span>
-                    </span>
-                    <span class="rev-hook-id">{{ h.id }}</span>
+                  <div class="rev-hook-head">
+                    <button
+                      type="button"
+                      class="rev-hook-toggle"
+                      :aria-expanded="expandedHookId === h.id"
+                      @click="toggleHookExpansion(h.id)"
+                    >
+                      <span class="rev-pill">{{ h.kind }}</span>
+                      <code class="rev-hook-target">{{ h.target }}</code>
+                      <span v-if="h.recipe" class="rev-tag-inline">{{ h.recipe }}</span>
+                      <span class="rev-hook-hits">
+                        <strong>{{ h.hits_count || 0 }}</strong>
+                        <span v-if="h.hits_dropped" class="rev-hook-dropped">+{{ h.hits_dropped }} dropped</span>
+                      </span>
+                      <span class="rev-hook-id">{{ h.id }}</span>
+                    </button>
                     <NPopconfirm @positive-click="removeHook(h.id)">
                       <template #trigger>
-                        <NButton size="tiny" quaternary @click.stop>
+                        <NButton size="tiny" quaternary>
                           {{ t('reverse.hooks.remove') }}
                         </NButton>
                       </template>
@@ -1397,17 +1422,21 @@ onUnmounted(() => {
           @keydown.meta.enter.stop.prevent="!isImeKeydown($event) && saveCustomHook()"
         >
             <div class="rev-field">
-              <span class="rev-field-label">{{ t('reverse.hooks.customTargetLabel') }} *</span>
+              <label for="rev-custom-hook-target" class="rev-field-label">{{ t('reverse.hooks.customTargetLabel') }} *</label>
               <NInput
                 v-model:value="customHookDraft.target"
+                :aria-label="t('reverse.hooks.customTargetLabel')"
+                :input-props="{ id: 'rev-custom-hook-target' }"
                 :placeholder="t('reverse.hooks.customTargetPlaceholder')"
                 size="small"
               />
             </div>
             <div class="rev-field">
-              <span class="rev-field-label">{{ t('reverse.hooks.customKindLabel') }}</span>
+              <label for="rev-custom-hook-kind" class="rev-field-label">{{ t('reverse.hooks.customKindLabel') }}</label>
               <NSelect
+                id="rev-custom-hook-kind"
                 v-model:value="customHookDraft.kind"
+                :aria-label="t('reverse.hooks.customKindLabel')"
                 :options="[{ label: 'function', value: 'function' }, { label: 'property', value: 'property' }]"
                 size="small"
               />
@@ -1439,49 +1468,61 @@ onUnmounted(() => {
           @keydown.meta.enter.stop.prevent="!isImeKeydown($event) && createJob()"
         >
             <div class="rev-field">
-              <span class="rev-field-label">{{ t('reverse.create.titleLabel') }} *</span>
+              <label for="rev-create-title" class="rev-field-label">{{ t('reverse.create.titleLabel') }} *</label>
               <NInput
                 v-model:value="createDraft.title"
+                :aria-label="t('reverse.create.titleLabel')"
+                :input-props="{ id: 'rev-create-title' }"
                 :placeholder="t('reverse.create.titlePlaceholder')"
                 size="small"
               />
             </div>
             <div class="rev-field">
-              <span class="rev-field-label">{{ t('reverse.create.urlLabel') }}</span>
+              <label for="rev-create-url" class="rev-field-label">{{ t('reverse.create.urlLabel') }}</label>
               <NInput
                 v-model:value="createDraft.target_url"
+                :aria-label="t('reverse.create.urlLabel')"
+                :input-props="{ id: 'rev-create-url' }"
                 placeholder="https://target.example/login"
                 size="small"
               />
             </div>
             <div class="rev-field">
-              <span class="rev-field-label">{{ t('reverse.create.scopeLabel') }}</span>
+              <label for="rev-create-scope" class="rev-field-label">{{ t('reverse.create.scopeLabel') }}</label>
               <NInput
                 v-model:value="createDraft.scope"
+                :aria-label="t('reverse.create.scopeLabel')"
+                :input-props="{ id: 'rev-create-scope' }"
                 placeholder="target.example"
                 size="small"
               />
             </div>
             <div class="rev-field">
-              <span class="rev-field-label">{{ t('reverse.create.tagsLabel') }}</span>
+              <label for="rev-create-tags" class="rev-field-label">{{ t('reverse.create.tagsLabel') }}</label>
               <NInput
                 v-model:value="createDraft.tagsText"
+                :aria-label="t('reverse.create.tagsLabel')"
+                :input-props="{ id: 'rev-create-tags' }"
                 :placeholder="t('reverse.create.tagsPlaceholder')"
                 size="small"
               />
             </div>
             <div class="rev-field">
-              <span class="rev-field-label">{{ t('reverse.create.targetTypeLabel') }}</span>
+              <label for="rev-create-target-type" class="rev-field-label">{{ t('reverse.create.targetTypeLabel') }}</label>
               <NSelect
+                id="rev-create-target-type"
                 v-model:value="createDraft.target_type"
+                :aria-label="t('reverse.create.targetTypeLabel')"
                 :options="targetTypeOptions"
                 size="small"
               />
             </div>
             <div class="rev-field">
-              <span class="rev-field-label">{{ t('reverse.create.intentLabel') }}</span>
+              <label for="rev-create-intent" class="rev-field-label">{{ t('reverse.create.intentLabel') }}</label>
               <NInput
                 v-model:value="createDraft.intent"
+                :aria-label="t('reverse.create.intentLabel')"
+                :input-props="{ id: 'rev-create-intent' }"
                 type="textarea"
                 :rows="3"
                 :placeholder="t('reverse.create.intentPlaceholder')"
@@ -1553,32 +1594,31 @@ onUnmounted(() => {
   padding: 18px 20px;
   gap: 14px;
 }
-.rev-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 10px 12px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.18));
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--panel-2, #252526) 72%, transparent);
-}
-.rev-search { width: 260px; }
-.rev-status-select { width: 130px; }
 .rev-toggle {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  color: var(--muted, #888);
+  color: var(--muted);
 }
-.rev-refresh { margin-left: auto; }
 .rev-error {
   padding: 8px 12px;
   border-radius: 8px;
-  background: color-mix(in srgb, var(--danger, #f55) 12%, transparent);
-  color: var(--danger, #f55);
+  background: color-mix(in srgb, var(--err) 12%, transparent);
+  color: var(--err);
   font-size: 12px;
+}
+.rev-empty-stage {
+  flex: 1;
+  min-height: 260px;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+.rev-empty-stage :deep(.page-empty) {
+  width: 100%;
+  max-width: 520px;
+  padding: 48px 28px;
 }
 .rev-body {
   flex: 1;
@@ -1594,8 +1634,8 @@ onUnmounted(() => {
   overflow: hidden;
   min-height: 0;
   border-radius: 14px;
-  background: color-mix(in srgb, var(--panel-2, #252526) 78%, transparent);
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.18));
+  background: color-mix(in srgb, var(--panel-2) 78%, transparent);
+  border: 1px solid var(--border);
   padding: 8px;
 }
 .rev-list > .list-batch {
@@ -1605,7 +1645,7 @@ onUnmounted(() => {
   flex: 1;
   display: grid;
   place-items: center;
-  color: var(--muted, #888);
+  color: var(--muted);
   font-size: 12px;
 }
 .rev-list-ul {
@@ -1633,19 +1673,19 @@ onUnmounted(() => {
   gap: 4px;
 }
 .rev-list-item:hover {
-  background: color-mix(in srgb, var(--fg, #fff) 4%, transparent);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
 }
 .rev-list-item:focus-visible {
-  outline: 2px solid var(--accent, #4e8cff);
+  outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 .rev-list-item.active {
-  background: color-mix(in srgb, var(--accent, #4e8cff) 14%, transparent);
-  border-color: color-mix(in srgb, var(--accent, #4e8cff) 30%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 .rev-list-item.selected:not(.active) {
-  border-color: color-mix(in srgb, var(--accent, #4e8cff) 28%, transparent);
-  background: color-mix(in srgb, var(--accent, #4e8cff) 8%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 .rev-list-item.trashed {
   opacity: 0.65;
@@ -1663,7 +1703,7 @@ onUnmounted(() => {
   min-width: 0;
   font-size: 13px;
   font-weight: 500;
-  color: var(--fg-strong, inherit);
+  color: var(--fg-strong);
 }
 .rev-list-title-text {
   min-width: 0;
@@ -1676,17 +1716,17 @@ onUnmounted(() => {
   flex-shrink: 0;
   padding: 0 5px;
   border-radius: 3px;
-  font-size: 9.5px;
+  font-size: 10.5px;
   text-transform: uppercase;
-  background: color-mix(in srgb, var(--danger, #f55) 18%, transparent);
-  color: var(--danger, #f55);
+  background: color-mix(in srgb, var(--err) 18%, transparent);
+  color: var(--err);
 }
 .rev-list-meta {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 10.5px;
-  color: var(--muted, #888);
+  color: var(--muted);
   flex-shrink: 0;
 }
 .rev-list-status {
@@ -1694,25 +1734,25 @@ onUnmounted(() => {
   letter-spacing: 0.3px;
   padding: 1px 5px;
   border-radius: 3px;
-  font-size: 9px;
-  background: color-mix(in srgb, var(--fg, #fff) 8%, transparent);
+  font-size: 10.5px;
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
 }
 .rev-list-status[data-status="active"] {
-  background: color-mix(in srgb, var(--success, #4ad27a) 16%, transparent);
-  color: var(--success, #4ad27a);
+  background: color-mix(in srgb, var(--ok) 16%, transparent);
+  color: var(--ok);
 }
 .rev-list-status[data-status="done"] {
-  background: color-mix(in srgb, var(--accent, #4e8cff) 16%, transparent);
-  color: var(--accent, #4e8cff);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
 }
 .rev-list-status[data-status="paused"] {
-  background: color-mix(in srgb, var(--warning, #d29c4a) 16%, transparent);
-  color: var(--warning, #d29c4a);
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
 }
 .rev-list-url {
   font-size: 11px;
-  color: var(--muted, #888);
-  font-family: "Cascadia Code", Consolas, monospace;
+  color: var(--muted);
+  font-family: var(--mono);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1726,7 +1766,7 @@ onUnmounted(() => {
   display: inline-flex;
   gap: 10px;
   font-size: 10.5px;
-  color: var(--muted, #888);
+  color: var(--muted);
   margin-top: 2px;
 }
 .rev-counter-icon {
@@ -1737,15 +1777,15 @@ onUnmounted(() => {
   margin-right: 3px;
   text-align: center;
   line-height: 14px;
-  font-size: 9px;
+  font-size: 10.5px;
   font-weight: 600;
-  background: color-mix(in srgb, var(--fg, #fff) 10%, transparent);
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
 }
 .rev-detail {
   overflow-y: auto;
   border-radius: 14px;
-  background: color-mix(in srgb, var(--panel-2, #252526) 68%, transparent);
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.18));
+  background: color-mix(in srgb, var(--panel-2) 68%, transparent);
+  border: 1px solid var(--border);
   padding: 18px 20px;
   min-height: 0;
 }
@@ -1755,7 +1795,11 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   height: 100%;
-  color: var(--muted, #888);
+  color: var(--muted);
+  text-wrap: pretty;
+}
+.rev-detail-empty :deep(.n-empty__description) {
+  text-wrap: pretty;
 }
 .rev-detail-head {
   display: flex;
@@ -1772,7 +1816,7 @@ onUnmounted(() => {
 .rev-detail-head h3 {
   margin: 0 0 6px;
   font-size: 16px;
-  color: var(--fg-strong, inherit);
+  color: var(--fg-strong);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1783,11 +1827,11 @@ onUnmounted(() => {
   flex-wrap: wrap;
   gap: 8px;
   font-size: 11.5px;
-  color: var(--muted, #888);
+  color: var(--muted);
   max-width: 100%;
 }
 .rev-detail-url {
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1812,7 +1856,7 @@ onUnmounted(() => {
 }
 .rev-tabs {
   display: flex;
-  border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  border-bottom: 1px solid var(--border);
   gap: 2px;
   margin-bottom: 14px;
   overflow-x: auto;
@@ -1822,38 +1866,38 @@ onUnmounted(() => {
   background: transparent;
   border: 0;
   border-bottom: 2px solid transparent;
-  color: var(--muted, #888);
+  color: var(--muted);
   font-size: 12px;
   cursor: pointer;
   transition: color 100ms, border-color 100ms;
 }
 .rev-tabs button:hover {
-  color: var(--fg, inherit);
+  color: var(--fg);
 }
 .rev-tabs button.active {
-  color: var(--accent, #4e8cff);
-  border-bottom-color: var(--accent, #4e8cff);
+  color: var(--accent);
+  border-bottom-color: var(--accent);
 }
 .rev-stage-strip {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   margin-bottom: 12px;
   overflow: hidden;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  border: 1px solid var(--border);
   border-radius: 9px;
 }
 .rev-stage-step {
   min-width: 0;
   padding: 8px 10px;
-  border-left: 1px solid var(--border, rgba(127, 127, 127, 0.2));
-  background: color-mix(in srgb, var(--fg, #fff) 2%, transparent);
+  border-left: 1px solid var(--border);
+  background: color-mix(in srgb, var(--fg) 2%, transparent);
 }
 .rev-stage-step:first-child { border-left: 0; }
 .rev-stage-step span,
 .rev-stage-step small {
   display: block;
   overflow: hidden;
-  color: var(--muted, #888);
+  color: var(--muted);
   font-size: 10px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1861,14 +1905,14 @@ onUnmounted(() => {
 .rev-stage-step strong {
   display: block;
   margin: 2px 0;
-  color: var(--muted, #888);
+  color: var(--muted);
   font-size: 11px;
 }
-.rev-stage-step[data-tone="done"] strong { color: var(--success, #4ad27a); }
+.rev-stage-step[data-tone="done"] strong { color: var(--ok); }
 .rev-stage-step[data-tone="progress"] {
-  background: color-mix(in srgb, var(--accent, #4e8cff) 8%, transparent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
-.rev-stage-step[data-tone="progress"] strong { color: var(--accent, #4e8cff); }
+.rev-stage-step[data-tone="progress"] strong { color: var(--accent); }
 .rev-subtabs {
   display: flex;
   align-items: center;
@@ -1883,18 +1927,18 @@ onUnmounted(() => {
   border: 1px solid transparent;
   border-radius: 7px;
   background: transparent;
-  color: var(--muted, #888);
+  color: var(--muted);
   font-size: 11px;
   cursor: pointer;
 }
 .rev-subtabs button:hover {
-  background: color-mix(in srgb, var(--fg, #fff) 5%, transparent);
-  color: var(--fg, inherit);
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+  color: var(--fg);
 }
 .rev-subtabs button.active {
-  border-color: color-mix(in srgb, var(--accent, #4e8cff) 28%, transparent);
-  background: color-mix(in srgb, var(--accent, #4e8cff) 10%, transparent);
-  color: var(--accent, #4e8cff);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent);
 }
 .rev-tab-pane {
   font-size: 12px;
@@ -1908,15 +1952,15 @@ onUnmounted(() => {
 .rev-info-card {
   padding: 12px 14px;
   border-radius: 10px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
-  background: color-mix(in srgb, var(--fg, #fff) 2%, transparent);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--fg) 2%, transparent);
 }
 .rev-info-card h4 {
   margin: 0 0 8px;
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.3px;
-  color: var(--muted, #888);
+  color: var(--muted);
 }
 .rev-info-card dl {
   display: grid;
@@ -1926,11 +1970,11 @@ onUnmounted(() => {
   font-size: 11.5px;
 }
 .rev-info-card dt {
-  color: var(--muted, #888);
+  color: var(--muted);
 }
 .rev-info-card dd {
   margin: 0;
-  color: var(--fg, inherit);
+  color: var(--fg);
   word-break: break-all;
 }
 .rev-info-card code {
@@ -1946,7 +1990,7 @@ onUnmounted(() => {
   line-height: 1.5;
 }
 .rev-muted {
-  color: var(--muted, #888);
+  color: var(--muted);
   font-size: 12px;
   padding: 14px 0;
 }
@@ -1954,17 +1998,17 @@ onUnmounted(() => {
   margin-top: 8px;
   padding: 10px 12px;
   border-radius: 8px;
-  background: color-mix(in srgb, var(--accent, #4e8cff) 6%, transparent);
-  border: 1px dashed color-mix(in srgb, var(--accent, #4e8cff) 35%, transparent);
-  color: var(--muted, #888);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+  border: 1px dashed color-mix(in srgb, var(--accent) 35%, transparent);
+  color: var(--muted);
   font-size: 11.5px;
 }
 .rev-phase-notice {
   margin-top: 10px;
   padding: 8px 10px;
   border-radius: 6px;
-  background: color-mix(in srgb, var(--warning, #d29c4a) 8%, transparent);
-  color: var(--warning, #d29c4a);
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+  color: var(--warn);
   font-size: 11px;
 }
 .rev-table {
@@ -1976,10 +2020,10 @@ onUnmounted(() => {
 .rev-table td {
   text-align: left;
   padding: 6px 8px;
-  border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.15));
+  border-bottom: 1px solid var(--border);
 }
 .rev-table th {
-  color: var(--muted, #888);
+  color: var(--muted);
   font-weight: 500;
   font-size: 10.5px;
   text-transform: uppercase;
@@ -1990,8 +2034,8 @@ onUnmounted(() => {
   padding: 1px 6px;
   border-radius: 3px;
   font-size: 10px;
-  background: color-mix(in srgb, var(--accent, #4e8cff) 14%, transparent);
-  color: var(--accent, #4e8cff);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
 }
 .rev-finding-list {
   list-style: none;
@@ -2004,8 +2048,8 @@ onUnmounted(() => {
 .rev-finding-card {
   padding: 10px 12px;
   border-radius: 8px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
-  background: color-mix(in srgb, var(--fg, #fff) 2%, transparent);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--fg) 2%, transparent);
 }
 .rev-finding-head {
   display: flex;
@@ -2015,15 +2059,15 @@ onUnmounted(() => {
 .rev-finding-title {
   flex: 1;
   font-size: 12.5px;
-  color: var(--fg-strong, inherit);
+  color: var(--fg-strong);
 }
 .rev-coverage-tag {
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 10.5px;
   padding: 1px 5px;
   border-radius: 3px;
-  background: color-mix(in srgb, var(--accent, #4e8cff) 18%, transparent);
-  color: var(--accent, #4e8cff);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
 }
 .rev-confidence {
   font-size: 10px;
@@ -2031,16 +2075,16 @@ onUnmounted(() => {
   letter-spacing: 0.3px;
   padding: 1px 6px;
   border-radius: 3px;
-  background: color-mix(in srgb, var(--fg, #fff) 8%, transparent);
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
 }
 .rev-confidence[data-conf="confirmed"] {
-  background: color-mix(in srgb, var(--success, #4ad27a) 18%, transparent);
-  color: var(--success, #4ad27a);
+  background: color-mix(in srgb, var(--ok) 18%, transparent);
+  color: var(--ok);
 }
 .rev-confidence[data-conf="hypothesis"],
 .rev-confidence[data-conf="experimental"] {
-  background: color-mix(in srgb, var(--warning, #d29c4a) 18%, transparent);
-  color: var(--warning, #d29c4a);
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
+  color: var(--warn);
 }
 .rev-reference-grid {
   display: grid;
@@ -2067,52 +2111,6 @@ onUnmounted(() => {
   font-size: 10.5px;
 }
 
-/* Create / export / hook modals (teleported to body — keep z-index below
-   Naive UI popup layer ~2000 so NSelect menus render above the dialog). */
-.rev-modal-backdrop {
-  position: fixed;
-  /* Leave space for the custom titlebar (see theme.css `--titlebar-h`). */
-  top: var(--titlebar-h, 0);
-  right: 0;
-  bottom: 0;
-  left: 0;
-  background: rgba(0, 0, 0, 0.45);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 1500;
-}
-.rev-modal {
-  width: 480px;
-  max-width: 92vw;
-  background: var(--bg, #fff);
-  border-radius: 14px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
-  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.3);
-  display: flex;
-  flex-direction: column;
-  max-height: 92vh;
-}
-.rev-modal-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 14px 18px;
-  border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.2));
-}
-.rev-modal-head h3 {
-  margin: 0;
-  font-size: 14px;
-}
-.rev-modal-close {
-  background: transparent;
-  border: 0;
-  font-size: 22px;
-  line-height: 1;
-  color: var(--muted, #888);
-  cursor: pointer;
-  padding: 0 4px;
-}
 .rev-modal-body {
   padding: 0;
   display: flex;
@@ -2127,11 +2125,11 @@ onUnmounted(() => {
 }
 .rev-field-label {
   font-size: 11.5px;
-  color: var(--muted, #888);
+  color: var(--muted);
 }
 .rev-modal-intro {
   margin: 0 0 2px;
-  color: var(--muted, #888);
+  color: var(--muted);
   font-size: 12px;
   line-height: 1.5;
 }
@@ -2145,14 +2143,14 @@ onUnmounted(() => {
   align-items: flex-start;
   gap: 10px;
   padding: 10px 12px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: color-mix(in srgb, var(--panel-2, #252526) 60%, transparent);
+  background: color-mix(in srgb, var(--panel-2) 60%, transparent);
   cursor: pointer;
   transition: border-color 120ms ease, background 120ms ease;
 }
 .rev-option-row:hover {
-  border-color: var(--border-strong, rgba(127, 127, 127, 0.4));
+  border-color: var(--border-strong);
 }
 .rev-option-row :deep(.n-switch) {
   margin-top: 1px;
@@ -2165,12 +2163,12 @@ onUnmounted(() => {
   gap: 3px;
 }
 .rev-option-copy strong {
-  color: var(--fg-strong, inherit);
+  color: var(--fg-strong);
   font-size: 12.5px;
   font-weight: 600;
 }
 .rev-option-copy small {
-  color: var(--muted, #888);
+  color: var(--muted);
   font-size: 11px;
   line-height: 1.45;
 }
@@ -2186,8 +2184,8 @@ onUnmounted(() => {
 .rev-hooks-toolbar {
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
-  background: color-mix(in srgb, var(--fg, #fff) 2%, transparent);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--fg) 2%, transparent);
   margin-bottom: 12px;
 }
 .rev-hooks-recipe-row {
@@ -2203,7 +2201,7 @@ onUnmounted(() => {
   margin-top: 10px;
   padding: 10px 12px;
   border-radius: 8px;
-  background: color-mix(in srgb, var(--accent, #4e8cff) 6%, transparent);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
   font-size: 11.5px;
 }
 .rev-recipe-info strong { font-size: 12.5px; }
@@ -2214,7 +2212,7 @@ onUnmounted(() => {
 }
 .rev-recipe-description {
   margin: 6px 0 0;
-  color: var(--muted, #888);
+  color: var(--muted);
 }
 .rev-recipe-targets {
   margin-top: 8px;
@@ -2222,7 +2220,7 @@ onUnmounted(() => {
 }
 .rev-recipe-targets summary {
   cursor: pointer;
-  color: var(--muted, #888);
+  color: var(--muted);
   user-select: none;
 }
 .rev-recipe-targets ul {
@@ -2240,12 +2238,12 @@ onUnmounted(() => {
 }
 .rev-recipe-targets code {
   font-size: 11px;
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
 }
 .rev-tag-inline {
   font-size: 10.5px;
-  color: var(--muted, #888);
-  font-family: "Cascadia Code", Consolas, monospace;
+  color: var(--muted);
+  font-family: var(--mono);
 }
 .rev-hooks-live-bar {
   display: flex;
@@ -2253,13 +2251,13 @@ onUnmounted(() => {
   gap: 12px;
   padding: 8px 0;
   margin-bottom: 8px;
-  border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.15));
+  border-bottom: 1px solid var(--border);
 }
 .rev-hooks-live-bar .rev-toggle { margin-left: auto; }
 .rev-recipe-hint {
   margin-top: 6px;
   font-size: 11.5px;
-  color: var(--muted, #888);
+  color: var(--muted);
 }
 .rev-hooks-list {
   list-style: none;
@@ -2270,9 +2268,9 @@ onUnmounted(() => {
   gap: 6px;
 }
 .rev-hook-card {
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  border: 1px solid var(--border);
   border-radius: 8px;
-  background: color-mix(in srgb, var(--fg, #fff) 2%, transparent);
+  background: color-mix(in srgb, var(--fg) 2%, transparent);
   overflow: hidden;
 }
 .rev-hook-head {
@@ -2280,15 +2278,33 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
   padding: 8px 10px;
-  cursor: pointer;
   transition: background 100ms;
 }
 .rev-hook-head:hover {
-  background: color-mix(in srgb, var(--fg, #fff) 4%, transparent);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+}
+.rev-hook-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.rev-hook-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .rev-hook-target {
   flex: 1;
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 11.5px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2305,18 +2321,18 @@ onUnmounted(() => {
   font-variant-numeric: tabular-nums;
 }
 .rev-hook-dropped {
-  color: var(--warning, #d29c4a);
+  color: var(--warn);
   font-size: 10px;
 }
 .rev-hook-id {
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 10.5px;
-  color: var(--muted, #888);
+  color: var(--muted);
 }
 .rev-hook-body {
   padding: 0 10px 10px;
-  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.15));
-  background: color-mix(in srgb, var(--fg, #fff) 1%, transparent);
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--fg) 1%, transparent);
 }
 .rev-hits-list {
   list-style: none;
@@ -2334,13 +2350,13 @@ onUnmounted(() => {
   gap: 8px;
   font-size: 11px;
   padding: 4px 0;
-  border-bottom: 1px dashed var(--border, rgba(127, 127, 127, 0.12));
+  border-bottom: 1px dashed var(--border);
 }
 .rev-hit:last-child { border-bottom: 0; }
 .rev-hit-time {
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 10.5px;
-  color: var(--muted, #888);
+  color: var(--muted);
   min-width: 80px;
 }
 .rev-hit-kind {
@@ -2349,25 +2365,25 @@ onUnmounted(() => {
   letter-spacing: 0.3px;
   padding: 1px 5px;
   border-radius: 3px;
-  background: color-mix(in srgb, var(--accent, #4e8cff) 14%, transparent);
-  color: var(--accent, #4e8cff);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
 }
 .rev-target-pill {
   display: inline-block;
   margin-left: 6px;
   padding: 0 5px;
   border-radius: 3px;
-  font-size: 9px;
+  font-size: 10.5px;
   text-transform: uppercase;
-  background: color-mix(in srgb, var(--accent, #4e8cff) 18%, transparent);
-  color: var(--accent, #4e8cff);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
 }
 .rev-platform-pill {
   font-size: 10px;
   padding: 1px 6px;
   border-radius: 3px;
-  background: color-mix(in srgb, var(--fg, #fff) 8%, transparent);
-  color: var(--muted, #888);
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+  color: var(--muted);
 }
 .rev-events-list {
   list-style: none;
@@ -2386,11 +2402,11 @@ onUnmounted(() => {
   align-items: baseline;
   font-size: 11px;
   padding: 6px 0;
-  border-bottom: 1px dashed var(--border, rgba(127, 127, 127, 0.12));
+  border-bottom: 1px dashed var(--border);
 }
 .rev-event-time {
-  font-family: "Cascadia Code", Consolas, monospace;
-  color: var(--muted, #888);
+  font-family: var(--mono);
+  color: var(--muted);
   font-size: 10.5px;
 }
 .rev-event-payload {
@@ -2399,42 +2415,66 @@ onUnmounted(() => {
   white-space: pre-wrap;
 }
 .rev-hit-summary {
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 11px;
   flex: 1;
   word-break: break-all;
-  color: var(--fg, inherit);
+  color: var(--fg);
 }
-@container (max-width: 980px) {
+@container workbench-main (max-width: 980px) {
   .reverse-panel {
     padding: 18px;
   }
-  .rev-body {
+  .rev-empty-stage {
+  flex: 1;
+  min-height: 260px;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+.rev-empty-stage :deep(.page-empty) {
+  width: 100%;
+  max-width: 520px;
+  padding: 48px 28px;
+}
+.rev-body {
     grid-template-columns: minmax(220px, 270px) minmax(0, 1fr);
     gap: 10px;
   }
-  .rev-subtitle {
-    max-width: 520px;
-  }
 }
-@container (max-width: 760px) {
+@container workbench-main (max-width: 760px) {
   .reverse-panel {
     padding: 12px;
     gap: 10px;
+    overflow-y: auto;
   }
   .reverse-panel .page-head {
     align-items: flex-start;
     flex-wrap: wrap;
   }
   .reverse-panel .page-head .row-gap-sm {
-    width: 100%;
+    flex-wrap: wrap;
   }
   .reverse-panel .page-head .row-gap-sm :deep(.n-button) {
-    flex: 1;
+    flex: 0 0 auto;
+    width: auto;
   }
-  .rev-body {
+  .rev-empty-stage {
+  flex: 1;
+  min-height: 260px;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+.rev-empty-stage :deep(.page-empty) {
+  width: 100%;
+  max-width: 520px;
+  padding: 48px 28px;
+}
+.rev-body {
+    flex: 1 0 auto;
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: minmax(230px, 42%) minmax(300px, 1fr);
+    grid-template-rows: minmax(170px, 38%) minmax(240px, 1fr);
     gap: 10px;
   }
   .rev-list,
@@ -2453,11 +2493,11 @@ onUnmounted(() => {
     grid-template-columns: 1fr 1fr;
   }
   .rev-stage-step:nth-child(3) {
-    border-top: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+    border-top: 1px solid var(--border);
     border-left: 0;
   }
   .rev-stage-step:nth-child(4) {
-    border-top: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+    border-top: 1px solid var(--border);
   }
   .rev-hooks-recipe-row,
   .rev-hooks-live-bar {
@@ -2468,11 +2508,6 @@ onUnmounted(() => {
   .rev-hooks-live-bar .rev-toggle { margin-left: 0; }
   .rev-events-list li {
     grid-template-columns: 1fr;
-  }
-  .rev-modal {
-    width: calc(100vw - 20px);
-    max-width: none;
-    max-height: calc(100vh - var(--titlebar-h, 0px) - 16px);
   }
 }
 </style>

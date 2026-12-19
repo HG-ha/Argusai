@@ -19,10 +19,17 @@ PET_SCALE = 0.7
 STATES = frozenset({'idle', 'thinking', 'working', 'wave', 'complete', 'sleep', 'alert'})
 
 
-def pet_dimensions(area, scale=1.0):
-    """Logical points, not backing pixels: keep smaller laptop screens compact."""
+def pet_dimensions(area, scale=1.0, *, user_scale: float | None = None):
+    """Logical points, not backing pixels: keep smaller laptop screens compact.
+
+    Legacy positional ``scale`` stays ignored for existing callers/tests; pass
+    ``user_scale`` to apply the user's 50%–150% preference on top of PET_SCALE.
+    """
     factor = min(1.0, max(2/3, min(area[2]/1920, area[3]/1080)))
-    factor *= PET_SCALE  # Ignore legacy per-user size preferences.
+    factor *= PET_SCALE
+    if user_scale is not None:
+        from argusai.core.settings import normalise_pet_scale
+        factor *= normalise_pet_scale(user_scale)
     factor = min(factor, area[2]*.4/WINDOW_SIZE[0], area[3]*.4/WINDOW_SIZE[1])
     return round(WINDOW_SIZE[0]*factor), round(WINDOW_SIZE[1]*factor)
 
@@ -35,7 +42,7 @@ def prepare_pet_display_backend():
         os.environ.setdefault('QT_QPA_PLATFORM', 'xcb')
 
 
-def configure_pet_window(window, position=None):
+def configure_pet_window(window, position=None, *, rounded=False):
     window.evaluate_js = window.run_js
     if sys.platform == 'darwin':
         def prepare_floating_window():
@@ -56,7 +63,10 @@ def configure_pet_window(window, position=None):
     if sys.platform == 'win32':
         # Apply before first Show(), so auxiliary windows never get a taskbar tab.
         def prepare_tool_window():
-            window.native.ShowInTaskbar = False
+            native = window.native
+            native.ShowInTaskbar = False
+            if rounded:
+                _apply_win11_rounded_corners(native)
         window.events.before_show += prepare_tool_window
     if sys.platform.startswith('linux') and getattr(window.gui, '__name__', '').endswith('gtk'):
         # The pinned GTK backend adds monitor-0's origin to move(). Our shared
@@ -78,7 +88,144 @@ def configure_pet_window(window, position=None):
             window.resize = resize_fixed
 
 
+def _apply_win11_rounded_corners(native) -> None:
+    """Use native Windows 11 corner rounding so frameless bubbles don't show square wedges."""
+    try:
+        import ctypes as ct
+        from ctypes import wintypes as wt
+
+        handle = getattr(native, 'Handle', None)
+        if handle is None:
+            return
+        setter = ct.windll.dwmapi.DwmSetWindowAttribute
+        setter.argtypes = [wt.HWND, wt.DWORD, ct.c_void_p, wt.DWORD]
+        setter.restype = ct.c_long
+        # DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2
+        value = ct.c_int(2)
+        setter(wt.HWND(int(handle.ToInt64())), 33, ct.byref(value), ct.sizeof(value))
+    except Exception:
+        pass
+
+
+def _win32_system_theme() -> str:
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r'Software\Microsoft\Windows\CurrentVersion\Themes\Personalize',
+        ) as key:
+            value, _ = winreg.QueryValueEx(key, 'AppsUseLightTheme')
+            return 'light' if int(value) else 'dark'
+    except Exception:
+        return 'dark'
+
+
+def _effective_theme(controller: DesktopPet) -> str:
+    cached = getattr(controller, '_last_theme', None)
+    main_win = getattr(controller.api, '_window', None)
+    if main_win is not None and not controller._closing and callable(getattr(main_win, 'evaluate_js', None)):
+        # Avoid deadlocking if ever called from the WinForms UI thread.
+        can_eval = True
+        if sys.platform == 'win32':
+            native = getattr(main_win, 'native', None)
+            if native is not None and not getattr(native, 'InvokeRequired', True):
+                can_eval = False
+        if can_eval:
+            try:
+                value = main_win.evaluate_js("document.documentElement.getAttribute('data-theme')")
+                if value in {'light', 'dark'}:
+                    controller._last_theme = value
+                    return value
+            except Exception:
+                pass
+    if cached in {'light', 'dark'}:
+        return cached
+    if sys.platform == 'win32':
+        theme = _win32_system_theme()
+        controller._last_theme = theme
+        return theme
+    return 'dark'
+
+
+def _close_native_animation_sync(animation) -> None:
+    """Close WindowsPetAnimation synchronously on the WinForms UI thread before window.destroy()."""
+    form = getattr(animation, 'form', None)
+    if form is None or getattr(form, 'IsDisposed', False):
+        try:
+            animation.close()
+        except Exception:
+            pass
+        return
+    try:
+        from System.Windows.Forms import MethodInvoker  # type: ignore[import-untyped]
+
+        if getattr(form, 'InvokeRequired', False):
+            form.Invoke(MethodInvoker(animation.close))
+        else:
+            animation.close()
+    except Exception:
+        try:
+            animation.close()
+        except Exception:
+            pass
+
+
 def _show_companion_window(window, *, visible, focus=False):
+    if sys.platform == 'win32':
+        native = getattr(window, 'native', None)
+        handle = getattr(native, 'Handle', None)
+        if native is None or handle is None:
+            if visible():
+                window.show()
+            return
+        from .tray import run_on_winforms_ui
+
+        def show_win32():
+            if not visible() or getattr(native, 'IsDisposed', False):
+                return
+            import ctypes as ct
+            from ctypes import wintypes as wt
+
+            user32 = ct.windll.user32
+            user32.GetWindowLongW.argtypes = [wt.HWND, ct.c_int]
+            user32.GetWindowLongW.restype = wt.LONG
+            user32.SetWindowLongW.argtypes = [wt.HWND, ct.c_int, wt.LONG]
+            user32.SetWindowLongW.restype = wt.LONG
+            user32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ct.c_int, ct.c_int, ct.c_int, ct.c_int, wt.UINT]
+            user32.SetWindowPos.restype = wt.BOOL
+            user32.ShowWindow.argtypes = [wt.HWND, ct.c_int]
+            user32.ShowWindow.restype = wt.BOOL
+            user32.SetForegroundWindow.argtypes = [wt.HWND]
+            user32.SetForegroundWindow.restype = wt.BOOL
+
+            hwnd = wt.HWND(int(native.Handle.ToInt64()))
+            no_activate = 0x08000000  # WS_EX_NOACTIVATE
+            style = user32.GetWindowLongW(hwnd, -20)
+            window.focus = bool(focus)
+            if focus:
+                if style & no_activate:
+                    user32.SetWindowLongW(hwnd, -20, style & ~no_activate)
+                    user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
+                native.Show()
+                native.Activate()
+                user32.SetForegroundWindow(hwnd)
+                webview = getattr(getattr(native, 'browser', None), 'webview', None)
+                if webview is not None:
+                    try:
+                        webview.Focus()
+                    except Exception:
+                        pass
+            else:
+                if not (style & no_activate):
+                    user32.SetWindowLongW(hwnd, -20, style | no_activate)
+                    user32.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
+                # SW_SHOWNOACTIVATE displays toolbar/menu/pet without stealing focus.
+                user32.ShowWindow(hwnd, 4)
+                user32.SetWindowPos(hwnd, wt.HWND(-1), 0, 0, 0, 0, 0x0013)
+
+        run_on_winforms_ui(show_win32)
+        return
     if sys.platform != 'darwin':
         if visible():
             window.show()
@@ -102,6 +249,34 @@ def _show_companion_window(window, *, visible, focus=False):
             native.orderFrontRegardless()
 
     AppHelper.callAfter(show)
+
+
+def _hide_companion_window(window) -> None:
+    if sys.platform == 'win32':
+        native = getattr(window, 'native', None)
+        handle = getattr(native, 'Handle', None)
+        if native is not None and handle is not None:
+            from .tray import run_on_winforms_ui
+
+            def hide_win32():
+                if getattr(native, 'IsDisposed', False):
+                    return
+                import ctypes as ct
+                from ctypes import wintypes as wt
+
+                hwnd = wt.HWND(int(native.Handle.ToInt64()))
+                show_window = ct.windll.user32.ShowWindow
+                show_window.argtypes = [wt.HWND, ct.c_int]
+                show_window.restype = wt.BOOL
+                show_window(hwnd, 0)  # SW_HIDE even if WinForms cached Visible=False
+                try:
+                    native.Hide()
+                except Exception:
+                    pass
+
+            run_on_winforms_ui(hide_win32)
+            return
+    window.hide()
 
 
 def _notify_companion_visibility(window, script):
@@ -176,6 +351,57 @@ def nearest_area(x, y, areas):
 def pet_work_areas():
     """Use every monitor's work area in the backend's top-left coordinates."""
     try:
+        if sys.platform == 'win32':
+            import ctypes as ct
+            from ctypes import wintypes as wt
+
+            class RECT(ct.Structure):
+                _fields_ = [('left', wt.LONG), ('top', wt.LONG), ('right', wt.LONG), ('bottom', wt.LONG)]
+
+            class MONITORINFO(ct.Structure):
+                _fields_ = [('cbSize', wt.DWORD), ('rcMonitor', RECT), ('rcWork', RECT), ('dwFlags', wt.DWORD)]
+
+            user32 = ct.windll.user32
+            shcore = getattr(ct.windll, 'shcore', None)
+            try:
+                user32.GetDpiForSystem.restype = wt.UINT
+                sys_scale = user32.GetDpiForSystem() / 96 or 1.0
+            except Exception:
+                sys_scale = 1.0
+            user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ct.POINTER(MONITORINFO)]
+            user32.GetMonitorInfoW.restype = wt.BOOL
+            if shcore is not None:
+                try:
+                    shcore.GetDpiForMonitor.argtypes = [wt.HMONITOR, ct.c_int, ct.POINTER(wt.UINT), ct.POINTER(wt.UINT)]
+                    shcore.GetDpiForMonitor.restype = ct.c_long
+                except Exception:
+                    shcore = None
+            areas = []
+
+            def _cb(hmon, _hdc, _lprect, _lparam):
+                info = MONITORINFO()
+                info.cbSize = ct.sizeof(MONITORINFO)
+                if user32.GetMonitorInfoW(hmon, ct.byref(info)):
+                    scale = sys_scale
+                    if shcore is not None:
+                        dpi_x = wt.UINT()
+                        dpi_y = wt.UINT()
+                        try:
+                            if shcore.GetDpiForMonitor(hmon, 0, ct.byref(dpi_x), ct.byref(dpi_y)) == 0 and dpi_x.value:
+                                scale = dpi_x.value / 96 or 1.0
+                        except Exception:
+                            pass
+                    r = info.rcWork
+                    areas.append((round(r.left / scale), round(r.top / scale),
+                                  round((r.right - r.left) / scale), round((r.bottom - r.top) / scale)))
+                return 1
+
+            proc_type = ct.WINFUNCTYPE(ct.c_int, wt.HMONITOR, wt.HDC, ct.POINTER(RECT), wt.LPARAM)
+            user32.EnumDisplayMonitors.argtypes = [wt.HDC, ct.POINTER(RECT), proc_type, wt.LPARAM]
+            user32.EnumDisplayMonitors.restype = wt.BOOL
+            user32.EnumDisplayMonitors(None, None, proc_type(_cb), 0)
+            if areas:
+                return areas
         if sys.platform == 'darwin':
             import AppKit
             screens = list(AppKit.NSScreen.screens())
@@ -337,7 +563,7 @@ class _PetBridge:
             x, y = int(c.window.x), int(c.window.y)
             bounds = body_bounds(animation, c.pet_width, c.dock_side == 'right' and not c.dragging)
             area = nearest_area(x+(bounds[0]+bounds[2])/2, y+(bounds[1]+bounds[3])/2, pet_work_areas())
-            size = pet_dimensions(area, getattr(c.api.settings_mgr.get(), 'gui_pet_scale', 1))
+            size = pet_dimensions(area, user_scale=getattr(c.api.settings_mgr.get(), 'gui_pet_scale', 1))
             if size != (c.pet_width, c.pet_height):
                 c.pet_width, c.pet_height = size
                 c.window.resize(*size)
@@ -350,6 +576,7 @@ class _PetBridge:
                 c.window.move(*target)
         return {**state, 'animation': animation, 'dragging': c.dragging,
                 'mirrored': c.dock_side == 'right' and not c.dragging,
+                'native': sys.platform == 'win32' and c._native_animation is not None,
                 'task': c.task_names.get(state['session_id'], ''),
                 'activity': active.get('activity', ''), 'locale': getattr(c.api, '_locale', 'en')}
 
@@ -371,11 +598,13 @@ class _PetBridge:
         c = self._controller
         mode = c.chat_mode
         locale = getattr(c.api, '_locale', 'zh')
+        theme = _effective_theme(c)
         if mode != 'chat':
-            return {'ok': True, 'mode': mode, 'locale': locale,
+            return {'ok': True, 'mode': mode, 'locale': locale, 'theme': theme,
                     'snap': bool(c.api.settings_mgr.get().gui_pet_snap)}
         from .desktop_pet_chat import snapshot
-        return {**snapshot(c, session_id, include_history=include_history), 'mode': mode, 'locale': locale}
+        return {**snapshot(c, session_id, include_history=include_history),
+                'mode': mode, 'locale': locale, 'theme': theme}
 
     def menu(self) -> dict:
         self._controller.show_chat(menu=True)
@@ -431,7 +660,7 @@ class _PetBridge:
             sid = ""
         detail = json.dumps({'sessionId': sid}, ensure_ascii=False)
         event = 'argusai:open-assistant-session' if sid else 'argusai:open-assistant'
-        if result.get('ok'):
+        if result.get('ok') and getattr(c.api, '_window', None) is not None:
             c.api._window.evaluate_js(f'window.dispatchEvent(new CustomEvent({json.dumps(event)}, {{detail:{detail}}}))')
         return result
 
@@ -521,7 +750,7 @@ class DesktopPet:
                 self.snap_generation += 1
                 if self.window is not None:
                     _notify_companion_visibility(self.window, "window.petVisibility && window.petVisibility(false)")
-                    self.window.hide()
+                    _hide_companion_window(self.window)
                 return
             if sys.platform.startswith('linux'):
                 import webview
@@ -535,10 +764,10 @@ class DesktopPet:
             import webview
             settings = self.api.settings_mgr.get()
             area = pet_work_area()
-            if sys.platform != 'win32' and settings.gui_pet_x is not None and settings.gui_pet_y is not None:
+            if settings.gui_pet_x is not None and settings.gui_pet_y is not None:
                 area = nearest_area(settings.gui_pet_x, settings.gui_pet_y, pet_work_areas())
             ax, ay, aw, ah = area
-            width, height = pet_dimensions(area, getattr(settings, 'gui_pet_scale', 1))
+            width, height = pet_dimensions(area, user_scale=getattr(settings, 'gui_pet_scale', 1))
             self.pet_width, self.pet_height = width, height
             x = settings.gui_pet_x if settings.gui_pet_x is not None else ax + aw - width
             y = settings.gui_pet_y if settings.gui_pet_y is not None else ay + ah - height
@@ -570,6 +799,12 @@ class DesktopPet:
         if window is None or not self._enabled or self._closing:
             return
         _show_companion_window(window, visible=lambda: self._enabled and self.window is window)
+        if sys.platform == 'win32':
+            # Native WindowsPetAnimation drives rendering; keep hidden WebView2 poller off.
+            animation = self._native_animation
+            if animation is not None:
+                animation.next_status = 0
+            return
         _notify_companion_visibility(window, "window.petVisibility && window.petVisibility(true)")
 
     def _prepare_native_window(self) -> None:
@@ -577,6 +812,7 @@ class DesktopPet:
             return
         from .tray import run_on_winforms_ui
         from .desktop_pet_windows import WindowsPetAnimation
+        _notify_companion_visibility(self.window, "window.petVisibility && window.petVisibility(false)")
         def prepare():
             if not self._closing and self.window is not None and self._native_animation is None:
                 self._native_animation = WindowsPetAnimation(self)
@@ -594,21 +830,27 @@ class DesktopPet:
                 if self.chat_window.events.loaded.is_set():
                     self._reveal_chat()
                 return
+            # Avoid evaluate_js while holding self.lock (may be called via interact()).
+            # chat_snapshot() immediately refreshes the live app theme on load.
+            initial_theme = getattr(self, '_last_theme', None) or (
+                _win32_system_theme() if sys.platform == 'win32' else 'dark'
+            )
             ax, ay, aw, ah = pet_work_area(self.window)
             width, height = self.chat_width, self.chat_height
             pet_x = int(self.window.x) if self.window is not None else ax + aw
             pet_y = int(self.window.y) if self.window is not None else ay + ah
-            x = pet_x - width - 12 if pet_x - width >= ax else pet_x + WINDOW_SIZE[0] + 12
+            x = pet_x - width - 12 if pet_x - width >= ax else pet_x + self.pet_width + 12
             x = max(ax, min(ax + max(0, aw - width), x))
-            y = max(ay, min(ay + max(0, ah - height), pet_y + WINDOW_SIZE[1] - height))
+            y = max(ay, min(ay + max(0, ah - height), pet_y + self.pet_height - height))
             self.chat_window = webview.create_window(
                 'ArgusAI · 桌宠气泡', url=(ASSET_DIR / 'chat.html').resolve().as_uri(),
                 js_api=_PetBridge(self), width=width, height=height, x=x, y=y,
-                min_size=(132, 44), on_top=True, frameless=True, resizable=False,
-                easy_drag=False, background_color='#191b20', hidden=True, focus=sys.platform != 'darwin',
+                min_size=(132, 44), on_top=True, frameless=True, resizable=False, shadow=False,
+                easy_drag=False, background_color='#ffffff' if initial_theme == 'light' else '#141416',
+                hidden=True, focus=sys.platform not in {'darwin', 'win32'},
             )
             self.chat_visible = True
-            configure_pet_window(self.chat_window)
+            configure_pet_window(self.chat_window, rounded=True)
             def reveal_chat():
                 if sys.platform == 'win32':
                     from .tray import run_on_winforms_ui
@@ -625,6 +867,15 @@ class DesktopPet:
         if window is None or not self.chat_visible or self._closing:
             return
         mode = self.chat_mode
+        if sys.platform == 'win32':
+            native = getattr(window, 'native', None)
+            if native is not None and not getattr(native, 'IsDisposed', False):
+                try:
+                    from System.Drawing import ColorTranslator  # type: ignore[import-untyped]
+                    hex_bg = '#ffffff' if getattr(self, '_last_theme', 'dark') == 'light' else '#141416'
+                    native.BackColor = ColorTranslator.FromHtml(hex_bg)
+                except Exception:
+                    pass
         window.resize(self.chat_width, self.chat_height)
         self.position_chat()
         _show_companion_window(
@@ -644,7 +895,7 @@ class DesktopPet:
             window = self.chat_window
             if window is not None:
                 _notify_companion_visibility(window, 'window.petChatVisibility && window.petChatVisibility(false)')
-                window.hide()
+                _hide_companion_window(window)
 
     def _on_chat_closing(self) -> bool:
         # ``destroy`` is dispatched asynchronously by Cocoa. The controller
@@ -703,12 +954,15 @@ class DesktopPet:
         if self._native_animation is not None:
             self._native_animation.snap_to_edge()
             return
-        from .window_geometry import get_work_area
+        work_area = area or self.work_area or pet_work_area(self.window)
         x, y = int(self.window.x), int(self.window.y)
-        dock = body_dock(x, y, body_bounds(self.animation_state, self.pet_width, self.dock_side == 'right' and not self.dragging), area or self.work_area or pet_work_area(self.window))
+        dock = body_dock(x, y, body_bounds(self.animation_state, self.pet_width, self.dock_side == 'right' and not self.dragging), work_area)
         if dock is None:
             return
-        self.dock_side, tx, ty = dock
+        side = dock[0]
+        # Compute destination using the post-snap mirrored bounds so right-edge snap never jumps.
+        _, tx, ty = body_dock(x, y, body_bounds(self.animation_state, self.pet_width, side == 'right'), work_area, side=side)
+        self.dock_side = side
         target = (tx, ty)
         self.snap_generation += 1
         generation = self.snap_generation
@@ -749,13 +1003,14 @@ class DesktopPet:
             # only after this method returns. Resetting the flag here lets a
             # pet/chat window veto the parent application's Quit.
             self._closing = True
-            if self.chat_window is not None:
-                chat, self.chat_window = self.chat_window, None
-                chat.destroy()
-            if self.window is not None:
-                if self._native_animation is not None:
-                    from .tray import run_on_winforms_ui
-                    animation, self._native_animation = self._native_animation, None
-                    run_on_winforms_ui(animation.close)
-                window, self.window = self.window, None
-                window.destroy()
+            chat, self.chat_window = self.chat_window, None
+            animation, self._native_animation = self._native_animation, None
+            window, self.window = self.window, None
+        # Close WindowsPetAnimation synchronously on the UI thread before destroying windows
+        # so no timer ticks or GDI calls race against form disposal.
+        if animation is not None:
+            _close_native_animation_sync(animation)
+        if chat is not None:
+            chat.destroy()
+        if window is not None:
+            window.destroy()

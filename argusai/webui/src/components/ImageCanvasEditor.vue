@@ -50,6 +50,15 @@ const duplicateText = computed(() => props.duplicateLabel || t('imageEditor.dupl
 
 const canEdit = computed(() => imageInfo.value.width > 0)
 const canUndo = computed(() => history.value.length > 0)
+const isDarkInk = computed(() => {
+  const hex = String(color.value || '').trim().replace('#', '')
+  const full = hex.length === 3 ? hex.split('').map(c => c + c).join('') : hex
+  if (!/^[0-9a-f]{6}$/i.test(full)) return false
+  const r = parseInt(full.slice(0, 2), 16) / 255
+  const g = parseInt(full.slice(2, 4), 16) / 255
+  const b = parseInt(full.slice(4, 6), 16) / 255
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) < 0.45
+})
 const textBoxStyle = computed(() => {
   if (!textAnchor.value) return {}
   const canvas = canvasRef.value
@@ -57,11 +66,22 @@ const textBoxStyle = computed(() => {
   const rect = canvas.getBoundingClientRect()
   const scaleX = rect.width / Math.max(1, canvas.width)
   const scaleY = rect.height / Math.max(1, canvas.height)
+  const stageW = Math.max(1, canvas.width * scaleX)
+  const stageH = Math.max(1, canvas.height * scaleY)
+  const pad = 8
+  const boxMinW = Math.min(Math.max(160, stageW * 0.18), Math.max(120, stageW - pad * 2))
+  const estimatedH = 128
+  const rawLeft = textAnchor.value.x * scaleX
+  const rawTop = textAnchor.value.y * scaleY
+  const maxLeft = Math.max(pad, stageW - boxMinW - pad)
+  const maxTop = Math.max(pad, stageH - estimatedH - pad)
+  const left = Math.max(pad, Math.min(rawLeft, maxLeft))
+  const top = Math.max(pad, Math.min(rawTop, maxTop))
   return {
-    left: `${textAnchor.value.x * scaleX}px`,
-    top: `${textAnchor.value.y * scaleY}px`,
-    minWidth: `${Math.max(160, canvas.width * scaleX * 0.18)}px`,
-    maxWidth: `${Math.max(180, canvas.width * scaleX - textAnchor.value.x * scaleX - 12)}px`,
+    left: `${left}px`,
+    top: `${top}px`,
+    minWidth: `${boxMinW}px`,
+    maxWidth: `${Math.max(boxMinW, stageW - left - pad)}px`,
     fontSize: `${Math.max(14, Number(brushSize.value || 8) * 4 * scaleY)}px`,
     color: color.value,
   }
@@ -650,12 +670,18 @@ function emitResult(kind = 'apply') {
 }
 
 function onKeydown(e) {
+  if (isImeKeydown(e)) return
+  if (document.querySelector('.workbench-overlay')) return
+  const target = e.target
+  const tag = (target?.tagName || '').toLowerCase()
+  const isEditable = tag === 'input' || tag === 'textarea' || tag === 'select' || Boolean(target?.isContentEditable)
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+    if (isEditable) return
     e.preventDefault()
     undo()
+    return
   }
-  const tag = (e.target?.tagName || '').toLowerCase()
-  if (tag === 'input' || tag === 'textarea') return
+  if (isEditable) return
   const map = { b: 'brush', t: 'text', s: 'shape', m: 'mosaic', c: 'crop', r: 'rotate', f: 'filter' }
   if (!e.ctrlKey && !e.metaKey && !e.altKey && map[e.key.toLowerCase()]) {
     tool.value = map[e.key.toLowerCase()]
@@ -703,6 +729,7 @@ onUnmounted(() => {
         <div
           v-if="textAnchor"
           class="ice-textbox"
+          :class="{ 'is-dark-ink': isDarkInk }"
           :style="textBoxStyle"
           @pointerdown.stop
           @pointermove.stop
@@ -716,8 +743,8 @@ onUnmounted(() => {
             @keydown="onTextKeydown"
           ></textarea>
           <div class="ice-textbox-actions">
-            <button class="ghost tiny" @click="clearPendingText">{{ t('imageEditor.cancel') }}</button>
-            <button class="primary tiny" @click="commitText">{{ t('imageEditor.confirm') }}</button>
+            <button type="button" class="ghost tiny" @click="clearPendingText">{{ t('imageEditor.cancel') }}</button>
+            <button type="button" class="primary tiny" @click="commitText">{{ t('imageEditor.confirm') }}</button>
           </div>
         </div>
       </div>
@@ -759,8 +786,8 @@ onUnmounted(() => {
         </template>
         <template v-else-if="tool === 'shape'">
           <div class="ice-segment" role="radiogroup" :aria-label="t('imageEditor.shape')">
-            <button type="button" :class="{ active: shapeKind === 'rect' }" @click="shapeKind = 'rect'">{{ t('imageEditor.rect') }}</button>
-            <button type="button" :class="{ active: shapeKind === 'arrow' }" @click="shapeKind = 'arrow'">{{ t('imageEditor.arrow') }}</button>
+            <button type="button" role="radio" :aria-checked="shapeKind === 'rect'" :class="{ active: shapeKind === 'rect' }" @click="shapeKind = 'rect'">{{ t('imageEditor.rect') }}</button>
+            <button type="button" role="radio" :aria-checked="shapeKind === 'arrow'" :class="{ active: shapeKind === 'arrow' }" @click="shapeKind = 'arrow'">{{ t('imageEditor.arrow') }}</button>
           </div>
           <label><input v-model="color" type="color" /><span>{{ t('imageEditor.color') }}</span></label>
           <label><input v-model.number="brushSize" type="range" min="2" max="36" /><span>{{ t('imageEditor.thickness', { n: brushSize }) }}</span></label>
@@ -856,7 +883,7 @@ onUnmounted(() => {
   grid-row: 1;
   display: block;
   max-width: calc(100vw - 72px);
-  max-height: calc(100vh - 198px);
+  max-height: calc(100dvh - var(--titlebar-h, 0px) - 198px);
   object-fit: contain;
   user-select: none;
 }
@@ -873,7 +900,7 @@ onUnmounted(() => {
   padding: 8px;
   border: 1px solid color-mix(in srgb, var(--accent, #4e8cff) 72%, #fff 18%);
   border-radius: 10px;
-  background: color-mix(in srgb, var(--panel) 88%, transparent);
+  background: var(--popover-bg);
   box-shadow: var(--shadow-md);
 }
 .ice-textbox textarea {
@@ -883,13 +910,20 @@ onUnmounted(() => {
   padding: 6px 8px;
   border: 1px solid var(--border);
   border-radius: 8px;
-  outline: none;
   color: currentColor;
-  background: rgba(15, 23, 42, 0.82);
+  background: rgba(15, 23, 42, 0.84);
   font: inherit;
   font-weight: 700;
   line-height: 1.28;
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.72), 0 0 1px rgba(255, 255, 255, 0.35);
+}
+.ice-textbox.is-dark-ink textarea {
+  background: rgba(248, 250, 252, 0.92);
+  text-shadow: 0 1px 1px rgba(255, 255, 255, 0.72);
+}
+.ice-textbox textarea:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 .ice-textbox-actions {
   display: flex;
@@ -900,8 +934,9 @@ onUnmounted(() => {
 .ice-toolbar {
   flex: 0 0 auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px 12px;
   padding: 8px 14px;
   min-height: 52px;
   border-top: 1px solid var(--border);
@@ -939,6 +974,11 @@ onUnmounted(() => {
 .ice-tool-btn.active {
   background: color-mix(in srgb, var(--accent, #4e8cff) 22%, transparent);
   color: var(--accent, #4e8cff);
+}
+.ice-tool-btn:focus-visible,
+.ice-segment button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
 }
 
 .ice-sep {
@@ -1012,7 +1052,7 @@ onUnmounted(() => {
   gap: 6px;
   flex: 0 0 auto;
 }
-.tiny {
+.ice .tiny {
   padding: 5px 10px;
   font-size: 12px;
 }

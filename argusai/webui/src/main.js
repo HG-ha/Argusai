@@ -1,11 +1,10 @@
 import { createApp } from 'vue'
-import { darkTheme, lightTheme, NConfigProvider, NDialogProvider, NMessageProvider } from 'naive-ui'
+import { NConfigProvider, NDialogProvider, NMessageProvider } from 'naive-ui'
 import App from './components/App.vue'
 import { api } from './api.js'
 import { i18n, setLocale } from './i18n.js'
 import { state } from './state.js'
 import { theme } from './theme.js'
-import './theme.js'
 import './assets/theme.css'
 // Side-effect import: installs window.__argusPush so backend live pushes are
 // received even before any panel subscribes.

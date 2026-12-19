@@ -13,12 +13,9 @@
       dir: isDir,
       drop: state.dropTargetPath === relPath,
     }"
-    role="option"
-    :aria-selected="checked"
-    tabindex="0"
+    role="group"
     @click="onClick"
     @dblclick="onDblClick"
-    @keydown="onKeydown"
     @contextmenu.prevent="onContextMenu"
     draggable="true"
     @dragstart="onDragStart"
@@ -36,20 +33,28 @@
       @click.stop
       @change="emit('toggle-select', { path: relPath, selected: $event.target.checked, kind: item.kind })"
     />
-    <span
-      class="sb-chip"
-      :class="{ dir: isDir }"
-      :style="{ background: chipBg }"
-      :title="chip.label"
-    >{{ chip.label }}</span>
+    <div
+      class="sb-row-main"
+      role="option"
+      :aria-selected="checked"
+      tabindex="0"
+      @keydown="onKeydown"
+    >
+      <span
+        class="sb-chip"
+        :class="{ dir: isDir }"
+        :style="{ background: chipBg }"
+        :title="chip.label"
+      >{{ chip.label }}</span>
 
-    <div class="sb-flat-text">
-      <span class="sb-name" :title="item.name">{{ item.name }}</span>
-      <span class="sb-path">{{ parentPath || '/' }}</span>
+      <div class="sb-flat-text">
+        <span class="sb-name" :title="item.name">{{ item.name }}</span>
+        <span class="sb-path">{{ parentPath || '/' }}</span>
+      </div>
+
+      <span v-if="badge" class="sb-badge" :class="'tone-' + badge.tone" :title="badge.title">{{ badge.label }}</span>
+      <span v-else-if="item.size != null" class="sb-meta">{{ formatSize(item.size) }}</span>
     </div>
-
-    <span v-if="badge" class="sb-badge" :class="'tone-' + badge.tone" :title="badge.title">{{ badge.label }}</span>
-    <span v-else-if="item.size != null" class="sb-meta">{{ formatSize(item.size) }}</span>
 
     <span v-if="!isDir" class="sb-actions" @click.stop>
       <button
@@ -205,6 +210,15 @@ function formatSize(bytes) {
   cursor: pointer;
 }
 .sb-row.flat:hover { background: var(--panel-hover, color-mix(in srgb, var(--fg) 6%, transparent)); }
+.sb-row-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  border-radius: 3px;
+}
+.sb-row-main:focus-visible,
 .sb-row.flat:focus-visible {
   outline: 1px solid color-mix(in srgb, var(--accent) 74%, transparent);
   outline-offset: -1px;
@@ -228,24 +242,26 @@ function formatSize(bytes) {
   align-items: center;
   justify-content: center;
   min-width: 26px;
-  height: 16px;
+  height: 17px;
   padding: 0 4px;
-  font-size: 9px;
+  font-size: 10.5px;
   font-weight: 700;
-  letter-spacing: 0.3px;
+  letter-spacing: 0.2px;
   color: #fff;
   border-radius: 2px;
   flex-shrink: 0;
 }
 .sb-chip.dir {
-  background: hsl(210deg 18% 38%);
+  background: var(--panel-2);
+  color: var(--fg-strong);
+  border: 1px solid var(--border-strong);
 }
 .sb-check {
   width: 13px;
   height: 13px;
   margin: 0;
   flex-shrink: 0;
-  opacity: 0;
+  opacity: 0.7;
   transition: opacity 80ms ease;
 }
 .sb-row.flat:hover .sb-check,
@@ -279,15 +295,13 @@ function formatSize(bytes) {
   color: var(--muted-2);
   flex-shrink: 0;
 }
-.sb-row.flat:hover .sb-meta,
-.sb-row.flat:focus-within .sb-meta { display: none; }
 
 .sb-badge {
-  font-size: 9px;
+  font-size: 10.5px;
   font-weight: 600;
   padding: 1px 5px;
   border-radius: 8px;
-  letter-spacing: 0.3px;
+  letter-spacing: 0.2px;
   flex-shrink: 0;
   white-space: nowrap;
 }
@@ -306,16 +320,20 @@ function formatSize(bytes) {
   color: var(--muted-2);
   border: 1px dashed color-mix(in srgb, var(--muted) 30%, transparent);
 }
-.sb-row.flat:hover .sb-badge,
-.sb-row.flat:focus-within .sb-badge { display: none; }
 
 .sb-actions {
-  display: none;
+  display: inline-flex;
   gap: 2px;
   flex-shrink: 0;
+  opacity: 0.7;
+  transition: opacity 100ms ease;
 }
 .sb-row.flat:hover .sb-actions,
-.sb-row.flat:focus-within .sb-actions { display: inline-flex; }
+.sb-row.flat:focus-within .sb-actions { opacity: 1; }
+@media (hover: none) {
+  .sb-check,
+  .sb-actions { opacity: 0.85; }
+}
 .sb-actions button {
   width: 22px;
   height: 22px;

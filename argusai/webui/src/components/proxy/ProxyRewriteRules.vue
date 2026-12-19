@@ -128,7 +128,13 @@ onMounted(load)
       <ul v-else class="rw-list">
         <li v-for="rule in rules" :key="rule.id" class="rw-rule" :class="{ off: !rule.enabled, broken: errors[rule.id] }">
           <label class="rw-switch" :title="rule.enabled ? t('proxy.rewrite.disable') : t('proxy.rewrite.enable')">
-            <input type="checkbox" :checked="rule.enabled" :disabled="busyId === rule.id" @change="toggle(rule)" />
+            <input
+              type="checkbox"
+              :checked="rule.enabled"
+              :disabled="busyId === rule.id"
+              :aria-label="`${rule.enabled ? t('proxy.rewrite.disable') : t('proxy.rewrite.enable')}: ${rule.name}`"
+              @change="toggle(rule)"
+            />
           </label>
           <div class="rw-rule-main">
             <div class="rw-rule-line">
@@ -160,7 +166,14 @@ onMounted(load)
 .rw-empty-tip { margin-top: 6px !important; color: var(--muted-2); }
 .rw-list { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .rw-rule { display: flex; align-items: flex-start; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg-sunken); }
-.rw-rule.off { opacity: 0.6; }
+.rw-rule.off {
+  border-style: dashed;
+  background: var(--card-bg);
+}
+.rw-rule.off .rw-rule-line strong,
+.rw-rule.off .rw-rule-match {
+  color: var(--muted);
+}
 .rw-rule.broken { border-color: color-mix(in srgb, var(--err) 45%, var(--border)); }
 .rw-switch { padding-top: 2px; cursor: pointer; }
 .rw-rule-main { flex: 1 1 auto; display: flex; flex-direction: column; gap: 4px; min-width: 0; }

@@ -246,26 +246,37 @@ async function copyText() {
   }
 }
 
+let previousFocus = null
+
 watch(() => state.open, async (open) => {
-  if (!open) return
-  await nextTick()
-  clampAnchor(state.anchor.left, state.anchor.top)
-  questionInputRef.value?.focus()
-  questionInputRef.value?.select()
+  if (open) {
+    previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    await nextTick()
+    clampAnchor(state.anchor.left, state.anchor.top)
+    questionInputRef.value?.focus()
+    questionInputRef.value?.select()
+  } else {
+    const returnTarget = previousFocus
+    previousFocus = null
+    await nextTick()
+    if (returnTarget?.isConnected && typeof returnTarget.focus === 'function') {
+      returnTarget.focus()
+    }
+  }
 })
 </script>
 
 <style scoped>
 .sb-explain-popover {
   position: fixed;
-  z-index: 9100;
+  z-index: var(--z-popover);
   width: min(440px, calc(100vw - 24px));
   max-height: min(520px, 78vh);
   display: flex;
   flex-direction: column;
   border-radius: 12px;
   border: 1px solid var(--border);
-  background: var(--panel);
+  background: var(--popover-bg);
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.28);
   overflow: hidden;
 }
@@ -301,8 +312,8 @@ watch(() => state.open, async (open) => {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--muted-2, var(--muted));
-  font-family: "Cascadia Code", Consolas, monospace;
-  font-size: 9px;
+  font-family: var(--mono);
+  font-size: 10.5px;
 }
 .sb-explain-head-actions {
   display: flex;
@@ -369,8 +380,12 @@ watch(() => state.open, async (open) => {
   font-family: inherit;
 }
 .sb-ask-input:focus {
-  outline: none;
   border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+}
+.sb-ask-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-color: var(--accent);
 }
 .sb-ask-input:disabled {
   opacity: 0.7;

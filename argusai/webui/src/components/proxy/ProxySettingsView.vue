@@ -147,7 +147,7 @@ function openCaDir() {
         {{ status.running ? t('proxy.saveAndRestart') : t('proxy.saveConfig') }}
       </button>
       <button type="button" class="ghost" :disabled="!dirty || busy.save" @click="wb.loadConfig()">{{ t('proxy.discardChanges') }}</button>
-      <span class="proxy-settings-state">
+      <span class="proxy-settings-state" role="status" aria-live="polite">
         {{ dirty ? (status.running ? t('proxy.unsavedRunning') : t('proxy.unsaved')) : t('proxy.allSaved') }}
       </span>
     </footer>
@@ -170,7 +170,7 @@ function openCaDir() {
   grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr));
   align-content: start;
   gap: 14px;
-  padding: 2px 2px 16px;
+  padding: 2px 2px 72px;
 }
 .proxy-card {
   min-width: 0;
@@ -301,9 +301,10 @@ function openCaDir() {
 .proxy-settings-footer {
   flex: 0 0 auto;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 10px 2px 0;
+  padding: 10px var(--assistant-fab-clearance, 68px) 0 2px;
   border-top: 1px solid var(--border);
 }
 .proxy-settings-state {

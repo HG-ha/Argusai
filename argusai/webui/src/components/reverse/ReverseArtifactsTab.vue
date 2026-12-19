@@ -129,7 +129,7 @@ async function openDecompileDir() {
     <div v-if="!sortedArtifacts.length" class="rev-muted">{{ t('reverse.empty.artifacts') }}</div>
     <template v-else>
       <div class="rev-artifacts-layout">
-        <ul class="rev-artifact-rows">
+        <ul class="rev-artifact-rows" role="listbox" :aria-label="t('reverse.artifacts.preview')">
           <li
             v-for="a in sortedArtifacts"
             :key="a.id"
@@ -188,14 +188,14 @@ async function openDecompileDir() {
 </template>
 
 <style scoped>
-.rev-artifacts { display: flex; flex-direction: column; gap: 10px; }
+.rev-artifacts { display: flex; flex-direction: column; gap: 10px; container-type: inline-size; }
 .rev-artifacts-layout {
   display: grid;
   grid-template-columns: minmax(280px, 1fr) minmax(260px, 1fr);
   gap: 12px;
   align-items: start;
 }
-@media (max-width: 900px) {
+@container (max-width: 620px) {
   .rev-artifacts-layout { grid-template-columns: 1fr; }
 }
 .rev-artifact-rows {
@@ -219,15 +219,15 @@ async function openDecompileDir() {
   transition: background 120ms ease, border-color 120ms ease;
 }
 .rev-artifact-row:hover {
-  background: color-mix(in srgb, var(--fg, #fff) 4%, transparent);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
 }
 .rev-artifact-row:focus-visible {
-  outline: 2px solid var(--accent, #4e8cff);
+  outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 .rev-artifact-row.active {
-  background: color-mix(in srgb, var(--accent, #4e8cff) 10%, transparent);
-  border-color: color-mix(in srgb, var(--accent, #4e8cff) 28%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
 }
 .rev-artifact-row-main {
   display: flex;
@@ -238,7 +238,7 @@ async function openDecompileDir() {
 .rev-artifact-name {
   font-size: 12px;
   font-weight: 500;
-  color: var(--fg-strong, inherit);
+  color: var(--fg-strong);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -248,7 +248,7 @@ async function openDecompileDir() {
   display: flex;
   gap: 4px;
   font-size: 10.5px;
-  color: var(--muted, #888);
+  color: var(--muted);
 }
 .rev-artifact-actions {
   display: flex;
@@ -258,8 +258,8 @@ async function openDecompileDir() {
 .rev-artifact-preview {
   padding: 12px 14px;
   border-radius: 10px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
-  background: color-mix(in srgb, var(--fg, #fff) 2%, transparent);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--fg) 2%, transparent);
   min-height: 180px;
 }
 .rev-artifact-preview h4 {
@@ -267,7 +267,7 @@ async function openDecompileDir() {
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.3px;
-  color: var(--muted, #888);
+  color: var(--muted);
 }
 .rev-card-head {
   display: flex;
@@ -285,19 +285,19 @@ async function openDecompileDir() {
   font-family: var(--mono);
   font-size: 11.5px;
   line-height: 1.5;
-  background: color-mix(in srgb, var(--fg, #fff) 4%, transparent);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
   white-space: pre-wrap;
   word-break: break-word;
 }
-.rev-muted { color: var(--muted, #888); font-size: 12px; padding: 8px 0; }
-.rev-muted-inline { color: var(--muted, #888); font-size: 11px; }
-.rev-inline-error { color: var(--danger, #f55); font-size: 11px; margin: 4px 0; }
+.rev-muted { color: var(--muted); font-size: 12px; padding: 8px 0; }
+.rev-muted-inline { color: var(--muted); font-size: 11px; }
+.rev-inline-error { color: var(--err); font-size: 11px; margin: 4px 0; }
 .rev-pill {
   display: inline-block;
   padding: 1px 6px;
   border-radius: 3px;
-  font-size: 10px;
-  background: color-mix(in srgb, var(--accent, #4e8cff) 14%, transparent);
-  color: var(--accent, #4e8cff);
+  font-size: 10.5px;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
 }
 </style>

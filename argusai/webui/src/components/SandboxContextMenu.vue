@@ -12,7 +12,7 @@
         ref="menuRef"
         class="sb-ctx-menu"
         role="menu"
-        :aria-label="t('explorer.fileActionsAria')"
+        :aria-label="ariaLabel || t('explorer.fileActionsAria')"
         tabindex="-1"
         :style="menuStyle"
         @pointerdown.stop
@@ -51,6 +51,7 @@ const props = defineProps({
   x: { type: Number, default: 0 },
   y: { type: Number, default: 0 },
   actions: { type: Array, default: () => [] },
+  ariaLabel: { type: String, default: '' },
 })
 
 const emit = defineEmits(['close', 'action'])
@@ -130,8 +131,7 @@ watch(() => props.open, async (open) => {
   right: 0;
   bottom: 0;
   left: 0;
-  /* Above .assistant-panel (50) / drop-overlay (60); below toasts (~10500). */
-  z-index: 80;
+  z-index: var(--z-popover);
 }
 .sb-ctx-menu {
   position: fixed;
@@ -142,7 +142,7 @@ watch(() => props.open, async (open) => {
   padding: 6px;
   border-radius: 10px;
   border: 1px solid var(--border-strong, var(--border));
-  background: var(--card-bg, var(--panel));
+  background: var(--popover-bg);
   color: var(--fg);
   box-shadow: var(--shadow-md);
   display: flex;

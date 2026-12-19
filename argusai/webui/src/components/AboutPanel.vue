@@ -198,7 +198,7 @@ const deniedItems = computed(() => [
 .about-kicker,
 .about-section-heading > span {
   color: var(--accent);
-  font: 600 10px/1.4 var(--mono);
+  font: 600 10.5px/1.4 var(--mono);
   letter-spacing: .08em;
 }
 
@@ -207,7 +207,7 @@ const deniedItems = computed(() => [
   margin: 9px 0 0;
   color: var(--fg-strong);
   font-size: clamp(28px, 4vw, 46px);
-  font-weight: 650;
+  font-weight: 600;
   letter-spacing: -.035em;
   line-height: 1.08;
 }
@@ -218,6 +218,7 @@ const deniedItems = computed(() => [
   color: var(--muted);
   font-size: 13px;
   line-height: 1.75;
+  text-wrap: pretty;
 }
 
 .about-agent-core {
@@ -239,6 +240,7 @@ const deniedItems = computed(() => [
   color: var(--fg);
   font-size: 12px;
   line-height: 1.65;
+  text-wrap: pretty;
 }
 
 .about-section {
@@ -255,7 +257,7 @@ const deniedItems = computed(() => [
   margin: 5px 0 0;
   color: var(--fg-strong);
   font-size: 20px;
-  font-weight: 620;
+  font-weight: 600;
   letter-spacing: -.015em;
 }
 
@@ -264,6 +266,7 @@ const deniedItems = computed(() => [
   color: var(--muted);
   font-size: 12px;
   line-height: 1.65;
+  text-wrap: pretty;
 }
 
 .about-principles,
@@ -296,7 +299,7 @@ const deniedItems = computed(() => [
   margin: 0;
   color: var(--fg-strong);
   font-size: 13px;
-  font-weight: 620;
+  font-weight: 600;
 }
 
 .about-principles p,
@@ -305,6 +308,7 @@ const deniedItems = computed(() => [
   color: var(--muted);
   font-size: 11.5px;
   line-height: 1.65;
+  text-wrap: pretty;
 }
 
 .about-scope-grid {
@@ -331,7 +335,7 @@ const deniedItems = computed(() => [
 
 .scope-column header span {
   color: var(--muted-2);
-  font: 600 9px/1 var(--mono);
+  font: 600 10.5px/1 var(--mono);
   letter-spacing: .08em;
 }
 
@@ -384,6 +388,7 @@ const deniedItems = computed(() => [
   color: var(--muted);
   font-size: 11px;
   line-height: 1.6;
+  text-wrap: pretty;
 }
 
 .about-footer {
@@ -393,7 +398,7 @@ const deniedItems = computed(() => [
   gap: 16px;
   padding: 18px 0 4px;
   color: var(--muted-2);
-  font: 10px/1.5 var(--mono);
+  font: 10.5px/1.5 var(--mono);
 }
 
 .about-footer-links {
@@ -426,7 +431,7 @@ const deniedItems = computed(() => [
   border-bottom: 0;
 }
 
-@media (max-width: 720px) {
+@container workbench-main (max-width: 720px) {
   .about-principles article:nth-last-child(2),
   .about-capabilities article:nth-last-child(2) {
     border-bottom: 1px solid var(--border);

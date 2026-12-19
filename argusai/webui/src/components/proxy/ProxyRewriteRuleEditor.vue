@@ -187,28 +187,28 @@ async function save() {
               <span class="rw-no mono">{{ idx + 1 }}</span>
               <ListSelect :model-value="action.op" :options="opOptions" min-width="150px" @update:model-value="changeOp(idx, $event)" />
               <span class="rw-action-tools">
-                <button type="button" class="ghost tiny" :disabled="idx === 0" :title="t('proxy.rewrite.moveUp')" @click="moveAction(idx, -1)">↑</button>
-                <button type="button" class="ghost tiny" :disabled="idx === form.actions.length - 1" :title="t('proxy.rewrite.moveDown')" @click="moveAction(idx, 1)">↓</button>
-                <button type="button" class="ghost tiny rw-del" :title="t('proxy.rewrite.removeAction')" @click="removeAction(idx)">×</button>
+                <button type="button" class="ghost tiny" :disabled="idx === 0" :title="t('proxy.rewrite.moveUp')" :aria-label="t('proxy.rewrite.moveUp')" @click="moveAction(idx, -1)">↑</button>
+                <button type="button" class="ghost tiny" :disabled="idx === form.actions.length - 1" :title="t('proxy.rewrite.moveDown')" :aria-label="t('proxy.rewrite.moveDown')" @click="moveAction(idx, 1)">↓</button>
+                <button type="button" class="ghost tiny rw-del" :title="t('proxy.rewrite.removeAction')" :aria-label="t('proxy.rewrite.removeAction')" @click="removeAction(idx)">×</button>
               </span>
             </div>
             <div class="rw-action-body">
               <template v-if="action.op === 'set_header' || action.op === 'set_query'">
-                <input v-model="action.name" class="mono" :placeholder="t('proxy.rewrite.fieldName')" :aria-label="t('proxy.rewrite.fieldName')" />
-                <input v-model="action.value" class="mono rw-grow" :placeholder="t('proxy.rewrite.fieldValue')" :aria-label="t('proxy.rewrite.fieldValue')" />
+                <input v-model="action.name" type="text" class="mono" :placeholder="t('proxy.rewrite.fieldName')" :aria-label="t('proxy.rewrite.fieldName')" />
+                <input v-model="action.value" type="text" class="mono rw-grow" :placeholder="t('proxy.rewrite.fieldValue')" :aria-label="t('proxy.rewrite.fieldValue')" />
               </template>
               <template v-else-if="action.op === 'remove_header' || action.op === 'remove_query'">
-                <input v-model="action.name" class="mono rw-grow" :placeholder="t('proxy.rewrite.fieldName')" :aria-label="t('proxy.rewrite.fieldName')" />
+                <input v-model="action.name" type="text" class="mono rw-grow" :placeholder="t('proxy.rewrite.fieldName')" :aria-label="t('proxy.rewrite.fieldName')" />
               </template>
               <template v-else-if="action.op === 'set_method'">
-                <input v-model="action.method" class="mono" placeholder="GET" :aria-label="t('proxy.rewrite.op.set_method')" />
+                <input v-model="action.method" type="text" class="mono" placeholder="GET" :aria-label="t('proxy.rewrite.op.set_method')" />
               </template>
               <template v-else-if="action.op === 'set_status'">
                 <input v-model.number="action.status" type="number" min="100" max="599" class="mono" :aria-label="t('proxy.rewrite.op.set_status')" />
               </template>
               <template v-else-if="action.op === 'replace_body'">
-                <input v-model="action.find" class="mono rw-grow" :placeholder="t('proxy.rewrite.find')" :aria-label="t('proxy.rewrite.find')" />
-                <input v-model="action.replace" class="mono rw-grow" :placeholder="t('proxy.rewrite.replace')" :aria-label="t('proxy.rewrite.replace')" />
+                <input v-model="action.find" type="text" class="mono rw-grow" :placeholder="t('proxy.rewrite.find')" :aria-label="t('proxy.rewrite.find')" />
+                <input v-model="action.replace" type="text" class="mono rw-grow" :placeholder="t('proxy.rewrite.replace')" :aria-label="t('proxy.rewrite.replace')" />
                 <label class="rw-check"><input v-model="action.regex" type="checkbox" /><small>{{ t('proxy.rewrite.regex') }}</small></label>
               </template>
               <template v-else-if="action.op === 'short_circuit'">

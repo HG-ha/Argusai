@@ -1058,7 +1058,7 @@ watch(
   >
     <div v-if="block.type !== 'kb_updated' && block.type !== 'user_decision' && block.type !== 'user_decision_batch'" class="card-head">
       <div class="card-title">{{ block.title || block.name || block.type }}</div>
-      <button v-if="collapsible" class="ghost tiny collapse-toggle" @click="expanded = !expanded">
+      <button v-if="collapsible" type="button" class="ghost tiny collapse-toggle" @click="expanded = !expanded">
         {{ expanded ? t('assistantCard.action.collapse') : t('assistantCard.action.expand') }}
       </button>
     </div>
@@ -1115,7 +1115,7 @@ watch(
       <div><strong>{{ block.command }}</strong> {{ (block.args || []).join(' ') }}</div>
       <div>{{ t('assistantCard.metrics.exitCodeDuration', { exitCode: block.exit_code, duration: block.duration_ms }) }}</div>
       <pre>{{ block.stdout_excerpt || block.stderr_excerpt || block.error }}</pre>
-      <button class="ghost tiny" @click="copy(block.stdout_excerpt || block.stderr_excerpt || '')">{{ t('assistantCard.action.copyOutput') }}</button>
+      <button type="button" class="ghost tiny" @click="copy(block.stdout_excerpt || block.stderr_excerpt || '')">{{ t('assistantCard.action.copyOutput') }}</button>
     </div>
 
     <div v-else-if="block.type === 'channel_delivery' && expanded" class="card-body">
@@ -1242,6 +1242,7 @@ watch(
                   <button
                     v-for="(action, ai) in tableRowActions(row)"
                     :key="ai"
+                    type="button"
                     class="data-table-action-btn"
                     :disabled="uiActionDisabled(action)"
                     @click="runUiAction(action)"
@@ -1303,6 +1304,7 @@ watch(
           <button
             v-for="(action, ai) in (section.actions || [])"
             :key="ai"
+            type="button"
             class="structured-action-btn"
             :disabled="uiActionDisabled(action)"
             @click="runUiAction(action)"
@@ -1333,6 +1335,7 @@ watch(
         <div class="file-resource-head-actions">
           <span class="file-resource-count">{{ t('assistantCard.file.itemCount', { count: fileResourceItems.length }) }}</span>
           <button
+            type="button"
             class="ghost tiny file-resource-browse"
             :title="t('assistantCard.file.browseDirectoryTitle')"
             @click="openInSandboxPanel('')"
@@ -1346,20 +1349,40 @@ watch(
           :key="resourceId(item)"
           class="file-resource-chip"
           :class="{ dir: item.kind === 'dir' }"
+          role="button"
+          tabindex="0"
           @click="onFileResourceChipClick(item)"
+          @keydown.enter.self.prevent="onFileResourceChipClick(item)"
+          @keydown.space.self.prevent="onFileResourceChipClick(item)"
         >
           <span class="frc-icon" :style="{ background: fileTypeChipColor(item) }">{{ fileTypeIcon(item).label }}</span>
           <div class="frc-main">
-            <span class="frc-name">{{ item.name || resourcePath(item) }}</span>
+            <span class="frc-name" :title="item.name || resourcePath(item)">{{ item.name || resourcePath(item) }}</span>
             <span class="frc-meta">
               <span v-if="item.kind === 'dir'">{{ t('assistantCard.label.directory') }}</span>
               <span v-else-if="formatBytes(item.size)">{{ formatBytes(item.size) }}</span>
             </span>
           </div>
           <span class="frc-actions" @click.stop>
-            <button class="ghost icon" :title="t('assistantCard.action.locateInSandbox')" @click="openInSandboxPanel(resourcePath(item))">▤</button>
-            <button class="ghost icon" :title="t('assistantCard.action.referenceInChat')" @click="referenceFileResource(item)">⤴</button>
-            <button class="ghost icon" :title="t('assistantCard.action.askAboutFile')" @click="askAboutFileResource(item, $event)">?</button>
+            <button type="button" class="ghost icon" :title="t('assistantCard.action.locateInSandbox')" :aria-label="t('assistantCard.action.locateInSandbox')" @click="openInSandboxPanel(resourcePath(item))">
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <rect x="2" y="2.5" width="12" height="11" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.35" />
+                <path d="M5 6h6M5 9h6M5 11.5h3.5" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
+              </svg>
+            </button>
+            <button type="button" class="ghost icon" :title="t('assistantCard.action.referenceInChat')" :aria-label="t('assistantCard.action.referenceInChat')" @click="referenceFileResource(item)">
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path d="M9.5 3.5L13.5 7.5L9.5 11.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
+                <path d="M13 7.5H6.2A3.7 3.7 0 0 0 2.5 11.2V12.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />
+              </svg>
+            </button>
+            <button type="button" class="ghost icon" :title="t('assistantCard.action.askAboutFile')" :aria-label="t('assistantCard.action.askAboutFile')" @click="askAboutFileResource(item, $event)">
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.35" />
+                <path d="M6.2 6.3a1.9 1.9 0 0 1 3.7.5c0 1.2-1.9 1.6-1.9 2.9" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+                <circle cx="8" cy="11.8" r="0.85" fill="currentColor" />
+              </svg>
+            </button>
           </span>
         </div>
       </div>
@@ -1413,6 +1436,7 @@ watch(
         <button
           v-for="(opt, oi) in block.options"
           :key="oi"
+          type="button"
           class="user-decision-opt"
           :class="{ selected: selectedDecisionOption === opt }"
           :aria-pressed="selectedDecisionOption === opt"
@@ -1439,6 +1463,7 @@ watch(
         <div class="user-decision-input-actions">
           <span class="muted">{{ t('assistantCard.decision.keyboardHint') }}</span>
           <button
+            type="button"
             class="user-decision-opt primary"
             :disabled="actionsDisabled || Boolean(block.submitted_response) || !decisionInput.trim()"
             @click="submitDecisionInput"
@@ -1470,6 +1495,7 @@ watch(
             <button
               v-for="(opt, oi) in q.options"
               :key="`${q.id}-${oi}`"
+              type="button"
               class="user-decision-opt"
               :class="{ selected: (batchLocked ? submittedBatchAnswer(q.id) : batchAnswers[q.id]) === opt }"
               :aria-pressed="(batchLocked ? submittedBatchAnswer(q.id) : batchAnswers[q.id]) === opt"
@@ -1486,6 +1512,7 @@ watch(
       <div v-else class="user-decision-input-actions batch-submit-row">
         <span class="muted">{{ t('assistantCard.decision.batchHelp') }}</span>
         <button
+          type="button"
           class="user-decision-opt primary"
           :disabled="!batchCanSubmit"
           @click="submitDecisionBatch"
@@ -1594,7 +1621,7 @@ watch(
       <div v-if="block.output_dir" class="path-row">
         <code>{{ block.output_dir }}</code>
         <button class="ghost tiny" type="button" @click="openReverseOutputDir(block.output_dir)">{{ t('assistantCard.action.openDecompileDirectory') }}</button>
-        <button class="ghost tiny" @click="copy(block.output_dir)">{{ t('assistantCard.action.copyPath') }}</button>
+        <button type="button" class="ghost tiny" @click="copy(block.output_dir)">{{ t('assistantCard.action.copyPath') }}</button>
       </div>
       <button
         v-if="block.job_id"
@@ -1614,14 +1641,14 @@ watch(
         <summary>{{ t('assistantCard.label.rawJson') }}</summary>
         <pre>{{ JSON.stringify(block, null, 2) }}</pre>
       </details>
-      <button class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyResult') }}</button>
+      <button type="button" class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyResult') }}</button>
     </div>
 
     <div v-else-if="block.type === 'runtime_trace' && expanded" class="card-body">
       <div><strong>{{ block.title || 'runtime trace' }}</strong> · {{ block.final_url || block.url }}</div>
       <div>{{ t('assistantCard.metrics.runtimeTrace', { requests: (block.requests || []).length, traces: (block.trace || []).length, duration: block.elapsed_ms || 0 }) }}</div>
       <pre>{{ JSON.stringify(block, null, 2) }}</pre>
-      <button class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyTrace') }}</button>
+      <button type="button" class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyTrace') }}</button>
     </div>
 
     <div v-else-if="block.type === 'sandbox_file' && expanded" class="card-body">
@@ -1631,13 +1658,13 @@ watch(
       <div v-if="block.relative_path"><strong>{{ t('assistantCard.label.file') }}</strong> {{ block.relative_path }}</div>
       <div v-if="block.path" class="path-row">
         <span>{{ block.path }}</span>
-        <button class="ghost tiny" @click="copy(block.path)">{{ t('assistantCard.action.copyPath') }}</button>
+        <button type="button" class="ghost tiny" @click="copy(block.path)">{{ t('assistantCard.action.copyPath') }}</button>
       </div>
       <div v-if="block.size !== undefined">{{ t('assistantCard.metrics.sizeBytes', { size: block.size }) }}</div>
       <div v-if="block.sha256">SHA256: {{ block.sha256 }}</div>
       <pre v-if="block.content">{{ block.content }}</pre>
       <pre v-else-if="block.files">{{ JSON.stringify(block.files, null, 2) }}</pre>
-      <button class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyResult') }}</button>
+      <button type="button" class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyResult') }}</button>
     </div>
 
     <div v-else-if="block.type === 'sandbox_run' && expanded" class="card-body">
@@ -1654,7 +1681,7 @@ watch(
       <pre v-if="block.stdout_excerpt">{{ block.stdout_excerpt }}</pre>
       <pre v-if="block.stderr_excerpt">{{ block.stderr_excerpt }}</pre>
       <div v-if="block.error" class="muted">{{ block.error }}</div>
-      <button class="ghost tiny" @click="copy((block.stdout_excerpt || '') + (block.stderr_excerpt ? '\n' + block.stderr_excerpt : ''))">{{ t('assistantCard.action.copyOutput') }}</button>
+      <button type="button" class="ghost tiny" @click="copy((block.stdout_excerpt || '') + (block.stderr_excerpt ? '\n' + block.stderr_excerpt : ''))">{{ t('assistantCard.action.copyOutput') }}</button>
     </div>
 
     <div v-else-if="block.type === 'sandbox_env' && expanded" class="card-body">
@@ -1666,7 +1693,7 @@ watch(
       <div v-for="s in (block.shells || [])" :key="s.name + s.path" class="mini-row">
         <span>{{ s.name }}</span><span>{{ s.available ? s.path : t('assistantCard.status.unavailable') }}</span><span>{{ s.version }}</span>
       </div>
-      <button class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyResult') }}</button>
+      <button type="button" class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyResult') }}</button>
     </div>
 
     <div v-else-if="block.type === 'vulnerability_evidence' && expanded" class="card-body">
@@ -1677,7 +1704,7 @@ watch(
       <div v-if="(block.evidence || block).confidence"><strong>{{ t('assistantCard.label.confidence') }}</strong> {{ (block.evidence || block).confidence }}</div>
       <pre v-if="(block.evidence || block).test_case">{{ (block.evidence || block).test_case }}</pre>
       <pre v-if="(block.evidence || block).response_excerpt">{{ (block.evidence || block).response_excerpt }}</pre>
-      <button class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyEvidence') }}</button>
+      <button type="button" class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyEvidence') }}</button>
     </div>
 
     <div v-else-if="block.type === 'case_evidence' && expanded" class="card-body">
@@ -1690,7 +1717,7 @@ watch(
       <div v-if="block.path"><strong>{{ t('assistantCard.label.path') }}</strong> {{ block.path }}</div>
       <div v-if="block.summary" class="muted">{{ block.summary }}</div>
       <div v-if="(block.artifact_refs || []).length"><strong>{{ t('assistantCard.label.artifactReferences') }}</strong> {{ block.artifact_refs.join(', ') }}</div>
-      <button class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyArchiveInfo') }}</button>
+      <button type="button" class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyArchiveInfo') }}</button>
     </div>
 
     <div v-else-if="block.type === 'request_replay' && expanded" class="card-body">
@@ -1700,7 +1727,7 @@ watch(
       <div v-if="block.header"><strong>Header</strong> {{ block.header }}: {{ block.value }}</div>
       <pre v-if="block.response_excerpt">{{ block.response_excerpt }}</pre>
       <pre v-else>{{ JSON.stringify(block, null, 2) }}</pre>
-      <button class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyResult') }}</button>
+      <button type="button" class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyResult') }}</button>
     </div>
 
     <div v-else-if="block.type === 'attack_chain' && expanded" class="card-body">
@@ -1709,7 +1736,7 @@ watch(
         <span>{{ idx + 1 }}</span><span>{{ typeof step === 'string' ? step : JSON.stringify(step) }}</span>
       </div>
       <pre v-if="!(block.steps || []).length">{{ JSON.stringify(block, null, 2) }}</pre>
-      <button class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyAttackChain') }}</button>
+      <button type="button" class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyAttackChain') }}</button>
     </div>
 
     <div v-else-if="block.type === 'user_todo_card'" class="card-body user-todo-card-body">
@@ -1770,7 +1797,7 @@ watch(
       <div><strong>{{ block.title || 'oob event' }}</strong> · {{ t('assistantCard.metrics.hitCount', { count: (block.hits || []).length }) }}</div>
       <div v-if="block.token"><strong>Token</strong> {{ block.token }}</div>
       <pre>{{ JSON.stringify(block.hits || block.events || block, null, 2) }}</pre>
-      <button class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyOobEvent') }}</button>
+      <button type="button" class="ghost tiny" @click="copy(JSON.stringify(block, null, 2))">{{ t('assistantCard.action.copyOobEvent') }}</button>
     </div>
 
     <div v-else-if="!collapsible || expanded" class="card-body">
@@ -1783,11 +1810,11 @@ watch(
     </div>
 
     <div v-if="!decision && (block.confirm_value || block.cancel_value || block.actions?.length)" class="card-actions">
-      <button v-for="a in (block.actions || [])" :key="a.label" class="ghost tiny" :disabled="actionsDisabled" @click="runAction(a)">
+      <button v-for="a in (block.actions || [])" :key="a.label" type="button" class="ghost tiny" :disabled="actionsDisabled" @click="runAction(a)">
         {{ a.label }}
       </button>
-      <button v-if="block.confirm_value" class="primary tiny" :disabled="actionsDisabled" @click="act(block.confirm_value)">{{ t('assistantCard.action.allow') }}</button>
-      <button v-if="block.cancel_value" class="ghost danger tiny" :disabled="actionsDisabled" @click="act(block.cancel_value)">{{ t('assistantCard.action.deny') }}</button>
+      <button v-if="block.confirm_value" type="button" class="primary tiny" :disabled="actionsDisabled" @click="act(block.confirm_value)">{{ t('assistantCard.action.allow') }}</button>
+      <button v-if="block.cancel_value" type="button" class="ghost danger tiny" :disabled="actionsDisabled" @click="act(block.cancel_value)">{{ t('assistantCard.action.deny') }}</button>
     </div>
   </div>
 </template>
@@ -1872,14 +1899,14 @@ watch(
   margin-bottom: 6px;
   padding: 4px 8px;
   border-radius: 6px;
-  background: color-mix(in srgb, var(--accent, #3b82f6) 12%, transparent);
-  color: var(--text, #e5e7eb);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--fg);
   font-size: 12px;
   font-weight: 600;
 }
 .assistant-card.tool_skipped .tool-skipped-banner.error {
-  background: rgba(239, 68, 68, 0.12);
-  color: #ef4444;
+  background: color-mix(in srgb, var(--err) 12%, transparent);
+  color: var(--err);
 }
 .tool-suggestion-list {
   margin: 8px 0 0;
@@ -1945,7 +1972,7 @@ watch(
   color: color-mix(in srgb, var(--fg-strong) 86%, var(--muted));
   background: transparent;
   border: 0;
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 10.5px;
   line-height: 22px;
 }
@@ -1990,7 +2017,7 @@ watch(
   color: color-mix(in srgb, var(--fg-strong) 86%, var(--muted));
   background: transparent;
   border: 0;
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 10.5px;
   line-height: 22px;
   font-weight: 600;
@@ -2185,7 +2212,7 @@ pre {
   font-weight: 700;
   line-height: 1.5;
   color: var(--muted);
-  background: color-mix(in srgb, var(--panel) 80%, transparent);
+  background: var(--panel);
   border: 1px solid var(--border);
 }
 .todo-row.in_progress .todo-status-pill { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
@@ -2258,7 +2285,7 @@ pre {
   padding: 0 5px;
   border-radius: 999px;
   border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--panel) 75%, transparent);
+  background: var(--panel);
   color: var(--muted);
   font-size: 10px;
   line-height: 1.4;
@@ -2275,13 +2302,6 @@ pre {
 }
 .todo-chip.tool {
   color: var(--accent);
-}
-.todo-meta {
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 1.3;
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 .card-actions {
   display: flex;
@@ -2302,7 +2322,7 @@ pre {
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
-  background: color-mix(in srgb, var(--panel-2) 78%, transparent);
+  background: var(--card-bg);
 }
 .assistant-card .data-table-head {
   display: flex;
@@ -2357,7 +2377,7 @@ pre {
   color: var(--muted);
   font-size: 11px;
   font-weight: 700;
-  background: color-mix(in srgb, var(--panel) 76%, transparent);
+  background: var(--panel);
 }
 .assistant-card .data-table-scroll tr:last-child td {
   border-bottom: 0;
@@ -2421,7 +2441,7 @@ pre {
   padding: 16px 18px;
   border-radius: 12px;
   border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--panel-2) 30%, transparent);
+  background: var(--card-bg);
   box-shadow: 0 2px 6px color-mix(in srgb, #000 8%, transparent);
   position: relative;
   overflow: hidden;
@@ -2483,9 +2503,9 @@ pre {
 .assistant-card .structured-kv-item {
   min-width: 0;
   padding: 10px 12px;
-  border: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+  border: 1px solid var(--border);
   border-radius: 8px;
-  background: color-mix(in srgb, var(--panel-2) 40%, transparent);
+  background: var(--bg-sunken);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -2534,7 +2554,7 @@ pre {
   font-size: 24px;
   font-weight: 800;
   line-height: 1.2;
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
 }
 .assistant-card .structured-metric-label {
   margin-top: 6px;
@@ -2565,10 +2585,10 @@ pre {
 }
 .assistant-card .structured-badge {
   padding: 4px 10px;
-  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
+  border: 1px solid var(--border);
   border-radius: 6px;
   color: var(--muted);
-  background: color-mix(in srgb, var(--panel-2) 60%, transparent);
+  background: var(--panel-2);
   font-size: 11.5px;
   font-weight: 600;
 }
@@ -2710,7 +2730,7 @@ pre {
 .assistant-card .file-resource-root {
   margin-top: 3px;
   color: var(--fg-strong);
-  font-family: "Cascadia Code", Consolas, monospace;
+  font-family: var(--mono);
   font-size: 11px;
 }
 .assistant-card .file-resource-count {
@@ -2720,17 +2740,6 @@ pre {
   border-radius: 999px;
   color: var(--muted);
   font-size: 11px;
-}
-.assistant-card .file-resource-layout {
-  display: grid;
-  grid-template-columns: minmax(220px, 34%) minmax(0, 1fr);
-  height: clamp(320px, 56vh, 560px);
-  min-height: 0;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  overflow: hidden;
-  background: var(--bg-sunken);
-  box-shadow: 0 2px 6px color-mix(in srgb, #000 8%, transparent);
 }
 
 /* -- slim file_resource_view -------------------------------------------
@@ -2767,13 +2776,13 @@ pre {
   padding: 7px 9px;
   border: 1px solid var(--border);
   border-radius: 6px;
-  background: color-mix(in srgb, var(--panel) 64%, transparent);
+  background: var(--panel);
   cursor: pointer;
   transition: background 0.15s ease, border-color 0.15s ease;
   min-width: 0;
 }
 .assistant-card .file-resource-chip:hover {
-  background: color-mix(in srgb, var(--panel-hover) 70%, transparent);
+  background: var(--panel-2);
   border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
 }
 .assistant-card .file-resource-chip.dir {
@@ -2818,342 +2827,14 @@ pre {
   margin-left: auto;
 }
 .assistant-card .frc-actions button {
-  width: 22px;
-  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
   padding: 0;
-  font-size: 11px;
+  font-size: 12px;
   line-height: 1;
-}
-.assistant-card .file-resource-list {
-  min-width: 0;
-  min-height: 0;
-  overflow: auto;
-  border-right: 1px solid var(--border);
-  background: color-mix(in srgb, var(--panel) 62%, transparent);
-}
-.assistant-card .file-resource-nav {
-  position: sticky;
-  top: 0;
-  z-index: 2;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px 10px;
-  border-bottom: 1px solid var(--border);
-  background: color-mix(in srgb, var(--panel) 88%, transparent);
-  backdrop-filter: blur(8px);
-}
-.assistant-card .file-resource-nav-state,
-.assistant-card .file-resource-nav-error {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--muted);
-  font-size: 11px;
-}
-.assistant-card .file-resource-nav-error {
-  color: var(--danger);
-}
-.assistant-card .file-resource-row {
-  width: 100%;
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 9px;
-  padding: 10px 12px;
-  border: 0;
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
-  background: transparent;
-  color: var(--fg);
-  text-align: left;
-  cursor: pointer;
-  transition: background 0.15s ease;
-}
-.assistant-card .file-resource-row:hover {
-  background: color-mix(in srgb, var(--panel-2) 40%, transparent);
-}
-.assistant-card .file-resource-row.selected {
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  position: relative;
-}
-.assistant-card .file-resource-row.selected::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 3px;
-  background: var(--accent);
-}
-.assistant-card .file-resource-kind {
-  width: 34px;
-  padding: 2px 4px;
-  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border));
-  border-radius: 5px;
-  color: var(--accent);
-  font-family: "Cascadia Code", Consolas, monospace;
-  font-size: 9px;
-  font-weight: 800;
-  text-align: center;
-}
-.assistant-card .file-resource-main {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.assistant-card .file-resource-name {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-strong);
-  font-size: 12px;
-  font-weight: 650;
-}
-.assistant-card .file-resource-path {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--muted);
-  font-family: "Cascadia Code", Consolas, monospace;
-  font-size: 10px;
-}
-.assistant-card .file-resource-size {
-  color: var(--muted);
-  font-size: 10px;
-  white-space: nowrap;
-}
-.assistant-card .file-preview-pane {
-  position: relative;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background: var(--panel-2);
-}
-.assistant-card .file-preview-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
-  background: color-mix(in srgb, var(--panel) 68%, transparent);
-}
-.assistant-card .file-preview-title {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-.assistant-card .file-preview-title span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-strong);
-  font-size: 12px;
-  font-weight: 700;
-}
-.assistant-card .file-preview-title small {
-  color: var(--muted);
-  font-size: 10px;
-}
-.assistant-card .file-preview-actions {
-  flex: 0 0 auto;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 6px;
-}
-.assistant-card .file-preview-empty,
-.assistant-card .file-preview-error,
-.assistant-card .file-preview-note {
-  padding: 12px;
-  color: var(--muted);
-  font-size: 12px;
-}
-.assistant-card .file-preview-empty,
-.assistant-card .file-preview-error {
-  flex: 1 1 auto;
-}
-.assistant-card .file-preview-error {
-  color: var(--danger);
-}
-.assistant-card .file-preview-content {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.assistant-card .file-preview-content.mode-code,
-.assistant-card .file-preview-content.mode-json,
-.assistant-card .file-preview-content.mode-text {
-  cursor: text;
-  user-select: text;
-  -webkit-user-select: text;
-}
-.assistant-card .file-preview-code {
-  flex: 1 1 auto;
-  width: 100%;
-  height: 100%;
-  min-height: 0;
-  max-height: none;
-  box-sizing: border-box;
-  margin: 0;
-  padding: 12px;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  font-size: 11px;
-  line-height: 1.55;
-  overflow: auto;
-  white-space: pre;
-  tab-size: 2;
-  word-break: normal;
-  cursor: text;
-  user-select: text;
-  -webkit-user-select: text;
-}
-.assistant-card .file-preview-code code {
-  display: block;
-  min-width: 100%;
-  cursor: text;
-  user-select: text;
-  -webkit-user-select: text;
-}
-.assistant-card .file-preview-code :deep(*) {
-  user-select: text;
-  -webkit-user-select: text;
-}
-.assistant-card .file-preview-code ::selection,
-.assistant-card .file-preview-code :deep(*)::selection {
-  background: color-mix(in srgb, var(--accent) 38%, transparent);
-  color: var(--fg-strong);
-}
-.assistant-card .file-preview-markdown {
-  flex: 1 1 auto;
-  min-height: 0;
-  padding: 12px 14px;
-  overflow: auto;
-  color: var(--fg);
-  font-size: 12px;
-  line-height: 1.6;
-}
-.assistant-card .file-preview-markdown :deep(pre) {
-  max-height: none;
-  white-space: pre;
-}
-.assistant-card .file-preview-image {
-  position: relative;
-  flex: 1 1 auto;
-  width: 100%;
-  height: 100%;
-  min-height: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 12px;
-  overflow: auto;
-  background: repeating-conic-gradient(color-mix(in srgb, var(--border) 20%, transparent) 0 25%, transparent 0 50%) 0 / 20px 20px;
-}
-.assistant-card .file-preview-image img {
-  cursor: zoom-in;
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-  box-shadow: 0 2px 8px color-mix(in srgb, #000 10%, transparent);
-  border-radius: 4px;
-}
-.assistant-card .file-preview-zoom {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  z-index: 1;
-  padding: 5px 9px;
-  border: 1px solid color-mix(in srgb, var(--border) 80%, transparent);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--panel) 86%, transparent);
-  color: var(--fg);
-  font-size: 11px;
-  cursor: pointer;
-  backdrop-filter: blur(8px);
-}
-.assistant-card .file-image-modal {
-  position: fixed;
-  /* Leave space for the custom titlebar (see theme.css `--titlebar-h`). */
-  top: var(--titlebar-h, 0);
-  right: 0;
-  bottom: 0;
-  left: 0;
-  z-index: 1000;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 52px 28px 28px;
-  background: color-mix(in srgb, #000 76%, transparent);
-}
-.assistant-card .file-image-modal-toolbar {
-  position: absolute;
-  top: 14px;
-  left: 18px;
-  right: 18px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  color: #fff;
-  font-size: 12px;
-}
-.assistant-card .file-image-modal-toolbar span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.assistant-card .file-image-modal img {
-  max-width: 100%;
-  max-height: 100%;
-  object-fit: contain;
-  border-radius: 6px;
-  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.45);
-}
-.assistant-card :deep(.syntax-comment) {
-  color: var(--syntax-comment, color-mix(in srgb, var(--muted) 82%, transparent));
-  font-style: italic;
-}
-.assistant-card :deep(.syntax-string) {
-  color: var(--syntax-string, #7dd3fc);
-}
-.assistant-card :deep(.syntax-keyword) {
-  color: var(--syntax-keyword, #c084fc);
-  font-weight: 650;
-}
-.assistant-card :deep(.syntax-number) {
-  color: var(--syntax-number, #fbbf24);
-}
-.assistant-card :deep(.syntax-function) {
-  color: var(--syntax-function, var(--accent));
-}
-.assistant-card :deep(.syntax-class) {
-  color: var(--syntax-class, var(--ok));
-  font-weight: 650;
-}
-.assistant-card :deep(.syntax-builtin) {
-  color: var(--syntax-builtin, var(--accent));
-}
-@media (max-width: 760px) {
-  .assistant-card .file-resource-layout {
-    grid-template-columns: 1fr;
-    height: clamp(420px, 72vh, 640px);
-  }
-  .assistant-card .file-resource-list {
-    max-height: 220px;
-    border-right: 0;
-    border-bottom: 1px solid var(--border);
-  }
 }
 .decision-state {
   width: fit-content;
@@ -3163,7 +2844,7 @@ pre {
   border: 1px solid var(--border);
   font-size: 11px;
   color: var(--muted);
-  background: color-mix(in srgb, var(--panel-2) 58%, transparent);
+  background: var(--panel-2);
 }
 .decision-state.allow,
 .decision-state.allow_session {
@@ -3174,11 +2855,7 @@ pre {
   color: var(--danger);
   border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
 }
-.tiny {
-  padding: 4px 10px;
-  font-size: 12px;
-}
-.tiny:disabled {
+.assistant-card button.tiny:disabled {
   opacity: 0.55;
   cursor: not-allowed;
 }
@@ -3407,7 +3084,7 @@ pre {
 .assistant-card .user-decision-batch-list {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 0;
 }
 .assistant-card .user-decision-batch-question {
   display: flex;
@@ -3415,12 +3092,20 @@ pre {
   gap: 7px;
   min-width: 0;
   max-width: 100%;
-  padding: 10px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--panel-2);
+  padding: 12px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
   overflow: hidden;
   box-sizing: border-box;
+}
+.assistant-card .user-decision-batch-question:first-child {
+  padding-top: 4px;
+  border-top: 0;
+}
+.assistant-card .user-decision-batch-question:last-child {
+  padding-bottom: 4px;
 }
 .assistant-card .batch-question-head {
   display: flex;

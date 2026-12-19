@@ -167,6 +167,37 @@ const hasCloseDestination = computed(() => closeToDock.value || state.platform =
 const desktopPet = ref(false)
 const desktopPetSaving = ref(false)
 const desktopPetSnap = ref(false)
+const desktopPetScale = ref(100)
+let desktopPetScaleTimer = null
+function normalisePetScalePct(raw) {
+  const value = Number(raw)
+  if (!Number.isFinite(value)) return 100
+  return Math.round(Math.max(50, Math.min(150, value * 100)))
+}
+async function persistDesktopPetScale(pct) {
+  try {
+    const result = await api.setDesktopPetScale(pct / 100)
+    if (!result?.ok) throw new Error(result?.error || t('toast.error'))
+    desktopPetScale.value = normalisePetScalePct(result.scale)
+  } catch (error) { showToast(String(error?.message || error), 'error') }
+}
+function onDesktopPetScaleChange(next) {
+  const pct = Math.round(Math.max(50, Math.min(150, Number(next) || 100)))
+  desktopPetScale.value = pct
+  if (desktopPetScaleTimer) clearTimeout(desktopPetScaleTimer)
+  desktopPetScaleTimer = setTimeout(() => {
+    desktopPetScaleTimer = null
+    persistDesktopPetScale(pct)
+  }, 120)
+}
+async function onDesktopPetScaleReset() {
+  if (desktopPetScaleTimer) {
+    clearTimeout(desktopPetScaleTimer)
+    desktopPetScaleTimer = null
+  }
+  desktopPetScale.value = 100
+  await persistDesktopPetScale(100)
+}
 async function onDesktopPetReset() {
   try {
     const result = await api.resetDesktopPetPosition()
@@ -176,6 +207,9 @@ async function onDesktopPetReset() {
 const stopPetUpdates = onLiveChannel('desktop_pet', payload => {
   if ('enabled' in payload) desktopPet.value = !!payload.enabled
   if ('snap' in payload) desktopPetSnap.value = !!payload.snap
+  if ('scale' in payload && Number.isFinite(Number(payload.scale))) {
+    desktopPetScale.value = normalisePetScalePct(payload.scale)
+  }
 })
 async function onDesktopPetSnapChange(next) {
   try {
@@ -185,6 +219,10 @@ async function onDesktopPetSnapChange(next) {
   } catch (error) { showToast(String(error?.message || error), 'error') }
 }
 onUnmounted(() => {
+  if (desktopPetScaleTimer) {
+    clearTimeout(desktopPetScaleTimer)
+    desktopPetScaleTimer = null
+  }
   stopPetUpdates()
 
 })
@@ -259,7 +297,24 @@ const assistantTurnDeadlineOptions = computed(() => {
 
 let lastPositiveAutoCompactRatio = 0.6
 const assistantAutoCompactPresets = [50, 60, 75, 85]
-const assistantToolPolicyTab = ref('always_allow')
+const assistantSectionTab = ref('strategy')
+const browserSectionTab = ref('headless')
+
+function onSectionTabsKeydown(event) {
+  if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+  const tabs = [...(event.currentTarget?.querySelectorAll?.('[role="tab"]') || [])]
+  if (!tabs.length) return
+  const idx = tabs.indexOf(document.activeElement)
+  if (idx === -1) return
+  event.preventDefault()
+  let nextIdx = idx
+  if (event.key === 'Home') nextIdx = 0
+  else if (event.key === 'End') nextIdx = tabs.length - 1
+  else if (event.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length
+  else nextIdx = (idx - 1 + tabs.length) % tabs.length
+  tabs[nextIdx].focus()
+  tabs[nextIdx].click()
+}
 
 function applyAutoCompactPreset(pct) {
   assistantAutoCompactPercent.value = pct
@@ -799,6 +854,7 @@ async function load() {
     closeToTray.value = data.gui?.close_to_tray !== false
     desktopPet.value = !!data.gui?.desktop_pet
     desktopPetSnap.value = !!data.gui?.pet_snap
+    desktopPetScale.value = normalisePetScalePct(data.gui?.pet_scale)
     settings.ai_enabled = data.ai?.enabled ?? true
     const aux = data.ai?.auxiliary || {}
     settings.ai_auxiliary = {
@@ -2556,7 +2612,7 @@ function onGlobalKeydown(ev) {
     ev.key !== 'Escape'
     || ev.defaultPrevented
     || isImeKeydown(ev)
-    || document.querySelector('.n-dialog, .n-popconfirm, .n-base-select-menu, .n-dropdown-menu, .list-dd-menu--portal, .locale-dd-menu')
+    || document.querySelector('.n-dialog, .n-popconfirm, .n-base-select-menu, .n-dropdown-menu, .list-dd-menu--portal, .locale-dd-menu, .media-preview-overlay, .tm-overlay, .sb-explain-popover, .pq-help, .proxy-menu, .sb-ctx-menu')
   ) {
     return
   }
@@ -2979,9 +3035,9 @@ const SETTINGS_CATEGORY_DEFINITIONS = [
   { id: 'appearance', group: 'workspace', labelKey: 'settings.appearanceTitle', keywords: 'theme appearance light dark auto tray 主题 外观 浅色 深色 自动 托盘' },
   { id: 'updates', group: 'workspace', labelKey: 'updates.title', keywords: 'update upgrade version release download installation 更新 升级 版本 发布 下载 安装' },
   { id: 'ai', group: 'workspace', labelKey: 'settings.aiTitle', keywords: 'ai model endpoint api key vision asr tokens 模型 端点 密钥 视觉 语音' },
-  { id: 'assistant', group: 'workspace', labelKey: 'settings.assistantRuntimeTitle', keywords: 'assistant runtime tools policy archive allow shell rounds thinking effort reasoning 助手 工具 确认 归档 shell 轮次 思考 强度' },
+  { id: 'assistant', group: 'workspace', labelKey: 'settings.assistantRuntimeTitle', keywords: 'assistant runtime tools policy archive allow shell rounds thinking effort reasoning compact checkpoint 助手 工具 确认 归档 shell 轮次 思考 强度 压缩' },
   { id: 'user_habits', group: 'workspace', labelKey: 'settings.control.userHabitsTitle', keywords: 'profile habits preference style output risk 用户 习惯 偏好 风格 输出 风险' },
-  { id: 'automation', group: 'operations', labelKey: 'settings.control.automationTitle', keywords: 'cron mcp schedule integrations automation mineru pdf docx document parse tray autostart 定时 计划 服务 集成 自动化 文档解析 开机 自启 托盘' },
+  { id: 'automation', group: 'operations', labelKey: 'settings.control.automationTitle', keywords: 'cron mcp webhook schedule integrations automation mineru pdf docx document parse tray autostart 定时 计划 服务 集成 自动化 文档解析 开机 自启 托盘 回调' },
   { id: 'network', group: 'operations', labelKey: 'settings.control.networkTitle', keywords: 'proxy outbound socks5 socks5h http https egress ip anonymity dns shell ai proxy 代理 出口 出口代理 源ip 匿名 网络 跳板' },
   { id: 'security', group: 'operations', labelKey: 'settings.securityTitle', keywords: 'security oob active requests protocol delay 安全 回连 请求 协议 延迟' },
   { id: 'browser', group: 'local', labelKey: 'settings.browserTitle', keywords: 'browser chrome edge playwright attach cdp 浏览器 附加' },
@@ -3143,8 +3199,35 @@ const settingsCategoryGroups = computed(() => {
     .filter(group => group.items.length)
 })
 
+function syncSectionSubTabFromQuery(id) {
+  const q = settingsSearch.value.trim().toLocaleLowerCase()
+  if (!q) return
+  if (id === 'assistant') {
+    if (/(归档|archive)/.test(q)) {
+      assistantSectionTab.value = 'archive'
+      loadAssistantToolOptions()
+    } else if (/(默认允许|白名单|allow)/.test(q)) {
+      assistantSectionTab.value = 'always_allow'
+      loadAssistantToolOptions()
+    } else if (/(思考|shell|压缩|compact|审批|通知|轮次|并发|thinking|timeout)/.test(q)) {
+      assistantSectionTab.value = 'strategy'
+    }
+  } else if (id === 'browser') {
+    if (/(cdp|attach|接管|附加|9222)/.test(q)) {
+      browserSectionTab.value = 'attach'
+    } else if (/(无头|headless|chromium|分辨率|window|channel)/.test(q)) {
+      browserSectionTab.value = 'headless'
+    }
+  }
+}
+
+watch(settingsSearch, () => {
+  syncSectionSubTabFromQuery(activeSettingsSection.value)
+})
+
 function selectSettingsSection(id) {
   activeSettingsSection.value = id
+  syncSectionSubTabFromQuery(id)
   requestAnimationFrame(() => {
     settingsContentEl.value?.scrollTo({ top: 0, behavior: 'smooth' })
   })
@@ -3291,7 +3374,26 @@ watch(() => route.params.section, (section) => {
           </div>
           <NSwitch :value="desktopPetSnap" :aria-label="t('settings.desktopPetSnap')" @update:value="onDesktopPetSnapChange" />
         </div>
+        <div class="appearance-size-row">
+          <div class="appearance-row appearance-size-heading">
+            <div class="appearance-copy">
+              <label>{{ t('settings.desktopPetScale') }}</label>
+              <div class="hint">{{ t('settings.desktopPetScaleHint') }}</div>
+            </div>
+            <span class="appearance-scale-value">{{ desktopPetScale }}%</span>
+          </div>
+          <NSlider
+            :value="desktopPetScale"
+            :min="50"
+            :max="150"
+            :step="5"
+            :tooltip="false"
+            :aria-label="t('settings.desktopPetScale')"
+            @update:value="onDesktopPetScaleChange"
+          />
+        </div>
         <div class="appearance-actions">
+          <NButton size="small" secondary :disabled="desktopPetScale === 100" @click="onDesktopPetScaleReset">{{ t('settings.desktopPetScaleReset') }}</NButton>
           <NButton size="small" secondary :disabled="!desktopPet" @click="onDesktopPetReset">{{ t('settings.desktopPetReset') }}</NButton>
         </div>
         </section>
@@ -3631,9 +3733,9 @@ watch(() => route.params.section, (section) => {
                       @click="fetchModels(selectedEndpointIndex)"
                     >{{ t('settings.fetchModels') }}</NButton>
                   </div>
-                  <NText v-if="(modelCache[selectedEndpointIndex] || {}).manual" type="info" class="endpoint-field-hint">
+                  <div v-if="(modelCache[selectedEndpointIndex] || {}).manual" class="hint">
                     {{ t('settings.fetchModelsManual') }}
-                  </NText>
+                  </div>
                   <NText v-if="(modelCache[selectedEndpointIndex] || {}).error" type="error" class="endpoint-field-error">
                     {{ t('settings.fetchModelsFail') }}: {{ (modelCache[selectedEndpointIndex] || {}).error }}
                   </NText>
@@ -3648,9 +3750,9 @@ watch(() => route.params.section, (section) => {
                     tag
                     @update:value="setEndpointCatalog(selectedEndpointIndex, $event)"
                   />
-                  <NText type="info" class="endpoint-field-hint">
+                  <div class="hint">
                     {{ t('settings.aiEndpointModelsHint') }}
-                  </NText>
+                  </div>
                   <div class="endpoint-capability-status">
                     <strong>{{ currentModelCapabilitySummary }}</strong>
                     <span>{{ currentModelCapabilitySource }} · {{ t('settings.aiCapabilityAutoHint') }}</span>
@@ -3795,17 +3897,21 @@ watch(() => route.params.section, (section) => {
                 </div>
                 <div class="form-row">
                   <div class="form-col">
-                    <label>{{ t('settings.aiEndpointProxyMode') }}</label>
+                    <label for="ai-endpoint-proxy-mode">{{ t('settings.aiEndpointProxyMode') }}</label>
                     <NSelect
+                      id="ai-endpoint-proxy-mode"
                       v-model:value="selectedEndpoint.proxy_mode"
+                      :aria-label="t('settings.aiEndpointProxyMode')"
                       :options="endpointProxyModeOptions"
                     />
                     <div class="hint">{{ t('settings.aiEndpointProxyModeHint') }}</div>
                   </div>
                   <div v-if="selectedEndpoint.proxy_mode === 'custom'" class="form-col">
-                    <label>{{ t('settings.aiEndpointProxyUrl') }}</label>
+                    <label for="ai-endpoint-proxy-url">{{ t('settings.aiEndpointProxyUrl') }}</label>
                     <NInput
                       v-model:value="selectedEndpoint.proxy_url"
+                      :aria-label="t('settings.aiEndpointProxyUrl')"
+                      :input-props="{ id: 'ai-endpoint-proxy-url' }"
                       :placeholder="t('settings.aiEndpointProxyUrlPlaceholder')"
                     />
                   </div>
@@ -3927,8 +4033,50 @@ watch(() => route.params.section, (section) => {
         </div>
       </div>
       <div class="settings-section-content assistant-settings-body">
+        <div class="settings-section-tabs">
+          <div class="assistant-tool-tabs" role="tablist" :aria-label="t('settings.assistantRuntimeTitle')" @keydown="onSectionTabsKeydown">
+            <button
+              type="button"
+              role="tab"
+              class="assistant-tool-tab"
+              :class="{ active: assistantSectionTab === 'strategy' }"
+              :aria-selected="assistantSectionTab === 'strategy'"
+              :tabindex="assistantSectionTab === 'strategy' ? 0 : -1"
+              @click="assistantSectionTab = 'strategy'"
+            >
+              <span>{{ t('settings.assistantTabStrategy') }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="assistant-tool-tab"
+              :class="{ active: assistantSectionTab === 'always_allow' }"
+              :aria-selected="assistantSectionTab === 'always_allow'"
+              :tabindex="assistantSectionTab === 'always_allow' ? 0 : -1"
+              @click="assistantSectionTab = 'always_allow'; loadAssistantToolOptions()"
+            >
+              <span>{{ t('settings.assistantToolAlwaysAllow') }}</span>
+              <span class="assistant-tool-tab-count">{{ (settings.assistant.tool_always_allow || []).length }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="assistant-tool-tab"
+              :class="{ active: assistantSectionTab === 'archive' }"
+              :aria-selected="assistantSectionTab === 'archive'"
+              :tabindex="assistantSectionTab === 'archive' ? 0 : -1"
+              @click="assistantSectionTab = 'archive'; loadAssistantToolOptions()"
+            >
+              <span>{{ t('settings.assistantAutoArchiveTools') }}</span>
+              <span class="assistant-tool-tab-count">{{ (settings.assistant.auto_archive_tools || []).length }}</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Tab 1: Execution & Compaction -->
+        <template v-if="assistantSectionTab === 'strategy'">
         <!-- Group 1: Execution & Safety -->
-        <section class="settings-group">
+        <section class="settings-group settings-tab-group">
           <div class="settings-group-head">
             <div>
               <h3>{{ t('settings.assistantGroupExecutionTitle') }}</h3>
@@ -4071,41 +4219,11 @@ watch(() => route.params.section, (section) => {
             </div>
           </div>
         </section>
+        </template>
 
-        <!-- Group 3: Tool Permissions & Result Archiving -->
-        <section class="settings-group">
-          <div class="settings-group-head">
-            <div>
-              <h3>{{ t('settings.assistantGroupToolsTitle') }}</h3>
-              <p>{{ t('settings.assistantGroupToolsHint') }}</p>
-            </div>
-            <div class="assistant-tool-tabs" role="tablist">
-              <button
-                type="button"
-                role="tab"
-                class="assistant-tool-tab"
-                :class="{ active: assistantToolPolicyTab === 'always_allow' }"
-                :aria-selected="assistantToolPolicyTab === 'always_allow'"
-                @click="assistantToolPolicyTab = 'always_allow'; loadAssistantToolOptions()"
-              >
-                <span>{{ t('settings.assistantToolAlwaysAllow') }}</span>
-                <span class="assistant-tool-tab-count">{{ (settings.assistant.tool_always_allow || []).length }}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                class="assistant-tool-tab"
-                :class="{ active: assistantToolPolicyTab === 'archive' }"
-                :aria-selected="assistantToolPolicyTab === 'archive'"
-                @click="assistantToolPolicyTab = 'archive'; loadAssistantToolOptions()"
-              >
-                <span>{{ t('settings.assistantAutoArchiveTools') }}</span>
-                <span class="assistant-tool-tab-count">{{ (settings.assistant.auto_archive_tools || []).length }}</span>
-              </button>
-            </div>
-          </div>
-
-          <div v-if="assistantToolPolicyTab === 'always_allow'" class="assistant-tool-tab-pane">
+        <!-- Tab 2 & Tab 3: Tool Permissions & Result Archiving -->
+        <section v-else class="settings-group settings-tab-group">
+          <div v-if="assistantSectionTab === 'always_allow'" class="assistant-tool-tab-pane">
             <div class="assistant-tool-actions">
               <NButton size="tiny" @click="setAssistantAlwaysAllowRecommended">{{ t('settings.assistantAlwaysAllowRecommended') }}</NButton>
               <span class="hint">{{ t('settings.assistantAlwaysAllowSelected', { count: (settings.assistant.tool_always_allow || []).length }) }}</span>
@@ -4181,7 +4299,7 @@ watch(() => route.params.section, (section) => {
                   <span v-if="tool.description" class="assistant-tool-desc">{{ tool.description }}</span>
                 </span>
                 <NTag v-if="tool.risk" size="small" :bordered="false" :type="tool.risk === 'high' ? 'error' : tool.risk === 'medium' ? 'warning' : 'default'">
-                  {{ tool.risk }}
+                  {{ tool.risk === 'high' ? t('assistant.riskHigh') : tool.risk === 'medium' ? t('assistant.riskMedium') : tool.risk === 'low' ? t('assistant.riskLow') : tool.risk }}
                 </NTag>
               </label>
               <div v-if="!archiveToolTotal" class="assistant-tool-empty">
@@ -4195,37 +4313,6 @@ watch(() => route.params.section, (section) => {
               :total="archiveToolTotal"
             />
             <div class="hint">{{ t('settings.assistantAutoArchiveToolsHint') }}</div>
-          </div>
-        </section>
-
-        <!-- Group 4: Scheduled Task Webhook -->
-        <section class="settings-group">
-          <div class="settings-group-head">
-            <div>
-              <h3>{{ t('settings.assistantGroupWebhookTitle') }}</h3>
-              <p>{{ t('settings.assistantGroupWebhookHint') }}</p>
-            </div>
-          </div>
-          <div class="form-row">
-            <div class="form-col">
-              <label>{{ t('settings.assistantCronWebhookHost') }}</label>
-              <NInput
-                v-model:value="settings.assistant.cron_webhook_host"
-                placeholder="127.0.0.1"
-              />
-              <div class="hint">{{ t('settings.assistantCronWebhookHostHint') }}</div>
-            </div>
-            <div class="form-col">
-              <label>{{ t('settings.assistantCronWebhookPort') }}</label>
-              <NInputNumber
-                v-model:value="settings.assistant.cron_webhook_port"
-                :min="1"
-                :max="65535"
-                :show-button="false"
-                style="width:100%"
-              />
-              <div class="hint">{{ t('settings.assistantCronWebhookPortHint') }}</div>
-            </div>
           </div>
         </section>
       </div>
@@ -4416,6 +4503,36 @@ watch(() => route.params.section, (section) => {
               </div>
             </div>
           </section>
+
+          <section class="settings-group" :aria-labelledby="'cron-webhook-summary'">
+            <div class="settings-group-head">
+              <div>
+                <h3 id="cron-webhook-summary">{{ t('settings.assistantGroupWebhookTitle') }}</h3>
+                <p>{{ t('settings.assistantGroupWebhookHint') }}</p>
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-col">
+                <label>{{ t('settings.assistantCronWebhookHost') }}</label>
+                <NInput
+                  v-model:value="settings.assistant.cron_webhook_host"
+                  placeholder="127.0.0.1"
+                />
+                <div class="hint">{{ t('settings.assistantCronWebhookHostHint') }}</div>
+              </div>
+              <div class="form-col">
+                <label>{{ t('settings.assistantCronWebhookPort') }}</label>
+                <NInputNumber
+                  v-model:value="settings.assistant.cron_webhook_port"
+                  :min="1"
+                  :max="65535"
+                  :show-button="false"
+                  style="width:100%"
+                />
+                <div class="hint">{{ t('settings.assistantCronWebhookPortHint') }}</div>
+              </div>
+            </div>
+          </section>
         </div>
       </div>
     </section>
@@ -4477,12 +4594,20 @@ watch(() => route.params.section, (section) => {
         </div>
       </div>
       <div class="form-row">
-        <div class="form-col">
-          <label>{{ t('settings.logging.redact') }}</label>
-          <NSwitch v-model:value="settings.logging.redact_payloads" />
-          <div class="hint">{{ t('settings.logging.redactHint') }}</div>
+        <div class="form-col-full">
+          <div class="assistant-setting-row">
+            <div class="assistant-setting-copy">
+              <label>{{ t('settings.logging.redact') }}</label>
+              <div class="hint">{{ t('settings.logging.redactHint') }}</div>
+            </div>
+            <div class="assistant-setting-control">
+              <NSwitch v-model:value="settings.logging.redact_payloads" :aria-label="t('settings.logging.redact')" />
+            </div>
+          </div>
         </div>
-        <div class="form-col">
+      </div>
+      <div class="form-row">
+        <div class="form-col-full">
           <label>{{ t('settings.logging.logDir') }}</label>
           <NInput v-model:value="settings.logging.log_dir" :placeholder="loggingStatus.log_dir || t('settings.logging.logDirPlaceholder')" />
           <div class="hint">{{ t('settings.logging.logDirHint') }}</div>
@@ -4490,8 +4615,8 @@ watch(() => route.params.section, (section) => {
       </div>
       <div class="form-row">
         <div class="form-col-full logging-actions">
-          <NButton @click="openLogDir">{{ t('settings.logging.openDir') }}</NButton>
-          <NButton quaternary @click="refreshLoggingStatus">{{ t('settings.logging.refresh') }}</NButton>
+          <NButton size="small" @click="openLogDir">{{ t('settings.logging.openDir') }}</NButton>
+          <NButton size="small" quaternary @click="refreshLoggingStatus">{{ t('settings.logging.refresh') }}</NButton>
           <span class="hint">{{ t('settings.logging.currentDir', { path: loggingStatus.log_dir || '-' }) }}</span>
         </div>
       </div>
@@ -4527,7 +4652,6 @@ watch(() => route.params.section, (section) => {
             </div>
             <NButton
               size="small"
-              type="primary"
               secondary
               :loading="outboundProxyTestState.testing"
               @click="runOutboundProxyTest"
@@ -4712,9 +4836,15 @@ watch(() => route.params.section, (section) => {
       </div>
       <div class="form-row">
         <div class="form-col-full">
-          <label>{{ t('settings.enableProtocolTests') }}</label>
-          <NSwitch v-model:value="settings.security.enable_protocol_tests" />
-          <div class="hint">{{ t('settings.enableProtocolTestsHint') }}</div>
+          <div class="assistant-setting-row">
+            <div class="assistant-setting-copy">
+              <label>{{ t('settings.enableProtocolTests') }}</label>
+              <div class="hint">{{ t('settings.enableProtocolTestsHint') }}</div>
+            </div>
+            <div class="assistant-setting-control">
+              <NSwitch v-model:value="settings.security.enable_protocol_tests" :aria-label="t('settings.enableProtocolTests')" />
+            </div>
+          </div>
         </div>
       </div>
       </div>
@@ -4760,8 +4890,36 @@ watch(() => route.params.section, (section) => {
         </div>
       </div>
 
-      <!-- Detected browsers — shared by both modes -->
-      <div class="form-row" style="margin-top:14px">
+      <div class="settings-section-tabs browser-section-tabs">
+        <div class="assistant-tool-tabs" role="tablist" :aria-label="t('settings.browserTitle')" @keydown="onSectionTabsKeydown">
+          <button
+            type="button"
+            role="tab"
+            class="assistant-tool-tab"
+            :class="{ active: browserSectionTab === 'headless' }"
+            :aria-selected="browserSectionTab === 'headless'"
+            :tabindex="browserSectionTab === 'headless' ? 0 : -1"
+            @click="browserSectionTab = 'headless'"
+          >
+            <span>{{ t('settings.browserTabHeadless') }}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="assistant-tool-tab"
+            :class="{ active: browserSectionTab === 'attach' }"
+            :aria-selected="browserSectionTab === 'attach'"
+            :tabindex="browserSectionTab === 'attach' ? 0 : -1"
+            @click="browserSectionTab = 'attach'"
+          >
+            <span>{{ t('settings.browserTabAttach') }}</span>
+          </button>
+        </div>
+      </div>
+
+      <template v-if="browserSectionTab === 'headless'">
+      <!-- Detected browsers -->
+      <div class="form-row" style="margin-top:4px">
         <div class="form-col-full">
           <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
             <NText depth="3">{{ t('settings.browserDetected') }}</NText>
@@ -4826,8 +4984,10 @@ watch(() => route.params.section, (section) => {
           </div>
         </div>
       </section>
+      </template>
 
-      <section class="settings-group">
+      <template v-else>
+      <section class="settings-group settings-tab-group">
         <div class="settings-group-head">
           <div>
             <h3>{{ t('settings.browserSectionAttach') }}</h3>
@@ -4845,11 +5005,11 @@ watch(() => route.params.section, (section) => {
           </div>
         </div>
         <div class="form-row">
-          <div class="form-col-full" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <div class="form-col-full" style="flex-direction:row;gap:10px;flex-wrap:wrap;align-items:center">
             <NButton type="primary" size="small" :loading="attachState.busy" @click="launchAndAttach">
               {{ t('settings.attachLaunchAndAttach') }}
             </NButton>
-            <span class="hint">{{ t('settings.attachLaunchHint') }}</span>
+            <span class="hint" style="margin-top:0">{{ t('settings.attachLaunchHint') }}</span>
           </div>
         </div>
       </section>
@@ -4861,15 +5021,15 @@ watch(() => route.params.section, (section) => {
           </div>
         </div>
         <div class="form-row">
-          <div class="form-col">
+          <div class="form-col-full">
             <label>{{ t('settings.attachEndpoint') }}</label>
-            <NInput v-model:value="attachState.manualEndpoint" placeholder="http://127.0.0.1:9222" />
+            <div style="display:flex;gap:8px;align-items:center">
+              <NInput v-model:value="attachState.manualEndpoint" placeholder="http://127.0.0.1:9222" style="flex:1;min-width:0" />
+              <NButton size="small" secondary :loading="attachState.busy" @click="attachExistingEndpoint">
+                {{ t('settings.attachConnect') }}
+              </NButton>
+            </div>
             <div class="hint">{{ t('settings.attachEndpointHint') }}</div>
-          </div>
-          <div class="form-col" style="display:flex;align-items:flex-end">
-            <NButton size="small" :loading="attachState.busy" @click="attachExistingEndpoint">
-              {{ t('settings.attachConnect') }}
-            </NButton>
           </div>
         </div>
 
@@ -4883,6 +5043,7 @@ watch(() => route.params.section, (section) => {
 
         <div v-if="attachState.message" class="hint" style="margin-top:8px">{{ attachState.message }}</div>
       </section>
+      </template>
       </div>
     </section>
 
@@ -4974,13 +5135,9 @@ watch(() => route.params.section, (section) => {
         </div>
         <div class="settings-section-extra">
           <span class="settings-scope">{{ t('settings.aiScopeGlobal') }}</span>
-        </div>
-      </div>
-      <div class="settings-section-content">
-        <div class="toolchain-head">
           <NButton
             class="toolchain-scan-btn"
-            size="small"
+            size="tiny"
             secondary
             :loading="toolchainScanState.loading"
             @click.stop="scanToolchainPaths"
@@ -4988,6 +5145,8 @@ watch(() => route.params.section, (section) => {
             {{ t('settings.toolchainScanPaths') }}
           </NButton>
         </div>
+      </div>
+      <div class="settings-section-content">
 
         <div v-if="toolchainScanState.error" class="toolchain-status is-error">
           {{ toolchainScanState.error }}
@@ -5277,7 +5436,6 @@ watch(() => route.params.section, (section) => {
   padding: 0 11px;
   border: 1px solid var(--border);
   border-radius: 9px;
-  outline: none;
   background: var(--panel);
   color: var(--fg);
   font: inherit;
@@ -5291,6 +5449,8 @@ watch(() => route.params.section, (section) => {
   border-color: var(--border-strong);
 }
 .settings-search:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
@@ -5402,7 +5562,10 @@ watch(() => route.params.section, (section) => {
   background: var(--card-bg);
 }
 .settings-section-card {
+  width: 100%;
+  max-width: 920px;
   min-height: 100%;
+  box-sizing: border-box;
   overflow: visible;
 }
 .settings-update-section > .settings-update-panel {
@@ -5738,15 +5901,16 @@ watch(() => route.params.section, (section) => {
   min-width: 0;
   padding: 2px 0;
   border: 0;
-  outline: none;
   background: transparent;
   color: inherit;
   text-align: left;
   cursor: pointer;
 }
 .endpoint-route-identity:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
   border-radius: 5px;
-  box-shadow: 0 0 0 2px var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 .endpoint-route-identity > span {
   display: flex;
@@ -5758,7 +5922,7 @@ watch(() => route.params.section, (section) => {
   display: none;
   flex: 0 0 auto;
   color: var(--muted);
-  font-size: 9.5px;
+  font-size: 10.5px;
   font-style: normal;
   font-weight: 500;
 }
@@ -5856,40 +6020,11 @@ watch(() => route.params.section, (section) => {
   border: 1px dashed var(--border);
   border-radius: 10px;
 }
-.endpoint-editor-modal {
-  width: min(720px, 94vw);
-  max-height: 90vh;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.endpoint-editor-modal .panel-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex: 0 0 auto;
-  margin: 0;
-  padding: 16px 20px 14px;
-  border-bottom: 1px solid var(--border);
-}
-.endpoint-editor-modal .panel-head h3 {
-  margin: 0;
-  color: var(--fg-strong);
-  font-size: 15px;
-  font-weight: 600;
-}
-.endpoint-editor-modal .panel-head p {
-  margin: 3px 0 0;
-  color: var(--muted);
-  font-size: 11px;
-}
 .endpoint-editor-body {
   flex: 1 1 auto;
   min-height: 0;
   padding: 0;
+  container-type: inline-size;
 }
 .endpoint-editor-head {
   display: flex;
@@ -5918,14 +6053,6 @@ watch(() => route.params.section, (section) => {
 }
 .endpoint-editor-body > .endpoint-editor-section:first-child {
   border-top: 0;
-}
-.endpoint-editor-modal .modal-actions {
-  display: flex;
-  flex: 0 0 auto;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 12px 20px 14px;
-  border-top: 1px solid var(--border);
 }
 .endpoint-enabled-control {
   display: inline-flex;
@@ -6012,7 +6139,7 @@ watch(() => route.params.section, (section) => {
 .endpoint-provider-current-copy small {
   overflow: hidden;
   color: var(--muted-2);
-  font-size: 9.5px;
+  font-size: 10.5px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -6120,7 +6247,7 @@ watch(() => route.params.section, (section) => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-@media (max-width: 640px) {
+@container (max-width: 640px) {
   .endpoint-provider-current {
     grid-template-columns: 1fr;
   }
@@ -6243,7 +6370,7 @@ watch(() => route.params.section, (section) => {
 }
 @container (max-width: 700px) {
   .endpoint-route-row {
-    grid-template-columns: 54px minmax(150px, 1fr) minmax(105px, .7fr) auto auto;
+    grid-template-columns: 54px minmax(0, 1fr) minmax(90px, .7fr) auto auto;
   }
   .endpoint-route-probe {
     display: none;
@@ -6254,7 +6381,7 @@ watch(() => route.params.section, (section) => {
 }
 @container (max-width: 520px) {
   .endpoint-route-row {
-    grid-template-columns: 24px minmax(0, 1fr) auto auto;
+    grid-template-columns: 28px minmax(0, 1fr) auto auto;
   }
   /* The handle survives; the position badge is the expendable half. */
   .endpoint-route-order {
@@ -6280,10 +6407,21 @@ watch(() => route.params.section, (section) => {
   font-size: 12px; font-weight: 500; color: var(--muted);
 }
 .hint {
-  font-size: 11px; color: var(--muted); opacity: 0.78;
+  font-size: 11px; color: var(--muted);
   margin-top: 2px; line-height: 1.4;
 }
-.logging-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.logging-actions {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.logging-actions .hint {
+  margin-top: 0;
+  margin-left: 4px;
+}
 .logging-files { margin-top: 10px; }
 .logging-file-row {
   display: flex; justify-content: space-between; align-items: center;
@@ -6301,12 +6439,19 @@ watch(() => route.params.section, (section) => {
   margin-bottom: 6px;
 }
 .assistant-tool-panel {
-  max-height: 260px;
+  max-height: 300px;
   overflow: auto;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--panel);
   padding: 6px;
+}
+.assistant-tool-tab-pane :deep(.list-toolbar) {
+  width: 100%;
+}
+.assistant-tool-tab-pane :deep(.list-search) {
+  flex: 1 1 auto;
+  max-width: none;
 }
 .integration-summary {
   border-top: 1px solid var(--border);
@@ -6351,16 +6496,17 @@ watch(() => route.params.section, (section) => {
 }
 .host-service-field > span,
 .host-service-field--switch > span {
-  color: var(--muted-2);
-  font-size: 10px;
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 500;
   line-height: 1.3;
 }
 .host-service-field--switch {
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-  min-width: 220px;
-  max-width: 320px;
+  flex: 1 1 100%;
+  max-width: none;
   padding-bottom: 2px;
 }
 .host-service-alert {
@@ -6523,6 +6669,20 @@ watch(() => route.params.section, (section) => {
   color: var(--accent);
   font-weight: 600;
 }
+.settings-section-tabs {
+  display: flex;
+  align-items: center;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--border);
+}
+.browser-section-tabs {
+  margin-top: 14px;
+}
+.settings-tab-group {
+  border-top: 0;
+  padding-top: 0;
+  margin-top: 0;
+}
 .assistant-tool-tabs {
   display: inline-flex;
   align-items: center;
@@ -6643,79 +6803,6 @@ watch(() => route.params.section, (section) => {
   flex-wrap: wrap;
   gap: 6px;
   flex: 0 0 auto;
-}
-.modal-overlay {
-  position: fixed;
-  top: var(--titlebar-h, 0);
-  left: 0;
-  right: 0;
-  bottom: 0;
-  z-index: 1000;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 40px 20px;
-  background: rgba(0, 0, 0, 0.6);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
-}
-.storage-migrate-modal {
-  width: min(560px, 94vw);
-  max-height: 90vh;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-.storage-migrate-modal .panel-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex: 0 0 auto;
-  margin: 0;
-  padding: 18px 20px 14px;
-  border-bottom: 1px solid var(--border);
-}
-.storage-migrate-modal .panel-head h2 {
-  margin: 0;
-  color: var(--fg-strong);
-  font-size: 16px;
-  font-weight: 600;
-  text-transform: none;
-  letter-spacing: normal;
-}
-.storage-migrate-modal .modal-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 16px 20px 20px;
-}
-.storage-migrate-modal .modal-actions {
-  display: flex;
-  flex: 0 0 auto;
-  justify-content: flex-end;
-  gap: 8px;
-  padding: 14px 20px 16px;
-  border-top: 1px solid var(--border);
-}
-.modal-close-btn {
-  padding: 4px 8px;
-  border: none;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 16px;
-  cursor: pointer;
-}
-.modal-close-btn:hover {
-  background: var(--panel-hover);
-  color: var(--fg);
-}
-.modal-close-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
 }
 .storage-migrate-paths {
   display: flex;
@@ -6867,6 +6954,13 @@ watch(() => route.params.section, (section) => {
   color: var(--fg);
   cursor: pointer;
 }
+.toolchain-fields .form-row {
+  gap: 10px 14px;
+  margin-bottom: 8px;
+}
+.toolchain-fields .form-col {
+  gap: 4px;
+}
 .toolchain-head {
   display: flex;
   align-items: center;
@@ -6939,9 +7033,14 @@ watch(() => route.params.section, (section) => {
 }
 .runtime-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
   margin-top: 12px;
+}
+@media (max-width: 1120px) {
+  .runtime-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 .runtime-card {
   min-width: 0;
@@ -6975,7 +7074,7 @@ watch(() => route.params.section, (section) => {
   color: var(--error-color);
   overflow-wrap: anywhere;
 }
-@media (max-width: 1060px) {
+@container workbench-main (max-width: 1060px) {
   .settings-control-head {
     grid-template-columns: minmax(170px, 1fr) minmax(220px, 340px) auto;
     gap: 10px;
@@ -6995,7 +7094,7 @@ watch(() => route.params.section, (section) => {
     grid-row: 2;
   }
 }
-@media (max-width: 900px) {
+@container workbench-main (max-width: 900px) {
   .settings-control-body {
     grid-template-columns: 1fr;
     grid-template-rows: auto minmax(0, 1fr);
@@ -7034,7 +7133,7 @@ watch(() => route.params.section, (section) => {
     text-align: left;
   }
 }
-@media (max-width: 800px) {
+@container workbench-main (max-width: 800px) {
   .settings-control-head {
     grid-template-columns: minmax(0, 1fr) auto;
   }
@@ -7083,7 +7182,7 @@ watch(() => route.params.section, (section) => {
     justify-content: flex-start;
   }
 }
-@media (max-width: 620px) {
+@container (max-width: 620px) {
   .settings-control-title p {
     display: none;
   }
@@ -7109,14 +7208,6 @@ watch(() => route.params.section, (section) => {
   }
   .settings-group-head {
     flex-direction: column;
-  }
-  .modal-overlay {
-    padding: 8px;
-  }
-  .storage-migrate-modal,
-  .endpoint-editor-modal {
-    width: 100%;
-    max-height: calc(100dvh - var(--titlebar-h, 0px) - 16px);
   }
   .settings-group-actions {
     width: 100%;

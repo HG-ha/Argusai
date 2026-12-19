@@ -155,6 +155,10 @@ function onPaste(e) {
   background: transparent !important;
   box-shadow: none !important;
 }
+.proxy-tags-field:has(.proxy-tags-input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
 .proxy-tags-input:focus-visible { outline: none; }
 .proxy-tags-suggest {
   display: flex;

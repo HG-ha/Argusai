@@ -12,6 +12,7 @@ const props = defineProps({
 
 const open = ref(false)
 const root = ref(null)
+const triggerEl = ref(null)
 const menuEl = ref(null)
 const menuStyle = ref({})
 
@@ -22,18 +23,32 @@ const current = computed(() => {
 
 const triggerLabel = computed(() => current.value?.native || 'English')
 
+function focusOption(index) {
+  const opts = Array.from(menuEl.value?.querySelectorAll?.('.locale-dd-opt') || [])
+  if (!opts.length) return
+  const clamped = ((index % opts.length) + opts.length) % opts.length
+  opts[clamped]?.focus?.()
+}
+
+function closeMenu({ restoreFocus = false } = {}) {
+  open.value = false
+  if (restoreFocus) {
+    nextTick(() => triggerEl.value?.focus?.())
+  }
+}
+
 function pick(id) {
   applyLocale(id)
-  open.value = false
+  closeMenu({ restoreFocus: true })
 }
 
 function placeMenu() {
-  const trigger = root.value?.querySelector?.('.locale-dd-trigger')
+  const trigger = triggerEl.value || root.value?.querySelector?.('.locale-dd-trigger')
   if (!trigger) return
   const r = trigger.getBoundingClientRect()
   const width = Math.min(260, Math.max(r.width, props.variant === 'titlebar' ? 220 : 168))
   const menuH = Math.min(360, LOCALES.length * 46 + 16)
-  const titlebarH = document.body.classList.contains('app-has-titlebar') ? 36 : 0
+  const titlebarH = parseFloat(getComputedStyle(document.body).getPropertyValue('--titlebar-h')) || 0
   const spaceBelow = window.innerHeight - r.bottom - 8
   const spaceAbove = r.top - titlebarH - 8
   const up = props.variant === 'sidebar'
@@ -47,7 +62,7 @@ function placeMenu() {
     position: 'fixed',
     left: `${left}px`,
     width: `${width}px`,
-    zIndex: 11000,
+    zIndex: 'var(--z-dropdown)',
     maxHeight: `${Math.min(360, Math.max(120, up ? spaceAbove : spaceBelow))}px`,
     overflowY: 'auto',
     ...(up
@@ -61,6 +76,9 @@ async function toggle() {
   if (open.value) {
     await nextTick()
     placeMenu()
+    const opts = Array.from(menuEl.value?.querySelectorAll?.('.locale-dd-opt') || [])
+    const activeIdx = opts.findIndex(el => el.classList.contains('on'))
+    focusOption(activeIdx >= 0 ? activeIdx : 0)
   }
 }
 
@@ -68,14 +86,37 @@ function onDoc(e) {
   if (!open.value) return
   const target = e.target
   if (root.value?.contains(target) || menuEl.value?.contains(target)) return
-  open.value = false
+  closeMenu()
 }
 
 function onKey(e) {
-  if (!open.value || isImeKeydown(e) || e.key !== 'Escape') return
-  e.preventDefault()
-  e.stopPropagation()
-  open.value = false
+  if (!open.value || isImeKeydown(e)) return
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    closeMenu({ restoreFocus: true })
+    return
+  }
+  const opts = Array.from(menuEl.value?.querySelectorAll?.('.locale-dd-opt') || [])
+  if (!opts.length) return
+  const curIdx = opts.indexOf(document.activeElement)
+  if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    e.stopPropagation()
+    focusOption(curIdx < 0 ? 0 : curIdx + 1)
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault()
+    e.stopPropagation()
+    focusOption(curIdx < 0 ? opts.length - 1 : curIdx - 1)
+  } else if (e.key === 'Home') {
+    e.preventDefault()
+    e.stopPropagation()
+    focusOption(0)
+  } else if (e.key === 'End') {
+    e.preventDefault()
+    e.stopPropagation()
+    focusOption(opts.length - 1)
+  }
 }
 
 function onReposition() {
@@ -107,6 +148,7 @@ onUnmounted(() => {
     :class="[`variant-${variant}`, { open, collapsed }]"
   >
     <button
+      ref="triggerEl"
       type="button"
       class="locale-dd-trigger"
       :class="{ 'titlebar-btn': variant === 'titlebar' }"

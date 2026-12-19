@@ -204,18 +204,18 @@ async function save() {
               </span>
             </div>
             <div v-if="step.op === 'decode'" class="dr-step-body">
-              <label class="dr-mini"><span>{{ t('proxy.decrypt.codec') }}</span><ListSelect v-model="step.codec" :options="opts(DECODE_CODECS)" min-width="120px" /></label>
+              <div class="dr-mini"><span>{{ t('proxy.decrypt.codec') }}</span><ListSelect v-model="step.codec" :options="opts(DECODE_CODECS)" :aria-label="t('proxy.decrypt.codec')" min-width="120px" /></div>
             </div>
             <div v-else-if="step.op === 'decompress'" class="dr-step-body">
-              <label class="dr-mini"><span>{{ t('proxy.decrypt.algo') }}</span><ListSelect v-model="step.algo" :options="opts(DECOMPRESS_ALGOS)" min-width="120px" /></label>
+              <div class="dr-mini"><span>{{ t('proxy.decrypt.algo') }}</span><ListSelect v-model="step.algo" :options="opts(DECOMPRESS_ALGOS)" :aria-label="t('proxy.decrypt.algo')" min-width="120px" /></div>
             </div>
             <div v-else-if="step.op === 'slice'" class="dr-step-body">
               <label class="dr-mini"><span>{{ t('proxy.decrypt.sliceStart') }}</span><input v-model.number="step.start" type="number" class="mono" /></label>
               <label class="dr-mini"><span>{{ t('proxy.decrypt.sliceEnd') }}</span><input v-model="step.end" type="number" class="mono" :placeholder="t('proxy.decrypt.sliceEndPlaceholder')" /></label>
             </div>
             <div v-else-if="step.op === 'sym'" class="dr-step-body dr-step-grid">
-              <label class="dr-mini"><span>{{ t('proxy.decrypt.algo') }}</span><ListSelect v-model="step.algo" :options="opts(SYM_ALGOS)" min-width="120px" /></label>
-              <label v-if="/-(cbc|ecb)$/.test(step.algo)" class="dr-mini"><span>{{ t('proxy.decrypt.padding') }}</span><ListSelect v-model="step.padding" :options="paddingOptions" min-width="110px" /></label>
+              <div class="dr-mini"><span>{{ t('proxy.decrypt.algo') }}</span><ListSelect v-model="step.algo" :options="opts(SYM_ALGOS)" :aria-label="t('proxy.decrypt.algo')" min-width="120px" /></div>
+              <div v-if="/-(cbc|ecb)$/.test(step.algo)" class="dr-mini"><span>{{ t('proxy.decrypt.padding') }}</span><ListSelect v-model="step.padding" :options="paddingOptions" :aria-label="t('proxy.decrypt.padding')" min-width="110px" /></div>
               <div class="dr-mini dr-wide">
                 <span>{{ t('proxy.decrypt.key') }}</span>
                 <span class="dr-pair">
@@ -257,7 +257,7 @@ async function save() {
                 <span>{{ t('proxy.decrypt.privateKey') }}</span>
                 <textarea v-model="step.private_key" rows="4" class="mono" spellcheck="false" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
               </label>
-              <label class="dr-mini"><span>{{ t('proxy.decrypt.padding') }}</span><ListSelect v-model="step.padding" :options="opts(RSA_PADDINGS)" min-width="130px" /></label>
+              <div class="dr-mini"><span>{{ t('proxy.decrypt.padding') }}</span><ListSelect v-model="step.padding" :options="opts(RSA_PADDINGS)" :aria-label="t('proxy.decrypt.padding')" min-width="130px" /></div>
               <label class="dr-mini"><span>{{ t('proxy.decrypt.keyPassword') }}</span><input v-model="step.password" type="password" autocomplete="new-password" /></label>
             </div>
             <div v-else-if="step.op === 'script'" class="dr-step-body">

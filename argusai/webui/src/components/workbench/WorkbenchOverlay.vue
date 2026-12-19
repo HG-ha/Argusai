@@ -62,11 +62,11 @@ function onBackdrop(event) {
   background: rgba(4, 7, 12, 0.56);
   backdrop-filter: blur(4px);
 }
-.level-workspace { z-index: 900; }
-.level-assistant { z-index: 1000; }
-.level-focus { z-index: 1100; }
-.level-modal { z-index: 1200; }
-.level-media { z-index: 1300; }
+.level-workspace { z-index: var(--z-workspace); }
+.level-assistant { z-index: var(--z-assistant); }
+.level-focus { z-index: var(--z-focus); }
+.level-modal { z-index: var(--z-modal); }
+.level-media { z-index: var(--z-media); }
 
 @media (max-width: 640px) {
   .workbench-overlay {

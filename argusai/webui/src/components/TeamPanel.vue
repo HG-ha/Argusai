@@ -1274,7 +1274,7 @@ function openAvatarMenu(event, source) {
   const agentId = String(source?.agent_id || '')
   const member = (agentId && members.value.find(m => m.agent_id === agentId)) || memberByRole(role)
   if (!member) return
-  const menuWidth = 210
+  const menuWidth = 240
   const menuHeight = 132
   const minTop = (typeof document !== 'undefined' && document.body?.classList?.contains('app-has-titlebar') ? 36 : 0) + 8
   const x = Math.min(event.clientX, window.innerWidth - menuWidth - 8)
@@ -1489,7 +1489,8 @@ onUnmounted(() => {
             role="button"
             tabindex="0"
             @click="openTeam(team.team_id)"
-            @keydown.enter.prevent="openTeam(team.team_id)"
+            @keydown.enter.self.prevent="openTeam(team.team_id)"
+            @keydown.space.self.prevent="openTeam(team.team_id)"
           >
             <!-- Top header -->
             <div class="team-card-head">
@@ -1529,6 +1530,7 @@ onUnmounted(() => {
                   type="button"
                   class="ghost icon-btn team-card-del"
                   :title="t('common.delete')"
+                  :aria-label="t('common.delete')"
                   @click.stop="deleteTeam(team.team_id)"
                 >
                   <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
@@ -1670,7 +1672,10 @@ onUnmounted(() => {
                 [`is-${memberStatusKind(m)}`]: true,
               }"
               role="listitem"
+              tabindex="0"
               @click="openMember(m.agent_id)"
+              @keydown.enter.self.prevent="openMember(m.agent_id)"
+              @keydown.space.self.prevent="openMember(m.agent_id)"
             >
               <div
                 class="member-avatar"
@@ -1972,7 +1977,7 @@ onUnmounted(() => {
                     <span class="team-attachment-icon">📎</span>
                     <span class="team-attachment-name" :title="att.name">{{ att.name }}</span>
                     <small>{{ formatBytes(att.size) }}</small>
-                    <button type="button" :title="t('common.delete')" @click="removeAttachment(att.id)">×</button>
+                    <button type="button" :title="t('common.delete')" :aria-label="t('common.delete')" @click="removeAttachment(att.id)">×</button>
                   </span>
                 </div>
                 <textarea
@@ -2236,6 +2241,8 @@ onUnmounted(() => {
           <div class="member-policy-row">
             <button
               type="button"
+              role="switch"
+              :aria-checked="memberApprovalMode === 'leader_auto'"
               class="policy-toggle"
               :class="{ active: memberApprovalMode === 'leader_auto' }"
               @click="memberApprovalMode = memberApprovalMode === 'leader_auto' ? 'manual' : 'leader_auto'"
@@ -2245,6 +2252,8 @@ onUnmounted(() => {
             </button>
             <button
               type="button"
+              role="switch"
+              :aria-checked="memberWebSearch"
               class="policy-toggle"
               :class="{ active: memberWebSearch }"
               @click="memberWebSearch = !memberWebSearch"
@@ -2388,8 +2397,31 @@ onUnmounted(() => {
 
 <style scoped>
 .team-page {
-  gap: 12px;
+  gap: 10px;
   padding: 18px 20px;
+}
+.team-page-head h2,
+.team-detail-head h2 {
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  text-transform: none;
+  color: var(--fg-strong);
+}
+.team-page .status-strip {
+  margin-bottom: 0;
+  border-block: 1px solid var(--border);
+  border-inline: 0;
+  border-radius: 0;
+  background: transparent;
+}
+.team-page .status-cell {
+  padding-block: 7px;
+}
+.team-page .status-cell-value {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .tone-accent { color: var(--accent) !important; }
@@ -2797,9 +2829,9 @@ onUnmounted(() => {
   align-items: center;
   justify-content: center;
   border-radius: 999px;
-  background: var(--accent);
+  background: var(--accent-2);
   color: #fff;
-  font: 700 10px/1 var(--mono);
+  font: 700 10.5px/1 var(--mono);
 }
 .team-rail-empty {
   flex: 1 1 auto;
@@ -2895,7 +2927,7 @@ onUnmounted(() => {
 }
 .avatar-menu {
   position: fixed;
-  z-index: 1900;
+  z-index: var(--z-dropdown);
   min-width: 148px;
   max-width: 240px;
   display: flex;
@@ -2903,7 +2935,7 @@ onUnmounted(() => {
   padding: 4px;
   border: 1px solid var(--border-strong, var(--border));
   border-radius: 10px;
-  background: var(--card-bg);
+  background: var(--popover-bg);
   box-shadow: var(--shadow-md);
 }
 .avatar-menu button {
@@ -3099,7 +3131,7 @@ onUnmounted(() => {
   place-items: center;
   border-radius: 9px;
   font: 700 10.5px/1 var(--mono);
-  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 82%, #fff), var(--accent-2));
+  background: var(--accent-2);
   color: #fff;
 }
 .msg.user .msg-avatar {
@@ -3149,7 +3181,7 @@ onUnmounted(() => {
   overflow-wrap: anywhere;
 }
 .msg.user .msg-text {
-  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  background: var(--accent-2);
   color: #fff;
   border: 0;
   border-bottom-left-radius: 14px;
@@ -3297,7 +3329,7 @@ onUnmounted(() => {
   margin-left: auto;
   flex: 0 0 auto;
   color: var(--muted-2);
-  font-size: 9.5px;
+  font-size: 10.5px;
 }
 
 .group-typing-row {
@@ -3324,7 +3356,7 @@ onUnmounted(() => {
   justify-content: center;
   border: 2px solid var(--panel-2);
   border-radius: 50%;
-  background: var(--accent);
+  background: var(--accent-2);
   color: #fff;
   font: 700 8px/1 var(--mono);
 }
@@ -3341,40 +3373,6 @@ onUnmounted(() => {
 }
 .group-typing-dots i:nth-child(2) { animation-delay: .15s; }
 .group-typing-dots i:nth-child(3) { animation-delay: .3s; }
-
-.team-live-turn-bar {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  align-self: flex-start;
-  padding: 7px 12px;
-  border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 12px;
-}
-.stream-status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-  animation: team-pulse 1.1s ease-in-out infinite;
-}
-
-.team-summary-card {
-  padding: 12px 14px;
-  border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--ok) 30%, var(--border));
-  background: color-mix(in srgb, var(--ok) 7%, var(--panel-2));
-}
-.team-summary-head {
-  margin-bottom: 6px;
-}
-.team-summary-body {
-  font-size: 12.5px;
-  line-height: 1.55;
-}
 
 .team-pending-bar {
   flex: 0 0 auto;
@@ -3469,7 +3467,7 @@ onUnmounted(() => {
 .team-attachment-chip small {
   flex: 0 0 auto;
   color: var(--muted-2);
-  font-size: 9.5px;
+  font-size: 10.5px;
 }
 .team-attachment-chip button {
   width: 20px;
@@ -3483,14 +3481,14 @@ onUnmounted(() => {
   position: absolute;
   left: 0;
   bottom: calc(100% + 8px);
-  z-index: 40;
+  z-index: var(--z-popover);
   width: min(340px, 100%);
   max-height: 280px;
   overflow-y: auto;
   padding: 5px;
   border: 1px solid var(--border-strong, var(--border));
   border-radius: 11px;
-  background: var(--card-bg);
+  background: var(--popover-bg);
   box-shadow: var(--shadow-md);
 }
 .mention-menu-head {
@@ -3532,7 +3530,7 @@ onUnmounted(() => {
   border-radius: 8px;
   background: var(--panel-2);
   color: var(--muted);
-  font: 700 9px/1 var(--mono);
+  font: 700 10.5px/1 var(--mono);
 }
 .mention-avatar.running,
 .mention-avatar.all {
@@ -3572,13 +3570,17 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px 8px;
 }
 .team-composer-controls {
   margin-left: auto;
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
+}
+.team-input-bar > .primary {
+  flex: 0 0 auto;
 }
 .composer-mini {
   min-height: 28px;
@@ -3599,9 +3601,11 @@ onUnmounted(() => {
 }
 .team-composer-target {
   min-width: 0;
+  flex: 1 1 200px;
   display: flex;
   align-items: center;
-  gap: 7px;
+  flex-wrap: wrap;
+  gap: 5px 7px;
   color: var(--muted);
   font-size: 11px;
 }
@@ -3629,11 +3633,7 @@ onUnmounted(() => {
 }
 .team-composer-target :deep(.list-dd-trigger) {
   height: 28px;
-  min-width: 154px;
-  font-size: 11px;
-}
-.team-input-hint {
-  color: var(--muted-2);
+  min-width: 140px;
   font-size: 11px;
 }
 
@@ -3981,8 +3981,8 @@ button.sm {
   background: var(--input-bg);
 }
 .tool-pick-check.on {
-  border-color: var(--accent);
-  background: var(--accent);
+  border-color: var(--accent-2);
+  background: var(--accent-2);
 }
 .tool-pick-copy { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .tool-pick-name-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
@@ -3992,7 +3992,7 @@ button.sm {
   color: var(--fg-strong);
 }
 .tool-pick-risk {
-  font-size: 9.5px;
+  font-size: 10.5px;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 5px;
@@ -4012,21 +4012,7 @@ button.sm {
   overflow: hidden;
 }
 
-.team-tool-steps {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  align-self: flex-start;
-  padding: 5px 11px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--panel-2);
-  color: var(--muted);
-  font-size: 11.5px;
-}
-.team-tool-steps-ico { display: inline-flex; color: var(--muted-2); }
-
-@container (max-width: 720px) {
+@container (max-width: 820px) {
   .team-workbench-shell {
     grid-template-columns: 1fr;
   }

@@ -62,7 +62,7 @@
 
 <script setup>
 import { computed } from 'vue'
-import { t } from '../i18n.js'
+import { currentLocaleMeta, t } from '../i18n.js'
 import SandboxRow from './SandboxRow.vue'
 import SandboxFlatRow from './SandboxFlatRow.vue'
 import { useSandboxBrowser } from '../composables/useSandboxBrowser.js'
@@ -106,7 +106,7 @@ const allFlatItems = computed(() => {
   return out.sort((a, b) => {
     const pathA = String(a.path || '')
     const pathB = String(b.path || '')
-    return pathA.localeCompare(pathB, 'zh-CN', { numeric: true, sensitivity: 'base' })
+    return pathA.localeCompare(pathB, currentLocaleMeta()?.bcp47 || undefined, { numeric: true, sensitivity: 'base' })
   })
 })
 

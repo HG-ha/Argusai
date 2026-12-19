@@ -10,7 +10,7 @@ defineEmits(['select-page', 'select-all', 'clear'])
 
 <template>
   <div v-if="count > 0" class="list-batch">
-    <span class="list-batch-count">
+    <span class="list-batch-count" role="status" aria-live="polite">
       {{ t('common.selectedCount', { n: count }) }}
       <span v-if="total" class="list-batch-total"> / {{ total }}</span>
     </span>

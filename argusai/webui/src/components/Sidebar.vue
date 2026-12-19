@@ -2,7 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { route, navigate } from '../router.js'
 import { t, i18n } from '../i18n.js'
-import { state } from '../state.js'
+import { formatShortcut, state } from '../state.js'
 import { theme, setPreferred } from '../theme.js'
 import { api } from '../api.js'
 import { useSidebarCollapse } from '../composables/useSidebarCollapse.js'
@@ -69,6 +69,14 @@ function go(ev, path) {
 }
 
 const showSidebarLocale = computed(() => !state.customTitlebar)
+const assistantShortcutLabel = computed(() => {
+  void state.platform
+  return formatShortcut('Mod+Shift+A')
+})
+
+function toggleAssistantFromSidebar() {
+  window.dispatchEvent(new CustomEvent('argusai:toggle-assistant'))
+}
 
 function setTheme(value) {
   setPreferred(value)
@@ -102,28 +110,28 @@ function setTheme(value) {
         </svg>
       </button>
     </div>
-    <nav class="nav">
+    <nav class="nav" :aria-label="t('app.workbench')">
       <div class="nav-group-label">{{ t('nav.groupAudit') }}</div>
-      <a :class="{ active: isTasks }" :title="t('nav.tasks')" @click="go($event, '/')">
-        <span class="icon">
+      <a href="#/" :class="{ active: isTasks }" :aria-current="isTasks ? 'page' : undefined" :title="t('nav.tasks')" @click="go($event, '/')">
+        <span class="icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M8 9h8M8 13h5M8 17h8"/></svg>
         </span>
         <span class="nav-label">{{ t('nav.tasks') }}</span>
       </a>
-      <a :class="{ active: isProxy }" :title="t('nav.proxy')" @click="go($event, '/proxy')">
-        <span class="icon">
+      <a href="#/proxy" :class="{ active: isProxy }" :aria-current="isProxy ? 'page' : undefined" :title="t('nav.proxy')" @click="go($event, '/proxy')">
+        <span class="icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="6" rx="1"/><rect x="2" y="15" width="20" height="6" rx="1"/><path d="M12 9v6M8 15l4-6 4 6"/></svg>
         </span>
         <span class="nav-label">{{ t('nav.proxy') }}</span>
       </a>
-      <a :class="{ active: isBrowser }" :title="t('nav.browser')" @click="go($event, '/browser')">
-        <span class="icon">
+      <a href="#/browser" :class="{ active: isBrowser }" :aria-current="isBrowser ? 'page' : undefined" :title="t('nav.browser')" @click="go($event, '/browser')">
+        <span class="icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>
         </span>
         <span class="nav-label">{{ t('nav.browser') }}</span>
       </a>
-      <a :class="{ active: isReverse }" :title="t('nav.reverse')" @click="go($event, '/reverse')">
-        <span class="icon">
+      <a href="#/reverse" :class="{ active: isReverse }" :aria-current="isReverse ? 'page' : undefined" :title="t('nav.reverse')" @click="go($event, '/reverse')">
+        <span class="icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/></svg>
         </span>
         <span class="nav-label">{{ t('nav.reverse') }}</span>
@@ -131,8 +139,8 @@ function setTheme(value) {
 
       <div class="nav-group-divider" aria-hidden="true"></div>
       <div class="nav-group-label">{{ t('nav.groupAgent') }}</div>
-      <a :class="{ active: isAssistantSessions }" :title="t('nav.assistantSessions')" @click="go($event, '/assistant')">
-        <span class="icon">
+      <a href="#/assistant" :class="{ active: isAssistantSessions }" :aria-current="isAssistantSessions ? 'page' : undefined" :title="t('nav.assistantSessions')" @click="go($event, '/assistant')">
+        <span class="icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-5 4v-4.5A2.5 2.5 0 0 1 4 13.5z"/>
             <path d="M8 8h8M8 12h5"/>
@@ -140,8 +148,8 @@ function setTheme(value) {
         </span>
         <span class="nav-label">{{ t('nav.assistantSessions') }}</span>
       </a>
-      <a :class="{ active: isTeam }" :title="t('nav.team')" @click="go($event, '/team')">
-        <span class="icon">
+      <a href="#/team" :class="{ active: isTeam }" :aria-current="isTeam ? 'page' : undefined" :title="t('nav.team')" @click="go($event, '/team')">
+        <span class="icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9.5" r="2.3"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0"/><path d="M15 19a4 4 0 0 1 6 0"/></svg>
           <span v-if="teamStatus" class="nav-status-dot" :class="teamStatus"></span>
         </span>
@@ -150,20 +158,20 @@ function setTheme(value) {
           {{ teamActiveCount }}
         </span>
       </a>
-      <a :class="{ active: isCron }" :title="t('nav.cron')" @click="go($event, '/cron')">
-        <span class="icon">
+      <a href="#/cron" :class="{ active: isCron }" :aria-current="isCron ? 'page' : undefined" :title="t('nav.cron')" @click="go($event, '/cron')">
+        <span class="icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
         </span>
         <span class="nav-label">{{ t('nav.cron') }}</span>
       </a>
-      <a :class="{ active: isKnowledge }" :title="t('nav.knowledge')" @click="go($event, '/knowledge')">
-        <span class="icon">
+      <a href="#/knowledge" :class="{ active: isKnowledge }" :aria-current="isKnowledge ? 'page' : undefined" :title="t('nav.knowledge')" @click="go($event, '/knowledge')">
+        <span class="icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h13a3 3 0 0 1 3 3v13a0 0 0 0 0 0 0H7a3 3 0 0 1-3-3V4z"/><path d="M4 17a3 3 0 0 1 3-3h13"/><path d="M8 7h7"/></svg>
         </span>
         <span class="nav-label">{{ t('nav.knowledge') }}</span>
       </a>
-      <a :class="{ active: isUserTodos }" :title="t('nav.userTodos')" @click="go($event, '/user-todos')">
-        <span class="icon">
+      <a href="#/user-todos" :class="{ active: isUserTodos }" :aria-current="isUserTodos ? 'page' : undefined" :title="t('nav.userTodos')" @click="go($event, '/user-todos')">
+        <span class="icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3 8-8"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
         </span>
         <span class="nav-label">{{ t('nav.userTodos') }}</span>
@@ -171,32 +179,32 @@ function setTheme(value) {
 
       <div class="nav-group-divider" aria-hidden="true"></div>
       <div class="nav-group-label">{{ t('nav.groupSystem') }}</div>
-      <a :class="{ active: isMcp }" :title="t('nav.mcp')" @click="go($event, '/mcp')">
-        <span class="icon">
+      <a href="#/mcp" :class="{ active: isMcp }" :aria-current="isMcp ? 'page' : undefined" :title="t('nav.mcp')" @click="go($event, '/mcp')">
+        <span class="icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 8h8v8H8z"/><path d="M4 12h4M16 12h4M12 4v4M12 16v4"/><circle cx="4" cy="12" r="1.5"/><circle cx="20" cy="12" r="1.5"/><circle cx="12" cy="4" r="1.5"/><circle cx="12" cy="20" r="1.5"/></svg>
         </span>
         <span class="nav-label">{{ t('nav.mcp') }}</span>
       </a>
-      <a :class="{ active: isLocalAgents }" :title="t('nav.localAgents')" @click="go($event, '/local-agents')">
-        <span class="icon">
+      <a href="#/local-agents" :class="{ active: isLocalAgents }" :aria-current="isLocalAgents ? 'page' : undefined" :title="t('nav.localAgents')" @click="go($event, '/local-agents')">
+        <span class="icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="3" width="16" height="18" rx="3"/><path d="M8 8h8M8 12h5"/><circle cx="16.5" cy="16.5" r="1.5"/></svg>
         </span>
         <span class="nav-label">{{ t('nav.localAgents') }}</span>
       </a>
-      <a :class="{ active: isChannels }" :title="t('nav.channels')" @click="go($event, '/channels')">
-        <span class="icon">
+      <a href="#/channels" :class="{ active: isChannels }" :aria-current="isChannels ? 'page' : undefined" :title="t('nav.channels')" @click="go($event, '/channels')">
+        <span class="icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-5 4v-4.5A2.5 2.5 0 0 1 4 13.5z"/><path d="m8 9 2 2 5-5"/></svg>
         </span>
         <span class="nav-label">{{ t('nav.channels') }}</span>
       </a>
-      <a :class="{ active: isSettings }" :title="t('nav.settings')" @click="go($event, '/settings')">
-        <span class="icon">
+      <a href="#/settings" :class="{ active: isSettings }" :aria-current="isSettings ? 'page' : undefined" :title="t('nav.settings')" @click="go($event, '/settings')">
+        <span class="icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         </span>
         <span class="nav-label">{{ t('nav.settings') }}</span>
       </a>
-      <a :class="{ active: isAbout }" :title="t('nav.about')" @click="go($event, '/about')">
-        <span class="icon">
+      <a href="#/about" :class="{ active: isAbout }" :aria-current="isAbout ? 'page' : undefined" :title="t('nav.about')" @click="go($event, '/about')">
+        <span class="icon" aria-hidden="true">
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
             <circle cx="12" cy="12" r="9"/>
             <path d="M12 11v6"/>
@@ -206,6 +214,19 @@ function setTheme(value) {
         <span class="nav-label">{{ t('nav.about') }}</span>
       </a>
     </nav>
+    <div v-if="!state.customTitlebar" class="sidebar-ai">
+      <button
+        type="button"
+        class="sidebar-ai-btn"
+        :title="`${t('assistant.title')} · ${assistantShortcutLabel}`"
+        :aria-label="`${t('assistant.title')} · ${assistantShortcutLabel}`"
+        @click="toggleAssistantFromSidebar"
+      >
+        <img :src="argusIcon" class="sidebar-ai-icon" alt="" />
+        <span class="sidebar-ai-label">{{ t('assistant.title') }}</span>
+        <kbd v-if="!sidebarCollapsed" class="sidebar-ai-kbd">{{ assistantShortcutLabel }}</kbd>
+      </button>
+    </div>
     <div v-if="showSidebarLocale" class="sidebar-locale">
       <LocaleSelect variant="sidebar" :collapsed="sidebarCollapsed" />
     </div>
@@ -238,3 +259,65 @@ function setTheme(value) {
     </div>
   </aside>
 </template>
+
+<style scoped>
+.sidebar-ai {
+  margin: 8px 10px 0;
+  flex-shrink: 0;
+}
+.sidebar-ai-btn {
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--bg-sunken) 58%, transparent);
+  color: var(--fg);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+.sidebar-ai-btn:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-strong));
+  background: var(--accent-soft);
+  color: var(--fg-strong);
+}
+.sidebar-ai-icon {
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  border-radius: 4px;
+  object-fit: contain;
+}
+.sidebar-ai-label {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+.sidebar-ai-kbd {
+  flex: 0 0 auto;
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--card-bg);
+  color: var(--muted-2);
+  font: 600 10px/1.2 var(--mono);
+}
+.sidebar.collapsed .sidebar-ai-btn {
+  justify-content: center;
+  padding: 0;
+}
+.sidebar.collapsed .sidebar-ai-label,
+.sidebar.collapsed .sidebar-ai-kbd {
+  display: none;
+}
+</style>

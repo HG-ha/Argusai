@@ -9,12 +9,13 @@ defineEmits(['update:modelValue'])
 </script>
 
 <template>
-  <div class="list-toolbar">
+  <div class="list-toolbar" role="search">
     <input
       class="list-toolbar-search"
       type="search"
       :value="modelValue"
       :placeholder="placeholder || t('common.search')"
+      :aria-label="placeholder || t('common.search')"
       @input="$emit('update:modelValue', $event.target.value)"
     />
     <div v-if="$slots.filters" class="list-toolbar-filters">

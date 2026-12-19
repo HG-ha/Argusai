@@ -128,7 +128,7 @@ onUnmounted(() => {
       <div class="permission-heading"><strong>{{ t('macosPermissions.currentApp') }}</strong><span class="muted">{{ currentApp.version }}</span></div>
       <p>{{ currentApp.name }} · {{ currentApp.bundle_id }}</p>
       <div class="permission-path-row">
-        <input ref="appPathInput" class="permission-app-path" :value="currentApp.path" :aria-label="t('macosPermissions.appPath')" readonly @click="$event.target.select()" />
+        <input ref="appPathInput" type="text" class="permission-app-path" :value="currentApp.path" :aria-label="t('macosPermissions.appPath')" readonly @click="$event.target.select()" />
         <button type="button" class="ghost tiny" @click="copyAppPath">{{ t('macosPermissions.copyPath') }}</button>
       </div>
       <p class="muted">{{ t('macosPermissions.identityHint') }}</p>
@@ -167,20 +167,19 @@ onUnmounted(() => {
 .permissions-toolbar button { flex-shrink: 0; }
 .permissions-list { list-style: none; padding: 0; margin: 0; }
 .permissions-list > li { padding: 18px 0; border-top: 1px solid var(--border); }
-.permission-heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.permission-heading { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
 .permission-status { font-size: 12px; color: var(--muted); flex-shrink: 0; }
-.permission-status.granted { color: var(--success, #269782); }
+.permission-status.granted { color: var(--ok); }
 .permissions-list p { margin: 8px 0 12px; font-size: 13px; line-height: 1.65; color: var(--muted); }
 .permission-actions { display: flex; gap: 8px; flex-wrap: wrap; }
-.permission-error { color: var(--danger, #d54c4c); }
+.permission-error { color: var(--err); }
 .permission-app { border: 1px solid var(--border); border-radius: 10px; padding: 14px; margin: 0 0 18px; min-width: 0; }
 .permission-app p { margin: 8px 0; font-size: 12px; color: var(--muted); line-height: 1.6; overflow-wrap: anywhere; }
 .permission-path-row { display: flex; align-items: center; gap: 8px; }
-.permission-app-path { flex: 1; min-width: 0; width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--input-bg); color: var(--fg); font-family: var(--font-mono, monospace); font-size: 12px; }
+.permission-app-path { flex: 1; min-width: 0; width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--input-bg); color: var(--fg); font-family: var(--mono); font-size: 12px; }
 .permission-path-row button { flex-shrink: 0; }
 .permission-repair { margin-bottom: 12px; font-size: 13px; line-height: 1.65; }
 .permission-repair summary { cursor: pointer; color: var(--fg); }
 .permission-repair ol { color: var(--muted); margin: 8px 0; padding-left: 24px; }
 .permission-repair li { margin: 5px 0; }
-@media (max-width: 480px) { .permission-heading { flex-wrap: wrap; gap: 4px 12px; } }
 </style>

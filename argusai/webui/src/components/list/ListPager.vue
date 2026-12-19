@@ -56,7 +56,7 @@ function onSize(n) {
 </script>
 
 <template>
-  <div v-if="total > 0" class="list-pager">
+  <nav v-if="total > 0" class="list-pager" :aria-label="t('common.pagination', null, 'Pagination')">
     <span class="list-pager-meta">
       {{ t('common.pagerMeta', { total, page, pageCount }) }}
     </span>
@@ -64,6 +64,7 @@ function onSize(n) {
       class="list-pager-size"
       :model-value="pageSize"
       :options="sizeOptions"
+      :aria-label="t('common.pageSize', null, 'Page size')"
       min-width="104px"
       prefer-up
       @update:model-value="onSize"
@@ -73,23 +74,32 @@ function onSize(n) {
         type="button"
         class="ghost list-pager-btn"
         :disabled="!canPrev"
+        :aria-label="t('common.prevPage')"
         @click="go(-1)"
       >{{ t('common.prevPage') }}</button>
-      <button
-        v-for="(p, idx) in pageButtons"
-        :key="`${p}-${idx}`"
-        type="button"
-        class="ghost list-pager-btn list-pager-num"
-        :class="{ on: p === page, ellipsis: p === '…' }"
-        :disabled="p === '…'"
-        @click="goTo(p)"
-      >{{ p }}</button>
+      <template v-for="(p, idx) in pageButtons" :key="`${p}-${idx}`">
+        <span
+          v-if="p === '…'"
+          class="list-pager-btn list-pager-num ellipsis"
+          aria-hidden="true"
+        >…</span>
+        <button
+          v-else
+          type="button"
+          class="ghost list-pager-btn list-pager-num"
+          :class="{ on: p === page }"
+          :aria-current="p === page ? 'page' : undefined"
+          :aria-label="t('common.pageNumber', { n: p }, `Page ${p}`)"
+          @click="goTo(p)"
+        >{{ p }}</button>
+      </template>
       <button
         type="button"
         class="ghost list-pager-btn"
         :disabled="!canNext"
+        :aria-label="t('common.nextPage')"
         @click="go(1)"
       >{{ t('common.nextPage') }}</button>
     </div>
-  </div>
+  </nav>
 </template>

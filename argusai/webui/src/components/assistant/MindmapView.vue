@@ -225,9 +225,9 @@ defineExpose({ fitToView, resetView, copyAsImage })
   <div ref="rootRef" class="mm-root" :class="{ 'is-overlay': isOverlay }">
     <div class="mm-toolbar">
       <div class="mm-zoom">
-        <button type="button" class="mm-btn" :title="t('assistant.mindmapZoomOut')" @click="zoomStep(-1)">−</button>
+        <button type="button" class="mm-btn" :title="t('assistant.mindmapZoomOut')" :aria-label="t('assistant.mindmapZoomOut')" @click="zoomStep(-1)">−</button>
         <span class="mm-scale" :title="t('assistant.mindmapHint')">{{ scaleLabel }}</span>
-        <button type="button" class="mm-btn" :title="t('assistant.mindmapZoomIn')" @click="zoomStep(1)">+</button>
+        <button type="button" class="mm-btn" :title="t('assistant.mindmapZoomIn')" :aria-label="t('assistant.mindmapZoomIn')" @click="zoomStep(1)">+</button>
         <button type="button" class="mm-btn mm-fit" :title="t('assistant.mindmapFit')" @click="resetView">{{ t('assistant.mindmapFit') }}</button>
       </div>
       <div class="mm-actions">
@@ -370,9 +370,9 @@ defineExpose({ fitToView, resetView, copyAsImage })
   align-items: center;
   gap: 2px;
   padding: 2px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-strong);
   border-radius: 8px;
-  background: color-mix(in srgb, var(--panel-2) 88%, transparent);
+  background: var(--popover-bg);
 }
 .mm-btn {
   min-width: 22px;
@@ -410,8 +410,8 @@ defineExpose({ fitToView, resetView, copyAsImage })
   height: 26px;
   padding: 0;
   border-radius: 7px;
-  border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--panel-2) 88%, transparent);
+  border: 1px solid var(--border-strong);
+  background: var(--popover-bg);
   color: var(--muted);
   cursor: pointer;
 }
@@ -424,8 +424,8 @@ defineExpose({ fitToView, resetView, copyAsImage })
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
 }
 .mm-copy-btn.is-fail {
-  color: var(--danger, #e36b6b);
-  border-color: color-mix(in srgb, #e36b6b 45%, var(--border));
+  color: var(--err);
+  border-color: color-mix(in srgb, var(--err) 45%, var(--border));
 }
 .mm-viewport {
   width: 100%;
@@ -479,10 +479,5 @@ defineExpose({ fitToView, resetView, copyAsImage })
 .mm-node.depth-3 rect,
 .mm-node.depth-4 rect {
   fill: var(--bg-sunken);
-}
-@media (prefers-reduced-motion: reduce) {
-  .mm-world {
-    transition: none;
-  }
 }
 </style>

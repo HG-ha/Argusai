@@ -1,6 +1,7 @@
 <script setup>
 import { computed, inject, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { t } from '../../i18n.js'
+import { isImeKeydown } from '../../ime.js'
 import { state } from '../../state.js'
 import { useConfirm } from '../../composables/useConfirm.js'
 import ListSelect from '../list/ListSelect.vue'
@@ -183,16 +184,39 @@ function jumpToLatest() {
   unseen.value = 0
 }
 
+function isInspectorOverlaid() {
+  const container = rootEl.value?.closest?.('.workbench-card')
+  const w = container?.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 0)
+  return w > 0 && w <= 980
+}
+
+function hasOpenPopup() {
+  const nodes = document.querySelectorAll(
+    '.list-dd-menu--portal, .locale-dd-menu, .pq-help, .proxy-menu, .n-base-select-menu, .n-dropdown-menu, .n-dialog, .n-popconfirm, [aria-modal="true"]',
+  )
+  return [...nodes].some((el) => el.getClientRects?.().length > 0)
+}
+
+function onOverlayEsc(e) {
+  if (e.key !== 'Escape' || isImeKeydown(e) || wb.selectedId.value == null) return
+  if (!isInspectorOverlaid() || hasOpenPopup()) return
+  e.preventDefault()
+  wb.selectedId.value = null
+  nextTick(() => listEl.value?.focus?.())
+}
+
 onMounted(() => {
   measureViewport()
   if (typeof ResizeObserver !== 'undefined' && listEl.value) {
     listResizeObserver = new ResizeObserver(() => measureViewport())
     listResizeObserver.observe(listEl.value)
   }
+  window.addEventListener('keydown', onOverlayEsc)
 })
 onUnmounted(() => {
   if (listResizeObserver) listResizeObserver.disconnect()
   listResizeObserver = null
+  window.removeEventListener('keydown', onOverlayEsc)
 })
 
 watch(() => visibleFlows.value.length, async (n, old) => {
@@ -453,56 +477,57 @@ const gridStyle = computed(() => ({
       </div>
 
       <template v-else>
-        <div class="proxy-table-head" role="row">
-          <span>#</span>
-          <span>{{ t('proxy.colMethod') }}</span>
-          <span>{{ t('proxy.colHost') }}</span>
-          <span>{{ t('proxy.colPath') }}</span>
-          <span>{{ t('proxy.colStatus') }}</span>
-          <span>{{ t('proxy.colKind') }}</span>
-          <span class="num">{{ t('proxy.colSize') }}</span>
-          <span class="num">{{ t('proxy.colDuration') }}</span>
-        </div>
-        <div
-          ref="listEl"
-          class="proxy-rows"
-          role="grid"
-          tabindex="0"
-          :aria-label="t('proxy.tabTraffic')"
-          @keydown="onListKeydown"
-          @scroll.passive="onListScroll"
-        >
-          <div v-if="!visibleFlows.length" class="proxy-filter-empty">
-            <span>{{ t('proxy.noMatchingFlows') }}</span>
-            <button type="button" class="ghost proxy-bar-btn" @click="wb.clearFilters()">{{ t('proxy.clearFilters') }}</button>
+        <div class="proxy-grid" role="grid" :aria-label="t('proxy.tabTraffic')">
+          <div class="proxy-table-head" role="row">
+            <span role="columnheader">#</span>
+            <span role="columnheader">{{ t('proxy.colMethod') }}</span>
+            <span role="columnheader">{{ t('proxy.colHost') }}</span>
+            <span role="columnheader">{{ t('proxy.colPath') }}</span>
+            <span role="columnheader">{{ t('proxy.colStatus') }}</span>
+            <span role="columnheader">{{ t('proxy.colKind') }}</span>
+            <span role="columnheader" class="num">{{ t('proxy.colSize') }}</span>
+            <span role="columnheader" class="num">{{ t('proxy.colDuration') }}</span>
           </div>
-          <div v-if="windowed.padTop" class="proxy-rows-pad" :style="{ height: windowed.padTop + 'px' }" aria-hidden="true"></div>
           <div
-            v-for="flow in windowed.items"
-            :key="flow.id"
-            class="proxy-row"
-            :class="[`is-${statusBucket(flow)}`, { selected: flow.id === wb.selectedId.value }]"
-            :data-flow-id="flow.id"
-            role="row"
-            :aria-selected="flow.id === wb.selectedId.value"
-            @click="select(flow.id)"
+            ref="listEl"
+            class="proxy-rows"
+            role="rowgroup"
+            tabindex="0"
+            @keydown="onListKeydown"
+            @scroll.passive="onListScroll"
           >
-            <span class="mono c-id">{{ flow.id }}</span>
-            <span class="mono c-method">{{ flow.method }}</span>
-            <span class="c-host" :title="flow.host">{{ flow.host }}</span>
-            <span class="mono c-path" :title="flow.url">
-              <span class="c-path-text">{{ flowPath(flow) }}</span>
-              <span v-if="wb.decryptedIds.value.has(flow.id)" class="proxy-dec-mark" :title="t('proxy.decode.rowMark')">
-                <svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path d="M4.5 7V5a3.5 3.5 0 0 1 6.8-1.2M3.5 7h9v6.5h-9z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" /></svg>
+            <div v-if="!visibleFlows.length" class="proxy-filter-empty">
+              <span>{{ t('proxy.noMatchingFlows') }}</span>
+              <button type="button" class="ghost proxy-bar-btn" @click="wb.clearFilters()">{{ t('proxy.clearFilters') }}</button>
+            </div>
+            <div v-if="windowed.padTop" class="proxy-rows-pad" :style="{ height: windowed.padTop + 'px' }" aria-hidden="true"></div>
+            <div
+              v-for="flow in windowed.items"
+              :key="flow.id"
+              class="proxy-row"
+              :class="[`is-${statusBucket(flow)}`, { selected: flow.id === wb.selectedId.value }]"
+              :data-flow-id="flow.id"
+              role="row"
+              :aria-selected="flow.id === wb.selectedId.value"
+              @click="select(flow.id)"
+            >
+              <span role="gridcell" class="mono c-id">{{ flow.id }}</span>
+              <span role="gridcell" class="mono c-method">{{ flow.method }}</span>
+              <span role="gridcell" class="c-host" :title="flow.host">{{ flow.host }}</span>
+              <span role="gridcell" class="mono c-path" :title="flow.url">
+                <span class="c-path-text">{{ flowPath(flow) }}</span>
+                <span v-if="wb.decryptedIds.value.has(flow.id)" class="proxy-dec-mark" :title="t('proxy.decode.rowMark')">
+                  <svg viewBox="0 0 16 16" width="11" height="11" aria-hidden="true"><path d="M4.5 7V5a3.5 3.5 0 0 1 6.8-1.2M3.5 7h9v6.5h-9z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" /></svg>
+                </span>
+                <span v-if="rowFlag(flow)" class="proxy-flag" :class="rowFlag(flow)" :title="t('proxy.flowHasFindings')">⚑</span>
               </span>
-              <span v-if="rowFlag(flow)" class="proxy-flag" :class="rowFlag(flow)" :title="t('proxy.flowHasFindings')">⚑</span>
-            </span>
-            <span class="mono c-status">{{ flow.error ? t('proxy.statusFailed') : flow.status }}</span>
-            <span class="c-kind">{{ kindLabel(flow.resource_kind) }}</span>
-            <span class="mono num">{{ flow.response_size_exact === false ? '≥ ' : '' }}{{ formatSize(flow.response_size) }}</span>
-            <span class="mono num">{{ formatDuration(flow.duration_ms) }}</span>
+              <span role="gridcell" class="mono c-status">{{ flow.error ? t('proxy.statusFailed') : flow.status }}</span>
+              <span role="gridcell" class="c-kind">{{ kindLabel(flow.resource_kind) }}</span>
+              <span role="gridcell" class="mono num">{{ flow.response_size_exact === false ? '≥ ' : '' }}{{ formatSize(flow.response_size) }}</span>
+              <span role="gridcell" class="mono num">{{ formatDuration(flow.duration_ms) }}</span>
+            </div>
+            <div v-if="windowed.padBottom" class="proxy-rows-pad" :style="{ height: windowed.padBottom + 'px' }" aria-hidden="true"></div>
           </div>
-          <div v-if="windowed.padBottom" class="proxy-rows-pad" :style="{ height: windowed.padBottom + 'px' }" aria-hidden="true"></div>
         </div>
         <button v-if="unseen > 0" type="button" class="proxy-new-pill" @click="jumpToLatest">
           {{ t('proxy.newFlows', { n: unseen }) }}
@@ -681,6 +706,9 @@ const gridStyle = computed(() => ({
   color: var(--err);
   font-size: 10px;
 }
+:global(:root[data-theme="light"]) .proxy-rail-failed {
+  color: #9f1239;
+}
 .proxy-rail-empty {
   margin: 0 8px;
   color: var(--muted-2);
@@ -725,6 +753,13 @@ const gridStyle = computed(() => ({
   margin: 4px 0 0 16px;
   color: var(--fg);
   line-height: 1.45;
+}
+.proxy-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 .proxy-table-head,
 .proxy-row {
@@ -1013,7 +1048,7 @@ const gridStyle = computed(() => ({
 .proxy-inspector-placeholder strong { color: var(--fg); font-size: 13px; }
 .proxy-inspector-placeholder p { margin: 0; font-size: 12px; line-height: 1.55; }
 
-@container (max-width: 980px) {
+@container workbench-main (max-width: 980px) {
   .proxy-traffic.has-history { grid-template-columns: var(--rail-w) minmax(0, 1fr) 0 0; }
   .proxy-resize-handle { display: none; }
   .proxy-inspector-slot {

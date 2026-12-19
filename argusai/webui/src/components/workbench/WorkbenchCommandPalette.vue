@@ -226,7 +226,7 @@ function onKeydown(e) {
   overflow: hidden;
   border: 1px solid var(--border-strong);
   border-radius: 14px;
-  background: var(--card-bg);
+  background: var(--popover-bg);
   color: var(--fg);
   box-shadow: var(--shadow-md);
 }
@@ -237,6 +237,10 @@ function onKeydown(e) {
   padding: 12px 14px;
   border-bottom: 1px solid var(--border);
   color: var(--muted);
+}
+.cmd-search:focus-within {
+  border-bottom-color: var(--accent);
+  box-shadow: inset 0 -2px 0 var(--accent);
 }
 .cmd-search input {
   flex: 1 1 auto;
@@ -249,8 +253,10 @@ function onKeydown(e) {
   color: var(--fg-strong);
   font-size: 13.5px;
 }
-.cmd-search input:focus {
+.cmd-search input:focus,
+.cmd-search input:focus-visible {
   border: 0;
+  outline: none;
   box-shadow: none;
 }
 .cmd-esc,
@@ -261,7 +267,7 @@ function onKeydown(e) {
   border-radius: 5px;
   background: var(--panel-2);
   color: var(--muted-2);
-  font: 600 10px/1.3 var(--mono);
+  font: 600 10.5px/1.3 var(--mono);
 }
 .cmd-body {
   flex: 1 1 auto;

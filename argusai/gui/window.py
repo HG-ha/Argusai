@@ -283,9 +283,9 @@ class WindowMixin:
             return {"ok": False, "error": str(e)}
 
     def set_desktop_pet_scale(self, scale: float = 1.0) -> dict[str, Any]:
-        # Retain the bridge method for older clients, but size is now fixed.
-        from .desktop_pet import PET_SCALE
-        value = PET_SCALE
+        from argusai.core.settings import normalise_pet_scale
+
+        value = normalise_pet_scale(scale)
         self.settings_mgr.update(lambda settings: setattr(settings, 'gui_pet_scale', value))
         controller = getattr(self, '_desktop_pet', None)
         animation = getattr(controller, '_native_animation', None)
@@ -294,7 +294,9 @@ class WindowMixin:
             def refresh_size():
                 if not animation.closed:
                     animation._update_size()
+                    animation._last_frame_key = None
                     animation.next_frame = 0
+                    animation._contain()
                     animation._tick()
                     controller.position_chat()
             run_on_winforms_ui(refresh_size)

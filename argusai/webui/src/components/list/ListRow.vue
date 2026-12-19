@@ -13,7 +13,7 @@ const emit = defineEmits(['update:checked', 'open'])
 <template>
   <article
     class="workbench-list-row"
-    :class="{ selected, disabled }"
+    :class="{ selected, disabled, 'not-selectable': !selectable }"
     role="listitem"
     @dblclick="$emit('open')"
   >
@@ -52,6 +52,9 @@ const emit = defineEmits(['update:checked', 'open'])
 .workbench-list-row:hover {
   border-color: var(--border-strong);
 }
+.workbench-list-row.not-selectable {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
 .workbench-list-row.selected {
   border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
   background: color-mix(in srgb, var(--accent) 8%, var(--card-bg));
@@ -73,10 +76,16 @@ const emit = defineEmits(['update:checked', 'open'])
   .workbench-list-row {
     grid-template-columns: 20px minmax(0, 1fr);
   }
+  .workbench-list-row.not-selectable {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .workbench-list-row-actions {
     grid-column: 2;
     justify-content: flex-start;
     flex-wrap: wrap;
+  }
+  .workbench-list-row.not-selectable .workbench-list-row-actions {
+    grid-column: 1;
   }
 }
 </style>

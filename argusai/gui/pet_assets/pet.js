@@ -5,13 +5,13 @@ let current='idle',timer=null,transition=null,visible=true,drag=null,moving=fals
 const labels={en:{idle:'Ready',thinking:'Thinking',working:'Working',wave:'Waiting for you',complete:'Complete',sleep:'Resting',alert:'Needs attention'},zh:{idle:'待命',thinking:'思考中',working:'执行中',wave:'等待你的确认',complete:'已完成',sleep:'休息中',alert:'需要查看'}};
 function api(){return window.pywebview?.api}
 function change(state){if(!allowed.has(state)||state===current)return;clearTimeout(transition);current=state;image.src=(state==='drag'?'drag-start':state)+'.webp';if(state==='drag')transition=setTimeout(()=>{if(current==='drag')image.src='drag.webp'},450);if(state==='release')transition=setTimeout(()=>{if(current==='release'){current='';clearTimeout(timer);poll()}},450)}
-async function poll(){if(!visible||polling)return;polling=true;try{const s=await api().status();change(s.animation||s.state);image.style.transform=s.mirrored?'scaleX(-1)':'none';const zh=String(s.locale).startsWith('zh');label.textContent=s.task||(zh?labels.zh:labels.en)[s.state]||'ArgusAI'}catch(_){/* Main window may be shutting down. */}finally{polling=false;if(visible)timer=setTimeout(poll,750)}}
-window.petVisibility=(value)=>{visible=!!value;clearTimeout(timer);timer=null;if(visible){current='';change('idle');poll()}else{image.src='poster.png'}};
+async function poll(){if(!visible||polling)return;polling=true;try{const s=await api().status();if(s?.native){window.petVisibility(false);return}change(s.animation||s.state);image.style.transform=s.mirrored?'scaleX(-1)':'none';const zh=String(s.locale).startsWith('zh');label.textContent=s.task||(zh?labels.zh:labels.en)[s.state]||'ArgusAI'}catch(_){/* Main window may be shutting down. */}finally{polling=false;if(visible)timer=setTimeout(poll,750)}}
+window.petVisibility=(value)=>{visible=!!value;clearTimeout(timer);clearTimeout(transition);timer=null;transition=null;if(visible){current='';change('idle');poll()}else{image.src='poster.png'}};
 image.onerror=()=>{error.hidden=false;error.textContent='ArgusAI · Animation unavailable'};
 image.onload=()=>{error.hidden=true};
-window.addEventListener('pywebviewready',()=>poll(),{once:true});
-window.addEventListener('beforeunload',()=>{visible=false;clearTimeout(timer)});
-async function flushMove(){if(moving||(!pendingMove[0]&&!pendingMove[1])||!api())return;moving=true;const [x,y]=pendingMove;pendingMove=[0,0];try{await api().move(Math.round(x),Math.round(y))}finally{moving=false;if(pendingMove[0]||pendingMove[1])flushMove()}}
+window.addEventListener('pywebviewready',()=>{if(visible)poll()},{once:true});
+window.addEventListener('beforeunload',()=>{visible=false;clearTimeout(timer);clearTimeout(transition)});
+async function flushMove(){if(moving||!api())return;const mx=Math.trunc(pendingMove[0]),my=Math.trunc(pendingMove[1]);if(!mx&&!my)return;moving=true;pendingMove[0]-=mx;pendingMove[1]-=my;try{await api().move(mx,my)}finally{moving=false;if(Math.trunc(pendingMove[0])||Math.trunc(pendingMove[1]))flushMove()}}
 image.addEventListener('pointerdown',e=>{
  if(e.button!==0||e.ctrlKey||drag||finishingDrag)return;
  drag={id:e.pointerId,x:e.screenX,y:e.screenY,lastX:e.screenX,lastY:e.screenY,moved:false};
@@ -28,6 +28,7 @@ async function finishPointer(e,clicked){
   try{
    while(moving)await new Promise(resolve=>setTimeout(resolve,20));
    await flushMove();
+   pendingMove[0]=0;pendingMove[1]=0;
    await api()?.finish_drag();
   }finally{finishingDrag=false;}
  }else if(clicked){

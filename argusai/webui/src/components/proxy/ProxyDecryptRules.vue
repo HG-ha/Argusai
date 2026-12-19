@@ -127,7 +127,7 @@ onMounted(load)
               type="checkbox"
               :checked="rule.enabled"
               :disabled="busyId === rule.id"
-              :aria-label="rule.enabled ? t('proxy.decrypt.disable') : t('proxy.decrypt.enable')"
+              :aria-label="`${rule.enabled ? t('proxy.decrypt.disable') : t('proxy.decrypt.enable')}: ${rule.name}`"
               @change="toggle(rule)"
             />
           </label>
@@ -209,7 +209,14 @@ onMounted(load)
   border-radius: 10px;
   background: var(--bg-sunken);
 }
-.dr-rule.off { opacity: 0.6; }
+.dr-rule.off {
+  border-style: dashed;
+  background: var(--card-bg);
+}
+.dr-rule.off .dr-rule-line strong,
+.dr-rule.off .dr-rule-match {
+  color: var(--muted);
+}
 .dr-rule.broken { border-color: color-mix(in srgb, var(--err) 45%, var(--border)); }
 .dr-switch { padding-top: 2px; cursor: pointer; }
 .dr-rule-main {

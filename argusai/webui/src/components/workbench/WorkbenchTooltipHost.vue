@@ -19,15 +19,45 @@ function triggerFrom(node) {
     : null
 }
 
+function hasAccessibleName(el) {
+  if (el.getAttribute('aria-label')?.trim() || el.getAttribute('aria-labelledby')?.trim()) return true
+  return Boolean(el.textContent?.trim())
+}
+
 function claimTooltipText(trigger) {
   if (trigger.hasAttribute('title')) {
     const raw = trigger.getAttribute('title') || ''
     const normalized = raw.trim()
-    if (normalized) trigger.dataset.workbenchTooltip = normalized
-    else delete trigger.dataset.workbenchTooltip
+    trigger.dataset.workbenchTooltipOrigTitle = raw
+    if (normalized) {
+      trigger.dataset.workbenchTooltip = normalized
+      if (!hasAccessibleName(trigger)) {
+        trigger.dataset.workbenchTooltipAria = '1'
+        trigger.setAttribute('aria-label', normalized)
+      }
+    } else {
+      delete trigger.dataset.workbenchTooltip
+    }
     trigger.removeAttribute('title')
   }
   return String(trigger.dataset.workbenchTooltip || '').trim()
+}
+
+function releaseTrigger(trigger, { restoreTitle = true } = {}) {
+  if (!trigger) return
+  if (previousDescribedBy == null) trigger.removeAttribute('aria-describedby')
+  else trigger.setAttribute('aria-describedby', previousDescribedBy)
+  previousDescribedBy = null
+  if (restoreTitle) {
+    if (trigger.dataset.workbenchTooltipAria === '1') {
+      trigger.removeAttribute('aria-label')
+      delete trigger.dataset.workbenchTooltipAria
+    }
+    if (trigger.dataset.workbenchTooltipOrigTitle !== undefined && !trigger.hasAttribute('title')) {
+      trigger.setAttribute('title', trigger.dataset.workbenchTooltipOrigTitle)
+    }
+    delete trigger.dataset.workbenchTooltipOrigTitle
+  }
 }
 
 function isTriggerOccluded(trigger) {
@@ -47,16 +77,9 @@ function clearShowTimer() {
   showTimer = null
 }
 
-function restoreDescription() {
-  if (!activeTrigger) return
-  if (previousDescribedBy == null) activeTrigger.removeAttribute('aria-describedby')
-  else activeTrigger.setAttribute('aria-describedby', previousDescribedBy)
-  previousDescribedBy = null
-}
-
-function hideTooltip() {
+function hideTooltip({ restoreTitle = true } = {}) {
   clearShowTimer()
-  restoreDescription()
+  releaseTrigger(activeTrigger, { restoreTitle })
   activeTrigger = null
   visible.value = false
 }
@@ -70,7 +93,7 @@ function updatePosition() {
   const tooltipRect = tooltipEl.value.getBoundingClientRect()
   const gap = 9
   const viewportPadding = 8
-  const titlebarInset = document.body.classList.contains('app-has-titlebar') ? 36 : 0
+  const titlebarInset = parseFloat(getComputedStyle(document.body).getPropertyValue('--titlebar-h')) || 0
   const minTop = titlebarInset + viewportPadding
   const fitsAbove = triggerRect.top >= tooltipRect.height + gap + minTop
   placement.value = fitsAbove ? 'top' : 'bottom'
@@ -95,7 +118,7 @@ function showTooltip(trigger, { immediate = false } = {}) {
     return
   }
   if (activeTrigger !== trigger) {
-    restoreDescription()
+    releaseTrigger(activeTrigger)
     activeTrigger = trigger
     previousDescribedBy = trigger.getAttribute('aria-describedby')
     trigger.setAttribute(
@@ -158,7 +181,7 @@ function onFocusOut(event) {
 
 function onPointerDown() {
   lastPointerDownAt = performance.now()
-  hideTooltip()
+  hideTooltip({ restoreTitle: false })
 }
 
 function onKeydown(event) {
@@ -210,24 +233,19 @@ onUnmounted(() => {
 <style scoped>
 .workbench-tooltip {
   position: fixed;
-  z-index: 12000;
+  z-index: var(--z-tooltip);
   width: max-content;
   max-width: min(320px, calc(100vw - 16px));
   padding: 6px 9px;
   border: 1px solid var(--border-strong);
   border-radius: 7px;
-  background: color-mix(in srgb, var(--panel-2) 86%, var(--fg) 6%);
+  background: var(--popover-bg);
   color: var(--fg-strong);
   font: 500 11px/1.45 var(--ui);
   letter-spacing: .01em;
   overflow-wrap: anywhere;
   pointer-events: none;
   white-space: pre-line;
-  box-shadow: var(--shadow-sm);
-}
-
-:global(:root[data-theme="light"]) .workbench-tooltip {
-  background: var(--card-bg);
   box-shadow: var(--shadow-sm);
 }
 

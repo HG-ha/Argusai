@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api } from '../api.js'
 import { t } from '../i18n.js'
+import { isImeKeydown } from '../ime.js'
 import { showToast } from '../state.js'
 import { useLiveChannel } from '../composables/useLiveChannel.js'
 import { useTargetMap } from '../composables/useTargetMap.js'
@@ -23,6 +24,10 @@ const autoSync = ref(true)
 const pendingChanges = ref(0)
 const liveTicker = ref(null)
 const neuralRef = ref(null)
+const modalEl = ref(null)
+const closeBtnEl = ref(null)
+
+let previousFocus = null
 
 let reqSeq = 0
 let tickerTimer = null
@@ -199,9 +204,24 @@ watch(
       }
       loadMap({ silent: false })
       startFallbackPoll()
+      if (!prev || !prev[0]) {
+        previousFocus = typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null
+        nextTick(() => closeBtnEl.value?.focus?.())
+      }
     } else {
       stopFallbackPoll()
       clearTickerTimer()
+      if (prev && prev[0]) {
+        const returnTarget = previousFocus
+        previousFocus = null
+        nextTick(() => {
+          if (returnTarget?.isConnected && typeof returnTarget.focus === 'function') {
+            returnTarget.focus()
+          }
+        })
+      }
     }
   },
   { immediate: true },
@@ -356,8 +376,43 @@ function handleAskNode({ node, relationsText }) {
   closeTargetMap()
 }
 
+function trapModalFocus(e) {
+  if (e.key !== 'Tab' || !modalEl.value) return
+  const selector = 'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])'
+  const focusable = Array.from(modalEl.value.querySelectorAll(selector)).filter((el) => el.getClientRects().length > 0)
+  if (!focusable.length) {
+    e.preventDefault()
+    modalEl.value.focus()
+    return
+  }
+  const first = focusable[0]
+  const last = focusable[focusable.length - 1]
+  const active = document.activeElement
+  if (!modalEl.value.contains(active)) {
+    e.preventDefault()
+    ;(e.shiftKey ? last : first).focus()
+  } else if (e.shiftKey && active === first) {
+    e.preventDefault()
+    last.focus()
+  } else if (!e.shiftKey && active === last) {
+    e.preventDefault()
+    first.focus()
+  }
+}
+
 function onKeydown(e) {
-  if (state.open && e.key === 'Escape') {
+  if (!state.open || isImeKeydown(e)) return
+  if (e.key === 'Tab') {
+    trapModalFocus(e)
+    return
+  }
+  if (e.key === 'Escape') {
+    if (
+      e.defaultPrevented
+      || document.querySelector('.media-preview-overlay, .sb-explain-popover, .sb-ctx-menu, .workbench-overlay, .n-dialog, .n-modal, .n-popconfirm, .n-base-select-menu, .n-dropdown-menu, .locale-dd-menu, .list-dd-menu--portal')
+    ) {
+      return
+    }
     e.stopPropagation()
     closeTargetMap()
   }
@@ -381,7 +436,7 @@ onUnmounted(() => {
       :aria-label="t('targetMap.title')"
       @click.self="closeTargetMap"
     >
-      <div class="tm-modal">
+      <div ref="modalEl" class="tm-modal" tabindex="-1">
         <header class="tm-head">
           <div class="tm-head-top">
             <div class="tm-title-group">
@@ -393,6 +448,7 @@ onUnmounted(() => {
                   type="button"
                   class="tm-sync-pill"
                   :class="{ live: autoSync, paused: !autoSync, syncing }"
+                  :aria-pressed="autoSync"
                   :title="autoSync ? t('targetMap.pauseSyncHint') : t('targetMap.resumeSyncHint')"
                   @click="toggleAutoSync"
                 >
@@ -420,6 +476,7 @@ onUnmounted(() => {
                 class="tm-case-select"
                 :value="mapData?.case_id || ''"
                 :title="t('targetMap.switchCase')"
+                :aria-label="t('targetMap.switchCase')"
                 @change="selectCase($event.target.value)"
               >
                 <option v-if="!mapData?.case_id" value="">{{ t('targetMap.switchCase') }}</option>
@@ -428,6 +485,7 @@ onUnmounted(() => {
                 </option>
               </select>
               <button
+                ref="closeBtnEl"
                 type="button"
                 class="tm-close"
                 :title="t('common.close')"
@@ -442,7 +500,7 @@ onUnmounted(() => {
           </div>
 
           <div class="tm-toolbar">
-            <div class="tm-tabs" role="tablist">
+            <div class="tm-tabs" role="tablist" :aria-label="t('targetMap.title')">
               <button
                 type="button"
                 role="tab"
@@ -497,6 +555,7 @@ onUnmounted(() => {
               type="button"
               class="tm-chip"
               :class="[`tone-${chip.tone}`, { active: statusFilter === chip.key }]"
+              :aria-pressed="statusFilter === chip.key"
               @click="statusFilter = statusFilter === chip.key ? '' : chip.key"
             >
               <span>{{ chip.label }}</span>
@@ -521,7 +580,7 @@ onUnmounted(() => {
 
           <div v-else-if="error && !mapData" class="tm-empty error">
             <strong>{{ t('targetMap.loadFailed') }}</strong>
-            <p>{{ error }}</p>
+            <p v-if="error !== t('targetMap.loadFailed')">{{ error }}</p>
             <button type="button" class="ghost sm" @click="loadMap({ silent: false })">{{ t('common.retry') }}</button>
           </div>
 
@@ -587,12 +646,11 @@ onUnmounted(() => {
                   <h4>{{ t('targetMap.nodesHeading', { n: filteredNodes.length }) }}</h4>
                 </header>
                 <div class="tm-scroll">
-                  <div
+                  <article
                     v-for="node in filteredNodes"
                     :key="node.id"
                     class="tm-node-card"
                     :class="{ selected: selectedNodeId === node.id }"
-                    @click="selectedNodeId = selectedNodeId === node.id ? '' : node.id"
                   >
                     <div class="tm-node-top">
                       <span class="tm-kind-tag">{{ kindLabel(node.kind) }}</span>
@@ -604,22 +662,29 @@ onUnmounted(() => {
                           type="button"
                           class="tm-locate-btn"
                           :title="t('targetMap.locateInGraph')"
-                          @click.stop="locateInNeuralGraph(node.id)"
+                          @click="locateInNeuralGraph(node.id)"
                         >{{ t('targetMap.locateInGraphShort') }}</button>
                       </div>
                     </div>
-                    <strong class="tm-node-label">{{ node.label || node.id }}</strong>
-                    <span v-if="node.value && node.value !== node.label" class="tm-node-val mono">{{ node.value }}</span>
-                    <p v-if="node.summary" class="tm-node-summary">{{ node.summary }}</p>
-                    <div
-                      v-if="(node.evidence_refs?.length || node.artifact_refs?.length || node.finding_refs?.length)"
-                      class="tm-node-refs"
+                    <button
+                      type="button"
+                      class="tm-node-select-btn"
+                      :aria-pressed="selectedNodeId === node.id"
+                      @click="selectedNodeId = selectedNodeId === node.id ? '' : node.id"
                     >
-                      <span v-for="r in (node.finding_refs || []).slice(0, 3)" :key="`f-${r}`" class="mono">finding:{{ r }}</span>
-                      <span v-for="r in (node.evidence_refs || []).slice(0, 3)" :key="`e-${r}`" class="mono">{{ r }}</span>
-                      <span v-for="r in (node.artifact_refs || []).slice(0, 3)" :key="`a-${r}`" class="mono">{{ r }}</span>
-                    </div>
-                  </div>
+                      <strong class="tm-node-label">{{ node.label || node.id }}</strong>
+                      <span v-if="node.value && node.value !== node.label" class="tm-node-val mono">{{ node.value }}</span>
+                      <p v-if="node.summary" class="tm-node-summary">{{ node.summary }}</p>
+                      <div
+                        v-if="(node.evidence_refs?.length || node.artifact_refs?.length || node.finding_refs?.length)"
+                        class="tm-node-refs"
+                      >
+                        <span v-for="r in (node.finding_refs || []).slice(0, 3)" :key="`f-${r}`" class="mono">finding:{{ r }}</span>
+                        <span v-for="r in (node.evidence_refs || []).slice(0, 3)" :key="`e-${r}`" class="mono">{{ r }}</span>
+                        <span v-for="r in (node.artifact_refs || []).slice(0, 3)" :key="`a-${r}`" class="mono">{{ r }}</span>
+                      </div>
+                    </button>
+                  </article>
                 </div>
               </section>
 
@@ -661,7 +726,7 @@ onUnmounted(() => {
 .tm-overlay {
   position: fixed;
   inset: var(--titlebar-h, 0px) 0 0 0;
-  z-index: 4200;
+  z-index: var(--z-target-map);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -671,7 +736,8 @@ onUnmounted(() => {
 }
 .tm-modal {
   width: min(1260px, 95vw);
-  height: min(860px, 90vh);
+  height: min(860px, 100%);
+  max-height: 100%;
   display: flex;
   flex-direction: column;
   border-radius: 14px;
@@ -684,15 +750,15 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   border-bottom: 1px solid var(--border);
-  background: var(--chrome, var(--panel));
+  background: var(--card-bg);
   flex: none;
 }
 .tm-head-top {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  flex-wrap: nowrap;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 10px 16px;
   padding: 12px 18px 10px;
 }
 .tm-title-group {
@@ -752,13 +818,13 @@ onUnmounted(() => {
   cursor: pointer;
 }
 .tm-sync-pill.live {
-  color: #34d399;
-  border-color: rgba(52, 211, 153, 0.34);
-  background: rgba(52, 211, 153, 0.09);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 36%, transparent);
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
 }
 .tm-sync-pill.paused {
-  color: var(--warn, #f59e0b);
-  border-color: rgba(245, 158, 11, 0.34);
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 36%, transparent);
 }
 .tm-sync-dot {
   width: 6px;
@@ -775,6 +841,12 @@ onUnmounted(() => {
 @keyframes tmSyncPulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.8); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tm-sync-pill.live .tm-sync-dot,
+  .tm-sync-pill.syncing .tm-sync-dot {
+    animation: none;
+  }
 }
 .tm-pending-pill {
   padding: 1px 9px;
@@ -816,7 +888,7 @@ onUnmounted(() => {
   flex-wrap: wrap;
   padding: 7px 18px;
   border-top: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
-  background: color-mix(in srgb, var(--panel) 84%, var(--chrome, var(--panel)));
+  background: var(--popover-bg);
 }
 .tm-toolbar-actions {
   display: flex;
@@ -876,7 +948,7 @@ onUnmounted(() => {
   width: auto;
   height: 28px;
   max-width: 210px;
-  padding: 0 8px;
+  padding: 0 30px 0 8px;
   border-radius: 7px;
   border: 1px solid var(--border);
   background: var(--panel-2);
@@ -1101,11 +1173,29 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  cursor: pointer;
 }
 .tm-node-card:hover,
 .tm-node-card.selected {
   border-color: var(--accent);
+}
+.tm-node-select-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tm-node-select-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .tm-node-top {
   display: flex;
@@ -1147,10 +1237,11 @@ onUnmounted(() => {
   background: var(--panel-2);
   color: var(--muted);
 }
-.tm-status-badge.st-confirmed { color: var(--danger, #ef4444); background: rgba(239, 68, 68, 0.12); }
-.tm-status-badge.st-suspect { color: var(--warning, #f59e0b); background: rgba(245, 158, 11, 0.14); }
-.tm-status-badge.st-probing { color: var(--accent, #3b82f6); background: rgba(59, 130, 246, 0.14); }
-.tm-status-badge.st-clean { color: var(--success, #22c55e); background: rgba(34, 197, 94, 0.12); }
+.tm-status-badge.st-confirmed { color: var(--err); background: color-mix(in srgb, var(--err) 14%, transparent); }
+.tm-status-badge.st-suspect { color: var(--warn); background: color-mix(in srgb, var(--warn) 16%, transparent); }
+.tm-status-badge.st-probing { color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.tm-status-badge.st-clean { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
+:global(:root[data-theme="light"]) .tm-status-badge.st-clean { color: #065f46; background: color-mix(in srgb, var(--ok) 12%, #ffffff); }
 .tm-node-label {
   font-size: 12.5px;
   color: var(--fg-strong);
@@ -1225,5 +1316,31 @@ onUnmounted(() => {
   text-align: center;
   font-size: 12px;
   color: var(--muted);
+}
+@media (max-width: 760px) {
+  .tm-overlay {
+    padding: 8px;
+  }
+  .tm-head-top {
+    padding: 10px 12px 8px;
+  }
+  .tm-head-right {
+    flex-wrap: wrap;
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .tm-toolbar {
+    padding: 7px 12px;
+  }
+  .tm-filter-bar {
+    padding: 7px 12px;
+  }
+  .tm-graph-view {
+    padding: 10px 12px 12px;
+  }
+  .tm-split {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  }
 }
 </style>
