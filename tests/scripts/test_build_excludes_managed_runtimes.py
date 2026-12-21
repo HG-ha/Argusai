@@ -466,6 +466,9 @@ def test_skipped_frontend_requires_existing_dist(monkeypatch, tmp_path):
 
 
 def test_macos_signing_and_notarization_commands(monkeypatch, tmp_path):
+    import json
+    import subprocess
+
     args = options(
         monkeypatch, "Darwin",
         "--sign-identity", "Developer ID Application: Example",
@@ -473,16 +476,103 @@ def test_macos_signing_and_notarization_commands(monkeypatch, tmp_path):
         "--notary-keychain", "/tmp/ci-signing.keychain-db",
     )
     calls = []
+    captured = []
     monkeypatch.setattr(build, "run", lambda command, **kwargs: calls.append([str(x) for x in command]))
+    monkeypatch.setattr(build.time, "sleep", lambda _s: None)
+
+    def fake_capture(command, **kwargs):
+        cmd = [str(x) for x in command]
+        captured.append(cmd)
+        if cmd[:3] == ["xcrun", "notarytool", "submit"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": "sub-1", "status": "In Progress"}), "")
+        if cmd[:3] == ["xcrun", "notarytool", "info"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": "sub-1", "status": "Accepted"}), "")
+        raise AssertionError(f"Unexpected capture command: {cmd}")
+
+    monkeypatch.setattr(build, "run_capture", fake_capture)
     app = tmp_path / "ArgusAI.app"
     build.sign(app, args)
-    build.notarize(app, args)
+    build.notarize(app, args, poll_interval=0)
     assert "--options" in calls[0] and "runtime" in calls[0]
     assert "--entitlements" in calls[0]
-    submit = next(command for command in calls if command[:3] == ["xcrun", "notarytool", "submit"])
-    assert "test-profile" in submit
+    submit = next(command for command in captured if command[:3] == ["xcrun", "notarytool", "submit"])
+    assert "test-profile" in submit and "--output-format" in submit and "--wait" not in submit
     assert "--keychain" in submit and "/tmp/ci-signing.keychain-db" in submit
+    info = next(command for command in captured if command[:3] == ["xcrun", "notarytool", "info"])
+    assert "sub-1" in info
     assert calls[-1] == ["xcrun", "stapler", "staple", str(app)]
+
+
+def test_notarize_retries_transient_poll_error_without_resubmitting(monkeypatch, tmp_path):
+    import json
+    import subprocess
+
+    args = options(
+        monkeypatch, "Darwin",
+        "--sign-identity", "Developer ID Application: Example",
+        "--notarize", "--notary-profile", "test-profile",
+        "--notary-keychain", "/tmp/ci-signing.keychain-db",
+    )
+    calls = []
+    submits = 0
+    infos = 0
+    monkeypatch.setattr(build, "run", lambda command, **kwargs: calls.append([str(x) for x in command]))
+    monkeypatch.setattr(build.time, "sleep", lambda _s: None)
+
+    def fake_capture(command, **kwargs):
+        nonlocal submits, infos
+        cmd = [str(x) for x in command]
+        if cmd[:3] == ["xcrun", "notarytool", "submit"]:
+            submits += 1
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": "sub-2", "status": "In Progress"}), "")
+        if cmd[:3] == ["xcrun", "notarytool", "info"]:
+            infos += 1
+            if infos == 1:
+                return subprocess.CompletedProcess(
+                    cmd, 1, "",
+                    'Error: HTTPError(statusCode: nil, error: Error Domain=NSURLErrorDomain Code=-1009 "The Internet connection appears to be offline.")',
+                )
+            if infos == 2:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": "sub-2", "status": "In Progress"}), "")
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": "sub-2", "status": "Accepted"}), "")
+        raise AssertionError(f"Unexpected capture command: {cmd}")
+
+    monkeypatch.setattr(build, "run_capture", fake_capture)
+    app = tmp_path / "ArgusAI.app"
+    build.notarize(app, args, poll_interval=0)
+    assert submits == 1
+    assert infos == 3
+    assert calls[-1] == ["xcrun", "stapler", "staple", str(app)]
+
+
+def test_notarize_fetches_log_on_invalid_submission(monkeypatch, tmp_path):
+    import json
+    import subprocess
+
+    args = options(
+        monkeypatch, "Darwin",
+        "--sign-identity", "Developer ID Application: Example",
+        "--notarize", "--notary-profile", "test-profile",
+    )
+    monkeypatch.setattr(build, "run", lambda command, **kwargs: None)
+    monkeypatch.setattr(build.time, "sleep", lambda _s: None)
+    logged = []
+
+    def fake_capture(command, **kwargs):
+        cmd = [str(x) for x in command]
+        if cmd[:3] == ["xcrun", "notarytool", "submit"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": "sub-bad", "status": "In Progress"}), "")
+        if cmd[:3] == ["xcrun", "notarytool", "info"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": "sub-bad", "status": "Invalid"}), "")
+        if cmd[:3] == ["xcrun", "notarytool", "log"]:
+            logged.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, '{"issues":[{"message":"unsigned dylib"}]}', "")
+        raise AssertionError(f"Unexpected capture command: {cmd}")
+
+    monkeypatch.setattr(build, "run_capture", fake_capture)
+    with pytest.raises(RuntimeError, match="unsigned dylib"):
+        build.notarize(tmp_path / "ArgusAI.app", args, poll_interval=0)
+    assert logged and "sub-bad" in logged[0]
 
 
 def test_macos_app_copies_vendor_before_signing(monkeypatch, tmp_path):

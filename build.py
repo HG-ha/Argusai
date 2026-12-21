@@ -21,6 +21,8 @@ import tarfile
 import tempfile
 import zipfile
 import hashlib
+import json
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -515,17 +517,179 @@ def configure_macos_permissions(bundle: Path) -> None:
         plistlib.dump(info, stream)
 
 
-def notarize(path: Path, args: argparse.Namespace) -> None:
+def run_capture(
+    args: list[str | Path],
+    *,
+    cwd: Path = ROOT,
+    timeout: float | None = None,
+) -> subprocess.CompletedProcess[str]:
+    command = [str(part) for part in args]
+    print("+ " + shlex.join(command), flush=True)
+    try:
+        return subprocess.run(command, cwd=cwd, text=True, capture_output=True, check=False, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode() if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode() if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        return subprocess.CompletedProcess(command, 124, out, f"{err}\nCommand timed out after {timeout}s".strip())
+
+
+_NOTARY_TRANSIENT_MARKERS = (
+    "nsurlerrordomain code=-1009",
+    "nsurlerrordomain code=-1001",
+    "nsurlerrordomain code=-1004",
+    "nsurlerrordomain code=-1005",
+    "nsurlerrordomain code=-1200",
+    "appears to be offline",
+    "no network route",
+    "timed out",
+    "connection reset",
+    "connection lost",
+    "could not resolve host",
+    "temporarily unavailable",
+    "service unavailable",
+    "bad gateway",
+    "gateway timeout",
+    "statuscode: 500",
+    "statuscode: 502",
+    "statuscode: 503",
+    "statuscode: 504",
+    "statuscode: 429",
+    "statuscode: nil",
+)
+
+
+def _is_transient_notary_error(text: str) -> bool:
+    lowered = text.lower()
+    return any(marker in lowered for marker in _NOTARY_TRANSIENT_MARKERS)
+
+
+def _notary_auth_args(args: argparse.Namespace) -> list[str]:
+    auth = ["--keychain-profile", args.notary_profile]
+    if args.notary_keychain:
+        auth += ["--keychain", args.notary_keychain]
+    return auth
+
+
+def _parse_notary_json(output: str) -> dict[str, object]:
+    raw = (output or "").strip()
+    if not raw:
+        return {}
+    data = json.loads(raw)
+    return data if isinstance(data, dict) else {}
+
+
+def notarize(
+    path: Path,
+    args: argparse.Namespace,
+    *,
+    poll_interval: float = 20.0,
+    timeout_seconds: float = 3600.0,
+    max_submit_attempts: int = 3,
+    max_poll_errors: int = 12,
+    max_staple_attempts: int = 3,
+) -> None:
+    auth = _notary_auth_args(args)
+    submission_id = ""
+    status = ""
     with tempfile.TemporaryDirectory(prefix="argusai-notary-") as temporary:
         archive = path
         if path.suffix != ".dmg":
             archive = Path(temporary) / "app.zip"
             run(["ditto", "-c", "-k", "--keepParent", path, archive])
-        command = ["xcrun", "notarytool", "submit", archive, "--wait", "--keychain-profile", args.notary_profile]
-        if args.notary_keychain:
-            command += ["--keychain", args.notary_keychain]
-        run(command)
-    run(["xcrun", "stapler", "staple", path])
+        submit_cmd = ["xcrun", "notarytool", "submit", archive, "--output-format", "json", *auth]
+        for attempt in range(1, max_submit_attempts + 1):
+            proc = run_capture(submit_cmd, timeout=1200.0)
+            combined = f"{proc.stdout}\n{proc.stderr}".strip()
+            if proc.returncode == 0:
+                try:
+                    payload = _parse_notary_json(proc.stdout)
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(f"Failed to parse notarytool submit JSON: {combined}") from exc
+                submission_id = str(payload.get("id") or "").strip()
+                status = str(payload.get("status") or "").strip()
+                if not submission_id:
+                    raise RuntimeError(f"notarytool submit returned no submission id: {combined}")
+                print(f"Notarization submitted: id={submission_id} status={status or 'In Progress'}", flush=True)
+                break
+            if attempt < max_submit_attempts and _is_transient_notary_error(combined):
+                delay = min(60.0, 15.0 * attempt)
+                print(
+                    f"Transient notarytool submit error (attempt {attempt}/{max_submit_attempts}), "
+                    f"retrying in {delay:.0f}s:\n{combined}",
+                    flush=True,
+                )
+                time.sleep(delay)
+                continue
+            raise RuntimeError(f"notarytool submit failed (exit {proc.returncode}):\n{combined}")
+
+    if status != "Accepted":
+        deadline = time.monotonic() + timeout_seconds
+        consecutive_errors = 0
+        polls = 0
+        last_status = status
+        info_cmd = ["xcrun", "notarytool", "info", submission_id, "--output-format", "json", *auth]
+        while True:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Notarization timed out after {timeout_seconds:.0f}s "
+                    f"for submission {submission_id} (last status: {last_status or 'unknown'})"
+                )
+            time.sleep(poll_interval)
+            polls += 1
+            proc = run_capture(info_cmd, timeout=120.0)
+            combined = f"{proc.stdout}\n{proc.stderr}".strip()
+            if proc.returncode != 0:
+                if _is_transient_notary_error(combined) and consecutive_errors < max_poll_errors:
+                    consecutive_errors += 1
+                    delay = min(60.0, 15.0 * consecutive_errors)
+                    print(
+                        f"Transient notarytool info error for {submission_id} "
+                        f"({consecutive_errors}/{max_poll_errors}), retrying in {delay:.0f}s:\n{combined}",
+                        flush=True,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise RuntimeError(
+                    f"notarytool info failed for {submission_id} (exit {proc.returncode}):\n{combined}"
+                )
+            try:
+                payload = _parse_notary_json(proc.stdout)
+            except json.JSONDecodeError as exc:
+                if consecutive_errors < max_poll_errors:
+                    consecutive_errors += 1
+                    delay = min(60.0, 15.0 * consecutive_errors)
+                    print(
+                        f"Unparseable notarytool info output for {submission_id} "
+                        f"({consecutive_errors}/{max_poll_errors}), retrying in {delay:.0f}s:\n{combined}",
+                        flush=True,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise RuntimeError(f"Failed to parse notarytool info JSON for {submission_id}: {combined}") from exc
+            consecutive_errors = 0
+            status = str(payload.get("status") or "").strip()
+            if status != last_status or polls % 5 == 0:
+                print(f"Notarization status ({submission_id}): {status or 'unknown'}", flush=True)
+                last_status = status
+            if status == "Accepted":
+                break
+            if status and status != "In Progress":
+                log_proc = run_capture(["xcrun", "notarytool", "log", submission_id, *auth], timeout=120.0)
+                log_text = f"{log_proc.stdout}\n{log_proc.stderr}".strip()
+                raise RuntimeError(
+                    f"Notarization {submission_id} ended with status {status}:\n{log_text or combined}"
+                )
+
+    for attempt in range(1, max_staple_attempts + 1):
+        try:
+            run(["xcrun", "stapler", "staple", path])
+            break
+        except subprocess.CalledProcessError:
+            if attempt >= max_staple_attempts:
+                raise
+            delay = min(60.0, 15.0 * attempt)
+            print(f"stapler failed (attempt {attempt}/{max_staple_attempts}), retrying in {delay:.0f}s...", flush=True)
+            time.sleep(delay)
 
 
 def nsis(payload: Path, args: argparse.Namespace) -> Path:
