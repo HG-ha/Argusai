@@ -10,7 +10,7 @@ trigger-keywords:
 
 ## Audit Workflow
 
-Use `case-evidence-workflow` for any non-trivial audit. Todos track progress; cases store durable evidence.
+Use `case-evidence-workflow` for any non-trivial audit. Cases store durable evidence; `target_map_get` / `target_map_upsert` maintain the live asset-and-relation graph so coverage survives compaction; todos are optional.
 
 ### Phase 0: Source Available
 If the user provides a local repository or asks for white-box/source-code audit, first use `repository-audit`.
@@ -22,10 +22,10 @@ If the user provides a local repository or asks for white-box/source-code audit,
 5. When a deployed URL or traffic exists, map code routes/handlers to `api_inventory_build`, `business_surface_extract`, `web_request_*`, browser, proxy, or scan checks.
 
 ### Phase 1: Reconnaissance
-1. Create or select a case with `case_create(target_type='url', domain='web')`.
+1. Create or select a case with `case_create(target_type='url', domain='web')` and check `target_map_get` when resuming an existing target.
 2. Run `create_scan` with checks: `recon, headers, tls, secrets`.
 3. Review with `get_task_detail` and `get_task_findings`.
-4. Save important scan summaries or raw snippets with `artifact_add`; do not paste large output into chat.
+4. Save important scan summaries or raw snippets with `artifact_add`; record discovered hosts, endpoints, and relations with `target_map_upsert`. Do not paste large output into chat.
 5. Actively collect business evidence with the available tools: `browser_trace` / proxy or HAR traffic / `js_api_extract` / `api_inventory_build`. Prefer authenticated and role-specific traffic when authorized.
 6. Call `business_surface_extract` only to structure candidate signals and evidence gaps. The tool output is not a final classification.
 7. Organize your own layered coverage across generic baseline, evidence-backed business-specific tests, and system/network tests (optionally recording them with `set_todos` / `add_todos` when structured tracking helps). Include evidence ids, URLs, artifact refs, or blocked reasons.
@@ -54,14 +54,13 @@ If the user provides a local repository or asks for white-box/source-code audit,
 6. Attach decisive requests/responses/traces to the case as artifacts.
 
 ### Phase 4: Verification
-1. For each lead, follow `recommended_tools` and `next_actions` from the finding.
-2. Attach the raw proof material as artifacts.
-3. Attach conclusions with `evidence_add`.
-4. `rescan_task` to re-run after fixes.
-5. Compare severity counts before/after.
-6. Check for regressions.
+1. For each lead, follow `recommended_tools` and `next_actions` from the finding (use `findings-review` for triage and SPA-fallback / false-positive checks).
+2. Attach raw proof material (positive + negative controls) as artifacts.
+3. Attach conclusions with `evidence_add` and update node status via `target_map_upsert` (`confirmed` / `suspect` / `clean`).
+4. For independent parallel branches (or local coding Agents like Codex / Claude Code), consult `multi-agent-orchestration`.
+5. `rescan_task` to re-run after fixes, compare severity counts before/after, and check for regressions.
 
 ### Phase 5: Reporting
-- `analyze_findings` for final review.
-- Use `case_get` and `case_events` to recover the evidence chain.
+- `analyze_findings` and `findings-review` for final triage and deduplication.
+- Use `case_get`, `case_events`, and `target_map_get` to recover the complete evidence chain and untested gaps.
 - Reports: HTML (interactive, filterable), Markdown (issue trackers), JSON.

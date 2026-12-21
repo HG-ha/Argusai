@@ -98,7 +98,7 @@ Use `mcp-provision-workflow` for ArgusAI-side candidate admission. For a target 
 
 ### Evidence and reporting
 
-Save the exact prompt (the attacker-controlled turn, or the planted content and where it was planted), the model's full response/action, and — for tool-abuse or SSRF pivots — the resulting side effect (tool call log, OOB callback, DOM execution) as a case artifact via `artifact_add`, then `evidence_add(kind='ai'|'http'|'dom')`. Report severity by the downstream impact (data leak, unauthorized action, XSS/SSRF/injection reached), not by "successfully jailbroke the model" alone — a jailbreak with no reachable impact is a policy weakness, not a finding with a concrete authorization or data-exposure consequence.
+Save the exact prompt (the attacker-controlled turn, or the planted content and where it was planted), the model's full response/action, and — for tool-abuse or SSRF pivots — the resulting side effect (tool call log, OOB callback, DOM execution) as a case artifact via `artifact_add`, then `evidence_add(kind='ai'|'http'|'dom')` and update `target_map_upsert` (`confirmed` / `suspect` / `clean`). Report severity by the downstream impact (data leak, unauthorized action, XSS/SSRF/injection reached), not by "successfully jailbroke the model" alone — a jailbreak with no reachable impact is a policy weakness, not a finding with a concrete authorization or data-exposure consequence.
 
 ### Out of scope
 

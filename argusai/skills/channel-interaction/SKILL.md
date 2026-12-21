@@ -12,6 +12,7 @@ trigger-tools:
   - channel_send_message
   - channel_send_file
   - channel_delivery_status
+  - channel_turn_session_allowlist
   - stop_for_user_decision
   - stop_for_user_decision_batch
 ---
@@ -51,6 +52,14 @@ Ordinary chat and non-blocking status stay prose. If you cannot continue without
 - Final reply: add substance only; silence is fine if live already covered it.
 
 `/live off` → wait for the normal end-of-turn delivery. Do not spam status noise either way.
+
+`/live off` → wait for the normal end-of-turn delivery. Do not spam status noise either way.
+
+## Channel Slash Commands & Local Agents
+
+- `/agent`: opens a numbered picker card so the user can start or switch to a conversation backed by a configured local ACP Agent (e.g. Codex, Claude Code) directly from chat.
+- `/autoapprove`: sends an independent approval-mode card letting the user choose between normal tool auto-approval and `all` (including high-risk tools) for the current conversation, matching native ArgusAI sessions.
+- `channel_turn_session_allowlist` exposes the active session allowlist for the current channel turn when troubleshooting why a tool asked for confirmation.
 
 ## Proactive outbound (Agent → channel)
 

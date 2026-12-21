@@ -25,22 +25,22 @@ trigger-keywords:
    - "Wait for scan completion"
    - "Review high severity findings"
    - "Summarize exploit evidence and remediation"
-5. Status values:
+6. Status values:
    - `pending`: not started
    - `in_progress`: currently active
    - `completed`: finished
    - `blocked`: cannot continue without missing input or permission
    - `cancelled`: user cancelled or the plan is no longer relevant
-6. Keep exactly one actionable child todo `in_progress` when possible (only after the user confirmed the plan).
-7. After each meaningful tool call, call `update_todo` to reflect progress.
-8. If a tool fails, mark the affected todo as `blocked` and explain what is needed in `blocked_reason`.
-9. When a step produces proof material, save it with `artifact_add` / `evidence_add`; do not rely on the todo text as evidence.
-10. Store proof on todos as references only: `evidence_refs`, `artifact_refs`, `finding_refs`.
-11. After proof is saved, prefer `complete_todo_with_refs` to attach refs and complete the todo in one step.
-12. For a finding that needs verification, call `create_validation_todo` before probing, then attach proof refs when done.
-13. Use `asset_ref_normalize` for non-Web assets (`apk:...`, `ipa:...`, `exe:...`, `container:...`) before placing them in `target_ref`.
-14. Use `case_link_add` / `case_graph` when the relationship between todo, evidence, artifact and finding matters for an attack chain.
-15. When the task is complete, mark all relevant todos as `completed` and provide a concise final summary with stable refs when available.
+7. Keep exactly one actionable child todo `in_progress` when possible (only after the user confirmed the plan).
+8. After each meaningful tool call, call `update_todo` to reflect progress.
+9. If a tool fails, mark the affected todo as `blocked` and explain what is needed in `blocked_reason`.
+10. When a step produces proof material, save it with `artifact_add` / `evidence_add`; do not rely on the todo text as evidence.
+11. Store proof on todos as references only: `evidence_refs`, `artifact_refs`, `finding_refs`.
+12. After proof is saved, prefer `complete_todo_with_refs` to attach refs and complete the todo in one step.
+13. For a finding that needs verification, call `create_validation_todo` before probing, then attach proof refs when done.
+14. Use `asset_ref_normalize` for non-Web assets (`apk:...`, `ipa:...`, `exe:...`, `container:...`) before placing them in `target_ref`.
+15. Use `case_link_add` / `case_graph` when the relationship between todo, evidence, artifact and finding matters for an attack chain.
+16. When the task is complete, mark all relevant todos as `completed` and provide a concise final summary with stable refs when available.
 
 ## Confirmation discipline
 
@@ -68,7 +68,7 @@ trigger-keywords:
 
 The runtime uses the model-authored todo list to decide whether an open-ended turn should continue automatically.
 
-- **Plan confirmation is mandatory**: after `set_todos`, execution tools do not run until the user confirms the plan.
+- **When you choose to call `set_todos`**, plan confirmation applies before execution tools run (unless auto-approve, cron, or subagent mode is active). Creating todos itself remains optional — never force a todo list when direct execution is cleaner.
 - After confirmation, as long as any todo is `pending` or `in_progress`, the system may inject a hidden continue prompt.
 - To actually stop, mark every remaining item `completed`, `blocked`, or `cancelled`, or clear the list.
 - Do not mark a todo `blocked` just to escape the loop. `blocked` means a real external dependency prevents that specific item.

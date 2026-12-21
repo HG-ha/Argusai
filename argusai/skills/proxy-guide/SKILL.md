@@ -9,6 +9,8 @@ trigger-keywords:
 
 ## Proxy Setup
 
+> **Two separate proxy planes**: This skill covers the **Passive MITM Proxy** (`#/proxy`, default `127.0.0.1:8866`) for capturing and inspecting HTTP/HTTPS traffic. To route ArgusAI's outbound target scans, shell subprocesses, or AI API calls through an upstream HTTP/SOCKS proxy, configure **Settings → Network / Proxy** (dual-plane outbound proxy + optional system proxy for AI endpoints).
+
 1. Call `get_proxy_status` / check GUI **HTTPS 证书** section.
 2. Install the ArgusAI root CA (`install_proxy_ca` or GUI **安装根证书**). To remove trust later, call `uninstall_proxy_ca` or GUI **卸载根证书**. HTTPS MITM requires user trust — we do **not** promise interception of any specific application (certificate pinning, custom TLS stacks, etc.). Automatic CA install/uninstall is supported on **Windows and macOS** only.
 3. Call `start_proxy` (default `127.0.0.1:8866`). ArgusAI automatically bypasses loopback traffic and configured AI endpoint hosts so the assistant keeps working while system proxy is enabled.
@@ -28,7 +30,7 @@ trigger-keywords:
 - Call `get_proxy_traffic` for the newest flows (supports `resource_kind` filter: api, video, script, image, document).
 - To find specific flows use `proxy_search_traffic(query)` — field syntax with regex, see skill **proxy-traffic-query** (`host:/^api\./ method:POST status:4xx resp.body:/token/`).
 - Call `get_proxy_flow_detail(flow_id)` for headers and a body preview of one flow (text capped at 48 KB for the model; no inline media).
-- Encrypted or encoded bodies: `proxy_decode_flow(flow_id)` shows zero-config decoding and ciphertext hints; build a decryption rule with skill **proxy-decrypt-workflow**.
+- Encrypted or encoded bodies: `proxy_decode_flow(flow_id)` shows zero-config decoding and ciphertext hints; build or remove decryption rules with skill **proxy-decrypt-workflow** (`proxy_decrypt_rule_delete` removes a saved rule).
 - Call `get_proxy_findings` for passive findings.
 - Call `export_proxy_har` to write a HAR 1.2 file under `<data_root>/proxy/exports/`.
 - Call `save_proxy_flow_body(flow_id, part="response")` to save raw request/response bytes under `<data_root>/proxy/captures/`.

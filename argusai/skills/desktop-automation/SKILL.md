@@ -76,7 +76,11 @@ Never assume the currently open chat is the target. Never hunt the left session 
 
 ## macOS permissions
 
-Accessibility for input; Screen Recording for screenshots. Surface the exact missing permission instead of retrying blindly.
+Accessibility (input control), Screen Recording (screenshots), and Input Monitoring (only when keyboard event listening is required) are checked against the **currently running `.app` bundle/path**. When a call fails with a missing permission:
+
+- Surface the exact missing permission and point the user to **Settings → macOS Permissions** (`#/settings/macos_permissions`) or the Agent chat header permission popover.
+- Remind them to copy/drag-add the exact running app path if System Settings holds an older signature entry, then click **Refresh**.
+- Do **not** retry blocked input/capture calls blindly in a loop.
 
 ## Reporting
 
