@@ -261,15 +261,72 @@ argusai cron webhook-secret cron-build-review --yes
 
 ### 外部事件驱动分析
 
-Webhook 适合测试构建完成、外部告警或流程事件。事件发送端需要对接 ArgusAI 的签名格式：
+Webhook 适合测试构建完成、外部告警或流程事件。默认监听地址为 `POST http://127.0.0.1:8765/api/cron/webhook/<job_id>`（端口随调度器配置），事件发送端需要对接 ArgusAI 的签名格式：
 
 ```text
-X-ArgusAI-Timestamp: <Unix 时间戳>
-X-ArgusAI-Event-Id: <本事件的唯一标识>
+X-ArgusAI-Timestamp: <Unix 时间戳，允许偏差 ±300 秒>
+X-ArgusAI-Event-Id: <本事件的唯一标识，可选；缺失时回退取请求体 event_id>
 X-ArgusAI-Signature: sha256=<HMAC-SHA256 十六进制结果>
 
 签名内容 = timestamp + "." + 原始请求体字节
 ```
+
+> **注意**：定时任务 Webhook 的签名原文包含 `timestamp + "."` 前缀，这与[通讯接入 → 通用 Webhook 渠道](Integrations.md#通用-webhook-渠道请求与回调示例)（仅签原始请求体字节）不同。
+
+`curl` 示例（macOS / Linux）：
+
+```sh
+URL="http://127.0.0.1:8765/api/cron/webhook/cron-build-review"
+SECRET="<创建或轮换时显示的一次性 signing_secret>"
+TS="$(date +%s)"
+EVENT_ID="build-20261221-001"
+BODY='{"event":"build_finished","version":"0.1.25","artifact":"app.tar.gz"}'
+
+SIG="$(printf '%s.%s' "$TS" "$BODY" \
+  | openssl dgst -sha256 -hmac "$SECRET" \
+  | awk '{print $NF}')"
+
+curl -i -X POST "$URL" \
+  -H "Content-Type: application/json" \
+  -H "X-ArgusAI-Timestamp: $TS" \
+  -H "X-ArgusAI-Event-Id: $EVENT_ID" \
+  -H "X-ArgusAI-Signature: sha256=$SIG" \
+  --data-binary "$BODY"
+```
+
+Python 示例（仅依赖标准库）：
+
+```python
+import hashlib, hmac, json, time, urllib.request
+
+url = "http://127.0.0.1:8765/api/cron/webhook/cron-build-review"
+secret = "<signing_secret>"
+body = json.dumps({"event": "build_finished", "version": "0.1.25"}).encode("utf-8")
+ts = str(int(time.time()))
+sig = hmac.new(secret.encode("utf-8"), ts.encode("utf-8") + b"." + body, hashlib.sha256).hexdigest()
+
+req = urllib.request.Request(
+    url,
+    data=body,
+    method="POST",
+    headers={
+        "Content-Type": "application/json",
+        "X-ArgusAI-Timestamp": ts,
+        "X-ArgusAI-Event-Id": "build-20261221-001",
+        "X-ArgusAI-Signature": f"sha256={sig}",
+    },
+)
+with urllib.request.urlopen(req, timeout=10) as resp:
+    print(resp.status, resp.read().decode("utf-8"))
+```
+
+请求约束与返回状态码：
+
+- 请求体上限为 `24,000` 字节；非 JSON 正文会包装为 `{"text": "..."}`，非对象 JSON 会包装为 `{"value": ...}`。
+- `202`：首次入队成功，返回 `{"ok": true, "duplicate": false, "event_id": "...", "queued": ...}`。
+- `200`：重复的 `event_id`，返回 `{"ok": true, "duplicate": true, ...}`（不会重复执行）。
+- `401`：缺少/过期时间戳（超过 ±300 秒）或签名不匹配。
+- `404` / `409` / `413` / `429`：分别为任务不存在、任务已停用、请求体超限、触发队列已满。
 
 签名密钥在创建或轮换时显示，之后隐藏。轮换会使旧密钥失效，需要同步更新调用方。发送端应对同一事件重试复用事件 ID。默认回环监听只适合本机调用；对外暴露需要结合网络边界、认证 HTTPS 反向代理和可达地址配置。
 

@@ -286,6 +286,96 @@ Discord 可读取事件自带的转发快照，Slack 可读取事件内携带的
 
 文件回传使用本机已有的会话产物和渠道投递机制。发送前核对目标身份、文件内容与脱敏要求；“已排队”不等于“已成功送达”。
 
+### 通用 Webhook 渠道请求与回调示例
+
+通用 Webhook 渠道默认监听 `POST http://127.0.0.1:<port>/channels/<channel_id>`（可通过 `--host` / `--port` / `--path` 调整，未指定端口时自动分配随机端口），请求体上限为 `45,000,000` 字节。
+
+签名校验规则（注意：与[定时任务 Webhook](Automation.md#外部事件驱动分析) 不同，**不含**时间戳前缀）：
+
+```text
+X-ArgusAI-Signature: sha256=<HMAC-SHA256(signing_secret, 原始请求体字节) 十六进制结果>
+```
+
+入站消息 `curl` 示例（也接受不带 `sha256=` 前缀的十六进制摘要）：
+
+```sh
+URL="http://127.0.0.1:9000/channels/<channel_id>"
+SECRET="<渠道配置里的 signing_secret>"
+BODY='{"user_id":"u-1001","chat_id":"c-1001","display_name":"张三","message_id":"m-001","text":"帮我检查这个接口","thread_id":""}'
+
+SIG="$(printf '%s' "$BODY" \
+  | openssl dgst -sha256 -hmac "$SECRET" \
+  | awk '{print $NF}')"
+
+curl -i -X POST "$URL" \
+  -H "Content-Type: application/json" \
+  -H "X-ArgusAI-Signature: sha256=$SIG" \
+  --data-binary "$BODY"
+```
+
+带附件或交互动作的入站 JSON 字段说明：
+
+```json
+{
+  "user_id": "u-1001",
+  "chat_id": "c-1001",
+  "message_id": "m-002",
+  "thread_id": "",
+  "display_name": "张三",
+  "chat_kind": "dm",
+  "text": "请分析附件",
+  "attachments": [
+    {
+      "name": "note.txt",
+      "mime": "text/plain",
+      "text": "附件文本内容"
+    },
+    {
+      "name": "shot.png",
+      "mime": "image/png",
+      "data_base64": "<Base64 编码字节>"
+    }
+  ]
+}
+```
+
+- `user_id` 必填；`chat_id` 省略时默认等于 `user_id`；`text`、`attachments` 与 `action_token` 至少提供一项。
+- 附件最多 `8` 个，支持 `text`、`data_base64`（或 `data`），不接受本地文件路径（`path`）；校验失败返回 HTTP `400`。
+- 若请求体包含 `{"challenge": "xxx"}`，校验签名通过后会原样返回 `{"challenge": "xxx"}` 用于地址验证。
+- 按钮动作回调可传 `action_token` + `action_value`（或 `"action": {"token": "...", "value": "..."}`）。
+- 未配置 `signing_secret` 或签名不匹配返回 `401`；超长返回 `413`；正常处理返回 `200 {"ok": true}`。
+
+出站普通回复示例（未启用 `stream_protocol=v1` 时，ArgusAI 会向渠道配置的 `outbound_url` 发送 JSON `POST`）：
+
+```json
+{
+  "text": "已完成检查，未发现异常。",
+  "chat_id": "c-1001",
+  "thread_id": "",
+  "blocks": [],
+  "actions": [
+    {
+      "label": "继续排查",
+      "token": "<action_token>",
+      "style": "primary"
+    }
+  ],
+  "attachments": [
+    {
+      "kind": "text",
+      "type": "text",
+      "name": "report.md",
+      "mime": "text/markdown",
+      "size": 128,
+      "sha256": "<sha256>",
+      "text": "..."
+    }
+  ]
+}
+```
+
+非文本附件会将 `text` 字段替换为 `data_base64`；无附件时省略 `attachments` 字段。
+
 ## 不开桌面窗口继续托管
 
 ```sh
