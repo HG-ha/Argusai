@@ -74,6 +74,7 @@ const isChannels = computed(() => activeName.value === 'channels')
 const isUserTodos = computed(() => activeName.value === 'user_todos')
 const isCron = computed(() => activeName.value === 'cron')
 const isKnowledge = computed(() => activeName.value === 'knowledge' || activeName.value === 'knowledge_entry')
+const isSkills = computed(() => activeName.value === 'skills')
 const isReverse = computed(() => activeName.value === 'reverse' || activeName.value === 'reverse_job')
 const isSettings = computed(() => activeName.value === 'settings')
 const isAbout = computed(() => activeName.value === 'about')
@@ -190,6 +191,12 @@ function setTheme(value) {
           <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h13a3 3 0 0 1 3 3v13a0 0 0 0 0 0 0H7a3 3 0 0 1-3-3V4z"/><path d="M4 17a3 3 0 0 1 3-3h13"/><path d="M8 7h7"/></svg>
         </span>
         <span class="nav-label">{{ t('nav.knowledge') }}</span>
+      </a>
+      <a href="#/skills" :class="{ active: isSkills }" :aria-current="isSkills ? 'page' : undefined" :title="t('nav.skills')" @click="go($event, '/skills')">
+        <span class="icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3l2.2 4.8L19 10l-4.8 2.2L12 17l-2.2-4.8L5 10l4.8-2.2L12 3z"/><path d="M19 16l.9 2.1L22 19l-2.1.9L19 22l-.9-2.1L16 19l2.1-.9L19 16z"/></svg>
+        </span>
+        <span class="nav-label">{{ t('nav.skills') }}</span>
       </a>
       <a href="#/user-todos" :class="{ active: isUserTodos }" :aria-current="isUserTodos ? 'page' : undefined" :title="t('nav.userTodos')" @click="go($event, '/user-todos')">
         <span class="icon" aria-hidden="true">

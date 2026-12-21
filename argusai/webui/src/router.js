@@ -20,6 +20,8 @@ const ROUTES = [
   { name: "cron", re: /^#\/cron\/?$/ },
   { name: "knowledge", re: /^#\/knowledge\/?$/ },
   { name: "knowledge_entry", re: /^#\/knowledge\/(.+)$/, params: ["id"] },
+  { name: "skills", re: /^#\/skills\/?$/ },
+  { name: "skills", re: /^#\/skills\/(.+)$/, params: ["name"] },
   { name: "reverse", re: /^#\/reverse\/?$/ },
   { name: "reverse_job", re: /^#\/reverse\/(.+)$/, params: ["id"] },
   { name: "settings", re: /^#\/settings\/?$/ },

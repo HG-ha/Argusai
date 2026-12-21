@@ -479,6 +479,20 @@ export const api = {
   userTodoUpdate: (todoId, payload) => call("user_todo_update", todoId, payload || {}),
   userTodoDelete: (todoId) => call("user_todo_delete", todoId),
 
+  // Agent Skills (built-in + user overrides + scripts/references/assets)
+  listSkills: (includeDisabled = true) => call("list_skills", includeDisabled !== false),
+  getSkill: (name) => call("get_skill", name || ""),
+  saveSkill: (payload) => call("save_skill", payload || {}),
+  deleteSkill: (name) => call("delete_skill", name || ""),
+  setSkillEnabled: (name, enabled) => call("set_skill_enabled", name || "", Boolean(enabled)),
+  readSkillFile: (name, relPath) => call("read_skill_file", name || "", relPath || ""),
+  saveSkillFile: (name, relPath, content) => call("save_skill_file", name || "", relPath || "", content ?? ""),
+  deleteSkillFile: (name, relPath) => call("delete_skill_file", name || "", relPath || ""),
+  exportSkillZip: (name) => call("export_skill_zip", name || ""),
+  importSkillZip: (dataBase64, overrideExisting = true) => call("import_skill_zip", dataBase64 || "", overrideExisting !== false),
+  listSkillToolNames: () => call("list_skill_tool_names"),
+  openSkillsDir: (name = "") => call("open_skills_dir", name || ""),
+
   getDesktopActionStatus: (sessionId) => call("get_desktop_action_status", sessionId || ""),
   stopDesktopAction: (sessionId) => call("stop_desktop_action", sessionId || ""),
   openMacosPrivacySettings: (pane) => call("open_macos_privacy_settings", pane || "accessibility"),

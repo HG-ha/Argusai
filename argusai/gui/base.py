@@ -103,6 +103,10 @@ class _ApiBase:
         # subdir, so only this live binding was wrong).
         paths = PathManager(data_root=snapshot.data_root or None)
         paths.ensure_base_dirs()
+        from argusai.core.assistant.skill_store import set_active_user_skills_dir
+        from argusai.core.assistant.skills import reload_skills
+        set_active_user_skills_dir(paths.skills_dir)
+        reload_skills(user_dir=paths.skills_dir)
         self.proxy = ProxyManager(ca_dir=paths.proxy_dir)
         self._init_proxy_decryption()
 
@@ -407,6 +411,12 @@ class _ApiBase:
             broker = getattr(self, "_assistant_tool_broker", None)
             if broker is not None:
                 broker.shutdown()
+            try:
+                from argusai.core.agent_runtimes.acp_pool import shutdown_acp_runtime_pool
+
+                shutdown_acp_runtime_pool()
+            except Exception:
+                pass
             cancel_qq_logins = getattr(self, "_cancel_all_qq_logins", None)
             if callable(cancel_qq_logins):
                 cancel_qq_logins()

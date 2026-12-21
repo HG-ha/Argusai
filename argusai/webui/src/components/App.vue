@@ -43,6 +43,7 @@ const SettingsPanel = defineAsyncComponent(() => import('./SettingsPanel.vue'))
 const AboutPanel = defineAsyncComponent(() => import('./AboutPanel.vue'))
 const AssistantSessionsPanel = defineAsyncComponent(() => import('./AssistantSessionsPanel.vue'))
 const KnowledgePanel = defineAsyncComponent(() => import('./KnowledgePanel.vue'))
+const SkillsPanel = defineAsyncComponent(() => import('./SkillsPanel.vue'))
 const UserTodosPanel = defineAsyncComponent(() => import('./UserTodosPanel.vue'))
 const CronPanel = defineAsyncComponent(() => import('./CronPanel.vue'))
 const ReversePanel = defineAsyncComponent(() => import('./ReversePanel.vue'))
@@ -68,6 +69,7 @@ const currentView = computed(() => {
     case 'cron': return CronPanel
     case 'knowledge':
     case 'knowledge_entry': return KnowledgePanel
+    case 'skills': return SkillsPanel
     case 'reverse':
     case 'reverse_job': return ReversePanel
     case 'assistant_sessions': return AssistantSessionsPanel

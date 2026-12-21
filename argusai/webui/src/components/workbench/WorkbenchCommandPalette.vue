@@ -32,6 +32,7 @@ const navItems = computed(() => [
   { id: 'page-team', group: 'pages', label: t('nav.team'), hint: '/team', run: () => navigate('/team') },
   { id: 'page-cron', group: 'pages', label: t('nav.cron'), hint: '/cron', run: () => navigate('/cron') },
   { id: 'page-knowledge', group: 'pages', label: t('nav.knowledge'), hint: '/knowledge', run: () => navigate('/knowledge') },
+  { id: 'page-skills', group: 'pages', label: t('nav.skills'), hint: '/skills', run: () => navigate('/skills') },
   { id: 'page-todos', group: 'pages', label: t('nav.userTodos'), hint: '/user-todos', run: () => navigate('/user-todos') },
   { id: 'page-mcp', group: 'pages', label: t('nav.mcp'), hint: '/mcp', run: () => navigate('/mcp') },
   { id: 'page-local-agents', group: 'pages', label: t('nav.localAgents'), hint: '/local-agents', run: () => navigate('/local-agents') },

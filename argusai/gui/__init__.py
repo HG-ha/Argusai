@@ -31,6 +31,7 @@ from .knowledge import KnowledgeMixin
 from .proxy import ProxyMixin
 from .reverse import ReverseMixin
 from .settings import SettingsMixin
+from .skills import SkillsMixin
 from .teams import TeamsMixin
 from .ui_context import UiContextMixin
 from .user_todos import UserTodosMixin
@@ -51,6 +52,7 @@ class Api(
     UiContextMixin,
     UserTodosMixin,
     KnowledgeMixin,
+    SkillsMixin,
     ReverseMixin,
     BrowserMixin,
     AIEndpointsMixin,
