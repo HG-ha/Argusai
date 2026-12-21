@@ -40,6 +40,7 @@ def _register_commands() -> None:
         cron,
         doctor,
         kb,
+        map_cmd,
         mcp,
         proxy,
         report,
@@ -47,6 +48,7 @@ def _register_commands() -> None:
         reverse_cmd,
         scan,
         serve,
+        skills,
         todos,
         uninstall,
         update,
@@ -56,6 +58,8 @@ def _register_commands() -> None:
     app.add_typer(ai.app, name="ai")
     app.add_typer(agent.app, name="agent")
     app.add_typer(kb.app, name="kb")
+    app.add_typer(map_cmd.app, name="map")
+    app.add_typer(skills.app, name="skills")
     app.add_typer(mcp.app, name="mcp")
     app.add_typer(reverse_cmd.app, name="reverse")
     app.add_typer(todos.app, name="todos")

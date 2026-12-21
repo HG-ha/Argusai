@@ -122,6 +122,30 @@ def doctor(
         rows.append(("channels", "warn", str(exc)[:120]))
         payload["checks"].append({"name": "channels", "status": "warn", "detail": str(exc)})
 
+    # macOS TCC permissions
+    import sys
+
+    if sys.platform == "darwin":
+        try:
+            from argusai.core.workspace.darwin_permissions import check_all
+
+            perms = check_all()
+            missing = []
+            for p in perms.get("permissions") or []:
+                if isinstance(p, dict) and not p.get("granted"):
+                    missing.append(str(p.get("id") or p.get("label") or "?"))
+            if missing:
+                detail = "missing: " + ", ".join(missing)
+                status = "warn"
+            else:
+                detail = "all granted"
+                status = "ok"
+            rows.append(("macos:permissions", status, detail))
+            payload["checks"].append({"name": "macos:permissions", "status": status, "detail": detail, "raw": perms})
+        except Exception as exc:
+            rows.append(("macos:permissions", "warn", str(exc)[:120]))
+            payload["checks"].append({"name": "macos:permissions", "status": "warn", "detail": str(exc)})
+
     if json_out:
         emit_result(payload)
         return

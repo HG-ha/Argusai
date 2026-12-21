@@ -28,7 +28,13 @@ break_app = typer.Typer(
     help="Arm, list, forward, or drop interactive request breakpoints.",
     rich_markup_mode="rich",
 )
+outbound_app = typer.Typer(
+    name="outbound",
+    help="Inspect or configure target outbound proxy and AI endpoint proxy.",
+    rich_markup_mode="rich",
+)
 app.add_typer(break_app, name="break")
+app.add_typer(outbound_app, name="outbound")
 
 
 def _paths():
@@ -309,3 +315,138 @@ def break_drop(
         ok_payload(result, json_out=True)
         return
     ok_payload({}, json_out=False, human=f"[ok]dropped[/] {pause_id}")
+
+
+@outbound_app.command("status")
+def outbound_status(
+    json_out: bool = typer.Option(False, "--json", help="Machine-readable output."),
+) -> None:
+    """Show configured target outbound proxy and AI endpoint proxy (redacted)."""
+    from argusai.core.infra.outbound_proxy import outbound_proxy_status_summary, redact_proxy_url
+    from argusai.core.settings import SettingsManager
+
+    set_json_mode(json_out)
+    settings = SettingsManager().get()
+    ob = settings.outbound_proxy
+    ai = settings.ai_proxy
+    summary = outbound_proxy_status_summary(ob)
+    payload = {
+        "outbound_proxy": {
+            "mode": ob.mode,
+            "url": redact_proxy_url(ob.url) if ob.url else "",
+            "bypass": list(ob.bypass),
+            "proxy_dns": bool(ob.proxy_dns),
+            "apply_to_shell": bool(ob.apply_to_shell),
+            "strict_sandbox_net": bool(ob.strict_sandbox_net),
+            "status": summary,
+        },
+        "ai_proxy": {
+            "mode": ai.mode,
+            "url": redact_proxy_url(ai.url) if ai.url else "",
+            "bypass": list(ai.bypass),
+        },
+    }
+    if json_out:
+        ok_payload(payload, json_out=True)
+        return
+    get_console().print(
+        Panel(
+            f"[accent]target outbound[/] mode={ob.mode} url={redact_proxy_url(ob.url) or '-'} "
+            f"shell_inject={'on' if ob.apply_to_shell else 'off'} dns={'proxy' if ob.proxy_dns else 'local'}\n"
+            f"[accent]ai endpoint[/]     mode={ai.mode} url={redact_proxy_url(ai.url) or '-'}",
+            title="[brand]outbound proxy[/]",
+            border_style=OPS_BORDER,
+        )
+    )
+
+
+@outbound_app.command("set")
+def outbound_set(
+    mode: str = typer.Option("custom", "--mode", "-m", help="direct | system | custom."),
+    url: str = typer.Option("", "--url", "-u", help="Proxy URL (http/https/socks5/socks5h)."),
+    shell_inject: Optional[bool] = typer.Option(None, "--shell/--no-shell", help="Inject proxy env into shell subprocesses."),
+    proxy_dns: Optional[bool] = typer.Option(None, "--proxy-dns/--local-dns", help="Resolve DNS through proxy (socks5h)."),
+    json_out: bool = typer.Option(False, "--json", help="Machine-readable output."),
+) -> None:
+    """Configure the target-facing outbound proxy."""
+    from argusai.core.infra.outbound_proxy import OutboundProxyConfig, VALID_PROXY_MODES, redact_proxy_url
+    from argusai.core.settings import SettingsManager
+
+    set_json_mode(json_out)
+    clean_mode = mode.strip().lower()
+    if clean_mode not in VALID_PROXY_MODES:
+        fail(f"invalid mode: {mode} (expected direct, system, or custom)", json_out=json_out)
+    if clean_mode == "custom" and not url.strip():
+        fail("--url is required when --mode custom", json_out=json_out)
+    mgr = SettingsManager()
+    updated_box: list[OutboundProxyConfig] = []
+
+    def _apply(settings: Any) -> None:
+        current = settings.outbound_proxy.to_dict()
+        current["mode"] = clean_mode
+        if url.strip() or clean_mode != "custom":
+            current["url"] = url.strip() if clean_mode == "custom" else ""
+        if shell_inject is not None:
+            current["apply_to_shell"] = bool(shell_inject)
+        if proxy_dns is not None:
+            current["proxy_dns"] = bool(proxy_dns)
+        cfg = OutboundProxyConfig.from_dict(current)
+        settings.outbound_proxy = cfg
+        updated_box.append(cfg)
+
+    mgr.update(_apply)
+    updated = updated_box[0]
+    ok_payload(
+        {"outbound_proxy": {"mode": updated.mode, "url": redact_proxy_url(updated.url) if updated.url else ""}},
+        json_out=json_out,
+        human=f"[ok]outbound proxy[/] mode={updated.mode} url={redact_proxy_url(updated.url) or '-'}",
+    )
+
+
+@outbound_app.command("ai")
+def outbound_ai_set(
+    mode: str = typer.Option(..., "--mode", "-m", help="system | direct | custom."),
+    url: str = typer.Option("", "--url", "-u", help="Proxy URL when --mode custom."),
+    json_out: bool = typer.Option(False, "--json", help="Machine-readable output."),
+) -> None:
+    """Configure the AI-endpoint outbound proxy separately from target traffic."""
+    from argusai.core.infra.outbound_proxy import AIProxyConfig, VALID_PROXY_MODES, redact_proxy_url
+    from argusai.core.settings import SettingsManager
+
+    set_json_mode(json_out)
+    clean_mode = mode.strip().lower()
+    if clean_mode not in VALID_PROXY_MODES:
+        fail(f"invalid mode: {mode} (expected system, direct, or custom)", json_out=json_out)
+    if clean_mode == "custom" and not url.strip():
+        fail("--url is required when --mode custom", json_out=json_out)
+    mgr = SettingsManager()
+    updated_box: list[AIProxyConfig] = []
+
+    def _apply(settings: Any) -> None:
+        current = settings.ai_proxy.to_dict()
+        current["mode"] = clean_mode
+        current["url"] = url.strip() if clean_mode == "custom" else ""
+        cfg = AIProxyConfig.from_dict(current)
+        settings.ai_proxy = cfg
+        updated_box.append(cfg)
+
+    mgr.update(_apply)
+    updated = updated_box[0]
+    ok_payload(
+        {"ai_proxy": {"mode": updated.mode, "url": redact_proxy_url(updated.url) if updated.url else ""}},
+        json_out=json_out,
+        human=f"[ok]ai proxy[/] mode={updated.mode} url={redact_proxy_url(updated.url) or '-'}",
+    )
+
+
+@outbound_app.command("clear")
+def outbound_clear(
+    json_out: bool = typer.Option(False, "--json", help="Machine-readable output."),
+) -> None:
+    """Reset target outbound proxy to direct (no proxy)."""
+    from argusai.core.infra.outbound_proxy import OutboundProxyConfig
+    from argusai.core.settings import SettingsManager
+
+    set_json_mode(json_out)
+    SettingsManager().update(lambda s: setattr(s, "outbound_proxy", OutboundProxyConfig()))
+    ok_payload({"mode": "direct"}, json_out=json_out, human="[ok]outbound proxy reset to direct[/]")

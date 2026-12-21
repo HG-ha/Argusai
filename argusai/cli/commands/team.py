@@ -260,6 +260,9 @@ def add_member_cmd(
     objective: str = typer.Option(..., "--objective", "-o", help="This member's assignment."),
     permission: str = typer.Option("readonly", "--permission", help="readonly or scoped."),
     tool: Optional[list[str]] = typer.Option(None, "--tool", help="Tool whitelist when --permission scoped."),
+    backend: str = typer.Option("native", "--backend", help="Execution backend: native or acp."),
+    runtime_id: str = typer.Option("", "--runtime-id", help="Enabled ACP runtime id when --backend acp."),
+    worktree: bool = typer.Option(False, "--worktree", help="Isolate member edits in a dedicated git worktree."),
     json_out: bool = typer.Option(False, "--json", help="Machine-readable output."),
 ) -> None:
     """Add a member. They wait until the first team command."""
@@ -275,6 +278,9 @@ def add_member_cmd(
             "objective": objective,
             "permission": permission,
             "requested_tools": list(tool or []),
+            "backend": backend.strip().lower() or "native",
+            "runtime_id": runtime_id.strip(),
+            "use_worktree": bool(worktree),
         })
     finally:
         api.shutdown_background_services()
@@ -407,17 +413,26 @@ def send_cmd(
 @app.command("stop")
 def stop_cmd(
     team: str = typer.Argument(..., help="Team id or name."),
+    member: str = typer.Option("", "--member", "-m", help="Optional member id or role to stop alone."),
     json_out: bool = typer.Option(False, "--json", help="Machine-readable output."),
 ) -> None:
-    """Stop every member hosted by this process and drop queued replies."""
+    """Stop every member (or one specified member) hosted by this process."""
     set_json_mode(json_out)
     api = headless_api()
     try:
         try:
             loaded = _load_team(api, team)
+            agent_ids: list[str] | None = None
+            if member.strip():
+                resolved = _resolve_member(loaded, member.strip())
+                agent_ids = [str(resolved.get("agent_id") or "")]
         except RuntimeError as exc:
             fail(str(exc), json_out=json_out)
-        result = api.stop_team_members(str(loaded.get("team_id") or ""))
+        result = (
+            api.stop_team_members(str(loaded.get("team_id") or ""), agent_ids=agent_ids)
+            if agent_ids
+            else api.stop_team_members(str(loaded.get("team_id") or ""))
+        )
     finally:
         api.shutdown_background_services()
     if not isinstance(result, dict) or not result.get("ok"):
@@ -426,6 +441,92 @@ def stop_cmd(
         ok_payload({"stopped": result.get("stopped") or [], "count": result.get("stopped_count") or 0}, json_out=True)
         return
     ok_payload({}, json_out=False, human=f"[ok]stopped[/] {result.get('stopped_count') or 0}")
+
+
+@app.command("diff")
+def diff_cmd(
+    team: str = typer.Argument(..., help="Team id or name."),
+    member: str = typer.Argument(..., help="Member id or role."),
+    json_out: bool = typer.Option(False, "--json", help="Machine-readable output."),
+) -> None:
+    """Inspect git worktree diff for one team member."""
+    set_json_mode(json_out)
+    api = headless_api()
+    try:
+        try:
+            loaded = _load_team(api, team)
+            resolved = _resolve_member(loaded, member)
+        except RuntimeError as exc:
+            fail(str(exc), json_out=json_out)
+        result = api.get_team_member_diff(
+            str(loaded.get("team_id") or ""),
+            str(resolved.get("agent_id") or ""),
+        )
+    finally:
+        api.shutdown_background_services()
+    if not isinstance(result, dict) or not result.get("ok"):
+        fail(str((result or {}).get("error") or "diff failed"), json_out=json_out)
+    if json_out:
+        ok_payload(result, json_out=True)
+        return
+    diff_text = str(result.get("diff") or "").strip()
+    get_console().print(diff_text or "(no changes)")
+
+
+@app.command("merge")
+def merge_cmd(
+    team: str = typer.Argument(..., help="Team id or name."),
+    member: str = typer.Argument(..., help="Member id or role."),
+    strategy: str = typer.Option("merge", "--strategy", help="merge or patch."),
+    json_out: bool = typer.Option(False, "--json", help="Machine-readable output."),
+) -> None:
+    """Merge a member's isolated git worktree back into the repository."""
+    set_json_mode(json_out)
+    api = headless_api()
+    try:
+        try:
+            loaded = _load_team(api, team)
+            resolved = _resolve_member(loaded, member)
+        except RuntimeError as exc:
+            fail(str(exc), json_out=json_out)
+        result = api.merge_team_member_worktree(
+            str(loaded.get("team_id") or ""),
+            str(resolved.get("agent_id") or ""),
+            strategy=strategy.strip().lower() or "merge",
+        )
+    finally:
+        api.shutdown_background_services()
+    if not isinstance(result, dict) or not result.get("ok"):
+        fail(str((result or {}).get("error") or "merge failed"), json_out=json_out)
+    ok_payload(result, json_out=json_out, human=f"[ok]merged[/] {member} ({strategy})")
+
+
+@app.command("cleanup")
+def cleanup_cmd(
+    team: str = typer.Argument(..., help="Team id or name."),
+    member: str = typer.Argument(..., help="Member id or role."),
+    delete_branch: bool = typer.Option(False, "--delete-branch", help="Also delete the temporary worktree branch."),
+    json_out: bool = typer.Option(False, "--json", help="Machine-readable output."),
+) -> None:
+    """Clean up a member's isolated git worktree."""
+    set_json_mode(json_out)
+    api = headless_api()
+    try:
+        try:
+            loaded = _load_team(api, team)
+            resolved = _resolve_member(loaded, member)
+        except RuntimeError as exc:
+            fail(str(exc), json_out=json_out)
+        result = api.cleanup_team_member_worktree(
+            str(loaded.get("team_id") or ""),
+            str(resolved.get("agent_id") or ""),
+            delete_branch=bool(delete_branch),
+        )
+    finally:
+        api.shutdown_background_services()
+    if not isinstance(result, dict) or not result.get("ok"):
+        fail(str((result or {}).get("error") or "cleanup failed"), json_out=json_out)
+    ok_payload(result, json_out=json_out, human=f"[ok]cleaned[/] {member}")
 
 
 @app.command("greenlight")

@@ -81,6 +81,8 @@ CLI_COMMAND_COMPLETIONS: dict[str, tuple[str, ...] | None] = {
     "/lang": ("zh", "en"),
     "/file": ("list", "search"),
     "/agents": (),
+    "/skills": ("list", "show", "enable", "disable"),
+    "/map": (),
     "/team": ("list", "use", "leave", "chat", "stop", "pm", "greenlight"),
     "/new": None,
     "/btw": None,
@@ -377,6 +379,12 @@ def dispatch(
 
     if _AGENT_RE.fullmatch(raw) is not None:
         return ShellResult(handled=True, lines=_cmd_agents(api))
+
+    if lowered == "/skills" or lowered.startswith("/skills "):
+        return ShellResult(handled=True, lines=_cmd_skills(api, raw[len("/skills"):].strip()))
+
+    if lowered == "/map" or lowered.startswith("/map "):
+        return ShellResult(handled=True, lines=_cmd_map(api, session_id, raw[len("/map"):].strip()))
 
     if lowered == "/team" or lowered.startswith("/team ") or lowered.startswith("/team\n"):
         return _cmd_team(api, raw[len("/team"):].strip())
@@ -1411,6 +1419,63 @@ def _format_team_lines(rows: list[dict[str, Any]], *, skip_user: bool = False) -
             text = text[:239] + "…"
         if text:
             lines.append(f"[accent]{escape(who)}[/]  {escape(text)}")
+    return lines
+
+
+def _cmd_skills(api: Any, arg: str) -> list[str]:
+    from rich.markup import escape
+
+    parts = [p for p in str(arg or "").split() if p]
+    sub = parts[0].lower() if parts else "list"
+    if sub == "list":
+        res = api.list_skills(True)
+        if not res.get("ok"):
+            return [f"[fail]{escape(str(res.get('error') or 'list failed'))}[/]"]
+        rows = list(res.get("skills") or [])
+        lines = [f"Skills ({len(rows)}):"]
+        for r in rows:
+            st = "on" if r.get("enabled", True) else "off"
+            src = r.get("source") or "builtin"
+            tag = " [scripts]" if r.get("has_scripts") else (" [refs]" if r.get("has_references") else "")
+            desc = str(r.get("description") or "")[:60]
+            lines.append(escape(f"  [{st}] {r.get('name')} ({src}){tag} — {desc}"))
+        return lines
+    if sub in {"enable", "disable"} and len(parts) >= 2:
+        res = api.set_skill_enabled(parts[1], sub == "enable")
+        if not res.get("ok"):
+            return [f"[fail]{escape(str(res.get('error') or 'failed'))}[/]"]
+        return [escape(f"{parts[1]} -> {sub}d")]
+    if sub == "show" and len(parts) >= 2:
+        res = api.get_skill(parts[1])
+        if not res.get("ok"):
+            return [f"[fail]{escape(str(res.get('error') or 'not found'))}[/]"]
+        skill = dict(res.get("skill") or {})
+        return [escape(str(skill.get("raw") or skill.get("body") or "")[:4000])]
+    return [escape("Usage: /skills [list | show <name> | enable <name> | disable <name>]")]
+
+
+def _cmd_map(api: Any, session_id: str, arg: str) -> list[str]:
+    from rich.markup import escape
+
+    target = str(arg or "").strip()
+    params = {"target": target} if target else {"session_id": session_id}
+    res = api.get_target_map(params)
+    if not isinstance(res, dict) or res.get("ok") is False:
+        return [f"[fail]{escape(str((res or {}).get('error') or 'failed to load map'))}[/]"]
+    nodes = [n for n in list(res.get("nodes") or []) if isinstance(n, dict)]
+    if not nodes and not res.get("has_map"):
+        return ["(no target map for this conversation)"]
+    stats = dict(res.get("stats") or {})
+    lines = [
+        escape(
+            f"Target Map ({res.get('case_id') or target or session_id}): "
+            f"nodes={stats.get('total_nodes', len(nodes))}, edges={stats.get('total_edges', 0)}"
+        )
+    ]
+    for node in nodes[:40]:
+        lines.append(
+            escape(f"  [{node.get('status') or ''}] {node.get('kind') or ''}: {node.get('label') or node.get('id')}")
+        )
     return lines
 
 

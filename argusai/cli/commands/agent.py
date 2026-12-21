@@ -251,3 +251,44 @@ def test_cmd(
         )
     else:
         fail(str(result.get("error") or "test failed"), json_out=False)
+
+
+@app.command("warm")
+def warm_cmd(
+    json_out: bool = typer.Option(False, "--json", help="Machine-readable output."),
+) -> None:
+    """List warm ACP runtime processes kept alive by the process pool."""
+    set_json_mode(json_out)
+    api = headless_api()
+    try:
+        result = api.list_acp_warm_runtimes()
+    finally:
+        api.shutdown_background_services()
+    if not isinstance(result, dict) or not result.get("ok"):
+        fail(str((result or {}).get("error") or "warm pool check failed"), json_out=json_out)
+    rows = [r for r in list(result.get("runtimes") or []) if isinstance(r, dict)]
+    if json_out:
+        ok_payload(result, json_out=True)
+        return
+    if not rows:
+        get_console().print("[muted](no warm ACP runtimes)[/]")
+        return
+    table = Table(
+        title="Warm ACP Runtimes",
+        show_header=True,
+        header_style="accent",
+        border_style=OPS_BORDER,
+        box=None,
+    )
+    table.add_column("Runtime", style="meta", no_wrap=True)
+    table.add_column("Session", no_wrap=True)
+    table.add_column("Alive", no_wrap=True)
+    table.add_column("Idle (s)", style="hud.dim", no_wrap=True)
+    for r in rows:
+        table.add_row(
+            str(r.get("runtime_id") or ""),
+            str(r.get("session_id") or "")[:18],
+            "yes" if r.get("alive") else "no",
+            str(round(float(r.get("idle_seconds") or 0.0), 1)),
+        )
+    get_console().print(table)
