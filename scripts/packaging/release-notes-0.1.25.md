@@ -1,5 +1,7 @@
 # ArgusAI v0.1.25
 
+- 统一 Agent Skills 体系与独立管理页：打通内置与用户目录（`<data_root>/skills/`）双层存储，支持覆盖、热重载、安全 ZIP 导入导出以及 `scripts/`、`references/`、`assets/` 附带资源与受限沙盒脚本执行；侧边栏新增独立「技能」页（`#/skills`）并补齐 10 种界面语言；系统提示词接入完整技能目录索引，`skill_search` 支持中文二元检索；新增主 Agent 技能管理工具（`skill_save`、`skill_save_file`、`skill_delete`、`skill_set_enabled`）并禁止子 Agent 改动全局技能；升级 13 个内置系统与领域技能并拆分 `js-reverse` 参考文档。
+- CLI 能力全面对齐：新增 `argusai skills`（`list` / `show` / `enable` / `disable` / `import` / `export` / `remove` / `dir`）、`argusai map`（`show` / `export`）、`argusai agent warm` 与 `argusai proxy outbound`（`status` / `set` / `ai` / `clear`）；`argusai team` 新增 ACP 后端、`--worktree` 隔离、单成员 `--member` 停止与 `diff` / `merge` / `cleanup` 工作树子命令；`argusai doctor` 新增 macOS 权限检查（`macos:permissions`）；补齐双语帮助与 REPL `/skills`、`/map` 命令，并在后台关闭时回收 ACP 热进程池。
 - 子 Agent、Agent 小队与多运行时协作增强：新增 ACP 热进程池复用、Git Worktree 隔离池（支持差异查看、合并与清理）及独立的团队聊天室引擎，支持常驻小队直连外部 ACP 运行时、`@` 提及路由与防循环限制、单成员停止与实时流式输出预览；新增只读 `list_agent_runtimes` 运行时发现工具与外部 Agent 调用技能指引，调整 `spawn_external_agent` 跟随现有确认与自动审批策略；加固委派权限校验、浏览器上下文隔离、工具回调防绕过、取消传播及 Case 文件并发原子写入。
 - 更新与 macOS 权限体验优化：重做自动更新与重启衔接流程（左下角悬浮更新卡片与重启过渡遮罩，保留手动下载）；完善 macOS 权限检测、设置页管理面板与 Agent 对话顶部快捷权限浮层，非 macOS 平台访问该设置页自动回退以避免空白。
 - 全站界面走查与细节打磨：将 Agent 小队页头收拢为单行并新增 `ⓘ` 目标浮层，优化中文头像简写、移除选中项圆角蓝条及预览裸露 Markdown / 空闲冗余标签，重做团队沙盒与 Token 统计弹窗为单行横向布局；精简多页冗余引导副标题，修正内置原生 Agent 的 `Native` 徽章与 `MarkdownText` 对 `*/v1/*` 的解析异常；修复资产脑图与全局 `.field select` 下拉箭头重复平铺、浏览器空态居中与被动代理「更多设置」链接样式，并同步补齐 8 种次要语言词条。
