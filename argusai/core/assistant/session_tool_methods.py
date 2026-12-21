@@ -283,17 +283,42 @@ class SessionToolMethodsMixin:
             concurrency="serial",
         )
         self.registry.register(
+            "list_agent_runtimes",
+            (
+                "List configured local Agent runtimes (ACP runtimes such as Codex or Claude Code) "
+                "with enabled and availability status so you can choose a valid runtime_id before "
+                "calling spawn_external_agent or team_add_member(backend='acp')."
+            ),
+            {
+                "include_disabled": {
+                    "type": "boolean",
+                    "description": "Include disabled runtimes in the listing.",
+                    "default": False,
+                },
+                "include_native": {
+                    "type": "boolean",
+                    "description": "Include built-in native ArgusAI runtime entries.",
+                    "default": False,
+                },
+            },
+            self.list_agent_runtimes_tool,
+            risk="low",
+            kind="polling",
+            dedupe=False,
+        )
+        self.registry.register(
             "spawn_external_agent",
             (
                 "Create a durable child Agent backed by an explicitly selected local ACP runtime. "
-                "This always requires user confirmation and never silently falls back to the native "
-                "ArgusAI provider. Use only when the user requested a local coding Agent or the "
-                "runtime provides a clearly useful specialization."
+                "Follows the current session's confirmation and auto-approve settings and never "
+                "silently falls back to the native ArgusAI provider. Call list_agent_runtimes first "
+                "when you need an enabled runtime_id. Use when the user asks for a local coding "
+                "Agent (e.g. Codex, Claude Code) or the runtime provides a clear specialization."
             ),
             {
                 "runtime_id": {
                     "type": "string",
-                    "description": "Enabled ACP runtime id from the configured local Agent catalogue.",
+                    "description": "Enabled ACP runtime id from list_agent_runtimes.",
                 },
                 "role": {"type": "string", "description": "Child Agent specialty"},
                 "objective": {"type": "string", "description": "One concrete, judgeable objective"},
@@ -2152,6 +2177,42 @@ class SessionToolMethodsMixin:
             scope_ref=str(scope_ref or ""),
             context=str(context or ""),
         )
+
+    def list_agent_runtimes_tool(
+        self,
+        include_disabled: bool = False,
+        include_native: bool = False,
+    ) -> dict[str, Any]:
+        api = getattr(self.registry, "api", None)
+        settings_mgr = getattr(api, "settings_mgr", None)
+        if settings_mgr is None:
+            return {
+                "ok": False,
+                "error": "agent runtime settings are unavailable",
+                "runtimes": [],
+            }
+        from argusai.core.agent_runtimes import probe_agent_runtime, runtime_configs
+
+        settings = settings_mgr.get()
+        configured = runtime_configs(getattr(settings, "agent_runtimes", None))
+        rows: list[dict[str, Any]] = []
+        for item in configured:
+            if not include_native and item.backend != "acp":
+                continue
+            if not include_disabled and not item.enabled:
+                continue
+            probe = probe_agent_runtime(item)
+            rows.append({
+                "id": item.id,
+                "name": item.name,
+                "backend": item.backend,
+                "enabled": bool(item.enabled),
+                "available": bool(probe.available),
+                "notes": item.notes,
+                "error_code": probe.error_code,
+                "error": probe.error,
+            })
+        return {"ok": True, "runtimes": rows}
 
     def spawn_external_agent_tool(
         self,

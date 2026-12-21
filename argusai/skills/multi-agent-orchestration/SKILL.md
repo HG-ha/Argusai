@@ -8,10 +8,14 @@ trigger-keywords:
   - "多.?Agent|多智能体|子.?Agent|子智能体|并行.?Agent|任务委派|独立.?Agent"
   - "全面.*(检查|审查|审计|优化|分析|排查)|完整.*(检查|审查|分析|流程)|多个.*(模块|方面|目标|界面)"
   - "组队|团队|小队|分队|战队|一支队|一个队"
+  - "\\b(codex|claude\\s*code|cursor|antigravity|acp)\\b"
+  - "外部.?Agent|本地.?Agent"
 trigger-tools:
   - run_subagent
   - spawn_agent
   - spawn_team
+  - list_agent_runtimes
+  - spawn_external_agent
   - team_list
   - team_get
   - team_chat_get
@@ -45,6 +49,7 @@ the word "team" alone.
 |---|---|---|---|
 | 小队 / 团队 / 建队 / 看团队 / 让团队做某事 / the Team sidebar | `team_create`, `team_add_member`, `team_message_send` | Team menu, across chats | Yes, in the group room |
 | Split **this** task into parallel workers | `spawn_agent`, or `spawn_team` for a named one-off squad | This chat only | No |
+| Delegate to a local coding Agent (Codex, Claude Code, etc.) | `list_agent_runtimes` → `spawn_external_agent` (or `team_add_member` with `backend="acp"`) | This chat or Team sidebar | Team only |
 | One short investigation whose answer you need now | `run_subagent` | This chat, sync | No |
 
 If the user names an existing team, calls a role such as static-analyst, or
@@ -189,6 +194,15 @@ are heterogeneous or should start at different times.
 - Presets: `web_audit`, `recon_sweep`, `reverse_triage`. Readonly unless a role sets `permission: "scoped"` and `requested_tools`.
 - `scope_ref` is optional. Spawning is the authorization for that whitelist; engagement and `Target.in_scope` still apply.
 - Afterwards use `list_agents`, `send_agent_input`, `pause_agent`, `resume_agent`, `close_agent`.
+
+## External local Agents (ACP)
+
+When the user asks for Codex, Claude Code, or another configured local coding Agent — or when an enabled ACP runtime provides a clear specialization:
+
+1. Call `list_agent_runtimes()` first to get enabled and available `runtime_id` values. Never guess a `runtime_id`.
+2. For a one-off task in this chat, call `spawn_external_agent(runtime_id=..., role=..., objective=..., use_worktree=...)`. Set `use_worktree=true` when the Agent should edit code in an isolated git worktree.
+3. For a standing Team-sidebar member, call `team_add_member(team_id=..., role=..., objective=..., backend="acp", runtime_id=..., use_worktree=...)`.
+4. `spawn_external_agent` follows the session's existing confirmation and auto-approve settings and never silently falls back to the native ArgusAI provider. If no matching ACP runtime is enabled or available, tell the user what is missing instead of substituting a native Agent.
 
 ## Safety and limitations
 

@@ -464,7 +464,8 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "kb_suggest_cleanup",
         "user_profile_read", "user_profile_suggest_update", "user_profile_apply_update",
         "stop_for_user_decision", "stop_for_user_decision_batch", "wait_for_duration",
-        "run_subagent", "spawn_agent", "spawn_team", "send_agent_input", "pause_agent", "resume_agent",
+        "run_subagent", "spawn_agent", "spawn_team", "list_agent_runtimes", "spawn_external_agent",
+        "send_agent_input", "pause_agent", "resume_agent",
         "wait_for_agents", "list_agents", "get_agent", "close_agent",
         "background_job_status", "background_job_list", "background_job_cancel",
         # Generic file I/O. These stay in the always keyword bucket so
@@ -513,6 +514,8 @@ ALWAYS_LOADED_TOOLS: tuple[str, ...] = (
 ALWAYS_LOADED_AGENT_TOOLS: tuple[str, ...] = (
     "run_subagent",
     "spawn_agent",
+    "list_agent_runtimes",
+    "spawn_external_agent",
     "send_agent_input",
     "pause_agent",
     "resume_agent",

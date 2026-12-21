@@ -56,3 +56,73 @@ def test_proxy_group_tool_names_are_registered() -> None:
     # The old dangling names must be gone.
     assert "import_proxy_har" not in TOOL_GROUPS["proxy"]
     assert "import_proxy_burp_log" not in TOOL_GROUPS["proxy"]
+
+
+def test_spawn_external_agent_follows_standard_auto_approve() -> None:
+    from argusai.core.assistant.session import AssistantSession
+    from argusai.core.assistant.tools import ToolRegistry
+
+    assert "spawn_external_agent" in _CONFIRM_TOOLS
+    assert "spawn_external_agent" not in _NO_AUTO_APPROVE_TOOLS
+    session = AssistantSession(registry=ToolRegistry(), ai_provider=object())
+    assert session._tool_auto_approved("spawn_external_agent") is False
+    session.set_auto_approve_all(True, include_high_risk=False)
+    assert "spawn_external_agent" in session.auto_approve_tools()
+    assert session._tool_auto_approved("spawn_external_agent") is True
+
+
+def test_list_agent_runtimes_filters_and_redacts_secrets(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from argusai.core.assistant.session import AssistantSession
+    from argusai.core.assistant.tools import ToolRegistry
+
+    fake_runtimes = [
+        {
+            "id": "codex-acp",
+            "name": "Codex",
+            "backend": "acp",
+            "enabled": True,
+            "command": "/secret/path/codex",
+            "args": ["--token", "secret-arg"],
+            "env": {"API_KEY": "super-secret"},
+            "notes": "local coding agent",
+        },
+        {
+            "id": "disabled-acp",
+            "name": "Disabled",
+            "backend": "acp",
+            "enabled": False,
+            "command": "disabled-bin",
+        },
+    ]
+    fake_api = SimpleNamespace(
+        settings_mgr=SimpleNamespace(
+            get=lambda: SimpleNamespace(agent_runtimes=fake_runtimes),
+        ),
+    )
+    registry = ToolRegistry()
+    registry.api = fake_api
+    session = AssistantSession(registry=registry, ai_provider=object())
+    monkeypatch.setattr(
+        "argusai.core.agent_runtimes.probe_agent_runtime",
+        lambda item: SimpleNamespace(
+            available=(item.id == "codex-acp"),
+            error_code="",
+            error="",
+        ),
+    )
+    assert "list_agent_runtimes" in session.registry._tools
+    res = session.list_agent_runtimes_tool()
+    assert res["ok"] is True
+    by_id = {row["id"]: row for row in res["runtimes"]}
+    assert "codex-acp" in by_id
+    assert "disabled-acp" not in by_id
+    assert by_id["codex-acp"]["available"] is True
+    for row in res["runtimes"]:
+        assert "env" not in row
+        assert "command" not in row
+        assert "args" not in row
+    assert "super-secret" not in str(res)
+    res_all = session.list_agent_runtimes_tool(include_disabled=True)
+    assert "disabled-acp" in {row["id"] for row in res_all["runtimes"]}

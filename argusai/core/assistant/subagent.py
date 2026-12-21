@@ -26,6 +26,7 @@ _AGENT_CONTROL_TOOLS = {
     "run_subagent",
     "spawn_agent",
     "spawn_team",
+    "list_agent_runtimes",
     "spawn_external_agent",
     "send_agent_input",
     "pause_agent",

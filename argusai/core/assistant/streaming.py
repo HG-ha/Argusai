@@ -920,6 +920,9 @@ _WRITE_TOOLS = {
 
 _CONFIRM_TOOLS = _WRITE_TOOLS | {
     "cron_upsert", "cron_set_enabled", "cron_delete", "local_attack_surface_snapshot",
+    # Launching an independent local ACP Agent stays confirmable by default and
+    # follows the session's existing auto-approve / no-confirm settings.
+    "spawn_external_agent",
     "http_probe", "payload_probe", "browser_probe", "browser_evaluate", "ping_host", "dns_lookup",
     "trace_route", "http_curl", "http_request_impersonate", "whois_lookup", "nmap_scan", "browser_trace",
     "network_discover_hosts", "network_scan_ports", "network_fingerprint_services", "network_profile_host",
@@ -1139,9 +1142,6 @@ _NO_AUTO_APPROVE_TOOLS = {
     "install_proxy_ca", "uninstall_proxy_ca",
     # Patching an executable is destructive — always double-confirm.
     "binary_patch",
-    # Launching an independent local Agent hands a third-party process a
-    # workspace plus an MCP capability projection; every spawn is explicit.
-    "spawn_external_agent",
     # Installs JS that runs in managed Node on every matching captured flow.
     "proxy_decrypt_script_rule_save",
     # Installs a rule that actively edits or blocks live proxied traffic.
