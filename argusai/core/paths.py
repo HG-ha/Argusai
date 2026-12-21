@@ -29,6 +29,7 @@ SUBDIR_SESSION_VAULT = "session_vault"
 SUBDIR_USER_TODOS = "user_todos"
 SUBDIR_ASSISTANT_CRON = "assistant_cron"
 SUBDIR_CHANNELS = "channels"
+SUBDIR_SKILLS = "skills"
 SUBDIR_LOGS = "logs"
 
 # ``logs`` is deliberately NOT part of this tuple: the data_root migration
@@ -47,6 +48,7 @@ PERSISTENT_DATA_SUBDIRS: tuple[str, ...] = (
     SUBDIR_USER_TODOS,
     SUBDIR_ASSISTANT_CRON,
     SUBDIR_CHANNELS,
+    SUBDIR_SKILLS,
 )
 
 
@@ -171,6 +173,10 @@ class PathManager:
         return Path(self.data_root) / SUBDIR_CHANNELS
 
     @property
+    def skills_dir(self) -> Path:
+        return Path(self.data_root) / SUBDIR_SKILLS
+
+    @property
     def logs_dir(self) -> Path:
         return Path(self.data_root) / SUBDIR_LOGS
 
@@ -205,6 +211,7 @@ class PathManager:
             self.user_todos_dir,
             self.assistant_cron_dir,
             self.channels_dir,
+            self.skills_dir,
             self.logs_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)

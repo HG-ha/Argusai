@@ -407,6 +407,8 @@ def _tool_risk(name: str) -> str:
                 "user_todo_bulk_delete",
                 "binary_patch",
                 "spawn_external_agent",
+                "skill_run_script",
+                "skill_save", "skill_save_file", "skill_delete",
                 "user_profile_apply_update",
                 # Persists a JS decryptor that runs in managed Node on every matching flow.
                 "proxy_decrypt_script_rule_save",

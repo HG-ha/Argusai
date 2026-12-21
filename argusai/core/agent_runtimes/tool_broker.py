@@ -36,6 +36,7 @@ ACP_CORE_TOOL_NAMES: tuple[str, ...] = (
     "skill_list",
     "skill_search",
     "skill_read",
+    "skill_read_resource",
     "get_app_snapshot",
     "target_map_get",
     "target_map_upsert",

@@ -43,6 +43,8 @@ class SkillDoc:
     trigger_tools: set[str] = field(default_factory=set)
     trigger_keywords: list[str] = field(default_factory=list)
     inject_priority: int = 0
+    enabled: bool = True
+    source: str = "builtin"
 
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
@@ -56,50 +58,39 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     return meta, m.group(2).strip()
 
 
-def _load_skill_docs() -> list[SkillDoc]:
+def _load_skill_docs(*, user_dir: Path | str | None = None) -> list[SkillDoc]:
+    from .skill_store import load_all_skills
+
+    records = load_all_skills(
+        user_dir=user_dir,
+        builtin_dir=SKILLS_DIR,
+        include_disabled=True,
+    )
     skills: list[SkillDoc] = []
-    if not SKILLS_DIR.exists():
-        return skills
-    for d in sorted(SKILLS_DIR.iterdir()):
-        if not d.is_dir():
-            continue
-        skill_md = d / "SKILL.md"
-        if not skill_md.exists():
-            continue
-        meta, body = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
-        name = meta.get("name") or d.name
-        description = meta.get("description") or ""
-        if not description:
-            description = body.strip().split("\n")[0] if body else name
-        raw_trigger_tools = meta.get("trigger-tools") or meta.get("trigger_tools") or []
-        if isinstance(raw_trigger_tools, str):
-            trigger_tools = {x.strip() for x in raw_trigger_tools.split(",") if x.strip()}
-        elif isinstance(raw_trigger_tools, list):
-            trigger_tools = {str(x).strip() for x in raw_trigger_tools if str(x).strip()}
-        else:
-            trigger_tools = set()
-        raw_trigger_keywords = meta.get("trigger-keywords") or meta.get("trigger_keywords") or []
-        if isinstance(raw_trigger_keywords, str):
-            trigger_keywords = [x.strip() for x in raw_trigger_keywords.split(",") if x.strip()]
-        elif isinstance(raw_trigger_keywords, list):
-            trigger_keywords = [str(x).strip() for x in raw_trigger_keywords if str(x).strip()]
-        else:
-            trigger_keywords = []
-        inject_priority = int(meta.get("inject-priority") or meta.get("inject_priority") or 0)
+    for rec in records:
         skills.append(SkillDoc(
-            name=name,
-            description=description,
-            body=body,
-            disable_model_invocation=bool(meta.get("disable-model-invocation")),
-            user_invocable=meta.get("user-invocable", True) is not False,
-            trigger_tools=trigger_tools,
-            trigger_keywords=trigger_keywords,
-            inject_priority=inject_priority,
+            name=str(rec.get("name") or rec.get("dir_name") or ""),
+            description=str(rec.get("description") or ""),
+            body=str(rec.get("body") or ""),
+            disable_model_invocation=bool(rec.get("disable_model_invocation")),
+            user_invocable=rec.get("user_invocable", True) is not False,
+            trigger_tools=set(rec.get("trigger_tools") or ()),
+            trigger_keywords=list(rec.get("trigger_keywords") or ()),
+            inject_priority=int(rec.get("inject_priority") or 0),
+            enabled=bool(rec.get("enabled", True)),
+            source=str(rec.get("source") or "builtin"),
         ))
     return skills
 
 
 _SKILL_DOCS = _load_skill_docs()
+
+
+def reload_skills(*, user_dir: Path | str | None = None) -> list[SkillDoc]:
+    """Hot-reload built-in + user skills in place so existing imports stay live."""
+    fresh = _load_skill_docs(user_dir=user_dir)
+    _SKILL_DOCS[:] = fresh
+    return _SKILL_DOCS
 
 # ---------------------------------------------------------------------------
 # Tool groups — for context-aware progressive disclosure of tool schemas
@@ -115,7 +106,8 @@ TOOL_GROUPS: dict[str, list[str]] = {
     "workflow": [
         "domain_inventory", "asset_ref_normalize", "tool_adapter_inventory",
         "external_tool_inventory", "external_tool_install_plan", "plan_pentest", "tool_search",
-        "skill_list", "skill_search", "skill_read",
+        "skill_list", "skill_search", "skill_read", "skill_read_resource", "skill_run_script",
+        "skill_save", "skill_save_file", "skill_delete", "skill_set_enabled",
         "set_todos", "add_todos", "update_todo", "complete_todo_with_refs", "create_validation_todo", "assessment_plan_snapshot", "list_todos", "clear_todos",
         "user_todo_create", "user_todo_list", "user_todo_update", "user_todo_complete", "user_todo_delete",
         "user_profile_read", "user_profile_suggest_update", "user_profile_apply_update",
@@ -449,7 +441,8 @@ TOOL_GROUPS: dict[str, list[str]] = {
     ],
     "always": [
         "get_app_snapshot", "list_checks", "launch_chrome", "plan_pentest",
-        "tool_search", "invoke_catalogue_tool", "skill_list", "skill_search", "skill_read", "domain_inventory", "asset_ref_normalize",
+        "tool_search", "invoke_catalogue_tool", "skill_list", "skill_search", "skill_read", "skill_read_resource", "skill_run_script",
+        "skill_save", "skill_save_file", "skill_delete", "skill_set_enabled", "domain_inventory", "asset_ref_normalize",
         "tool_adapter_inventory", "external_tool_inventory",
         "search_memory", "search_all_memory", "read_assistant_session",
         "list_session_messages", "read_session_message",
@@ -1295,6 +1288,42 @@ EXPLICIT_SCHEMAS: dict[str, dict[str, Any]] = {
         "line_offset": {"type": "integer", "description": "0-based line offset into the skill body. Used with line_limit.", "default": 0},
         "line_limit": {"type": "integer", "description": "Maximum lines to return. When > 0, line paging takes precedence over offset/max_chars.", "default": 0},
         "heading": {"type": "string", "description": "Optional exact Markdown heading title to read, e.g. 'GraphQL'. Takes precedence over line and character paging.", "default": ""},
+    },
+    "skill_read_resource": {
+        "name": {"type": "string", "description": "Skill name or directory name."},
+        "path": {"type": "string", "description": "Relative POSIX path inside scripts/, references/, or assets/ (e.g. 'references/guide.md')."},
+        "max_chars": {"type": "integer", "description": "Maximum characters to return.", "default": 24000},
+        "offset": {"type": "integer", "description": "0-based character offset.", "default": 0},
+    },
+    "skill_run_script": {
+        "name": {"type": "string", "description": "Enabled skill name or directory name."},
+        "script": {"type": "string", "description": "Script path under scripts/ (e.g. 'check.py' or 'scripts/check.py')."},
+        "args": {"type": "array", "items": {"type": "string"}, "description": "Optional CLI arguments passed to the script (no shell expansion).", "default": []},
+        "timeout_seconds": {"type": "integer", "description": "Execution timeout in seconds (1-300).", "default": 60},
+    },
+    "skill_save": {
+        "name": {"type": "string", "description": "Skill slug/id (letters, digits, '.', '_', '-')."},
+        "description": {"type": "string", "description": "Short purpose and trigger condition (required unless raw is provided).", "default": ""},
+        "body": {"type": "string", "description": "Markdown instructions body (keep SKILL.md under 300 lines; put heavy details in references/ via skill_save_file).", "default": ""},
+        "raw": {"type": "string", "description": "Optional full SKILL.md text including YAML frontmatter; overrides description/body when supplied.", "default": ""},
+        "trigger_keywords": {"type": "array", "items": {"type": "string"}, "description": "Optional regex patterns for per-turn pointer matching.", "default": []},
+        "trigger_tools": {"type": "array", "items": {"type": "string"}, "description": "Optional tool names that surface this skill.", "default": []},
+        "inject_priority": {"type": "integer", "description": "Optional matching priority.", "default": 0},
+        "disable_model_invocation": {"type": "boolean", "description": "Prevent automatic model invocation.", "default": False},
+        "user_invocable": {"type": "boolean", "description": "Allow user invocation.", "default": True},
+    },
+    "skill_save_file": {
+        "name": {"type": "string", "description": "Skill name or directory name (creates a user override copy if built-in)."},
+        "path": {"type": "string", "description": "Relative POSIX path under scripts/, references/, or assets/ (e.g. 'references/checklist.md' or 'scripts/check.py')."},
+        "content": {"type": "string", "description": "UTF-8 file content."},
+    },
+    "skill_delete": {
+        "name": {"type": "string", "description": "Skill name or directory name."},
+        "path": {"type": "string", "description": "Optional relative file path under scripts/, references/, or assets/. Omit to delete a custom skill or revert an override back to built-in.", "default": ""},
+    },
+    "skill_set_enabled": {
+        "name": {"type": "string", "description": "Skill name or directory name."},
+        "enabled": {"type": "boolean", "description": "True to enable, false to disable."},
     },
     "kb_search": {
         "query": {"type": "string", "description": "Keyword query (title/tags/applies_to/trigger_terms are searched)."},
@@ -3271,6 +3300,8 @@ def _select_matched_skills(message: str) -> list[SkillDoc]:
     """
     ranked: list[tuple[int, int, str, SkillDoc]] = []
     for sd in _SKILL_DOCS:
+        if not sd.enabled:
+            continue
         score = _skill_match_score(sd, message)
         if score <= 0:
             continue
@@ -3759,15 +3790,19 @@ def _skills_playbook_section(skill_docs_text: str) -> str:
             "e.g. `pentest sqli`, `js reverse sign`, `session sandbox`) and `skill_read` "
             "the best result BEFORE improvising. You MUST NOT improvise methodology from memory.",
         ]
-    return "\n".join([
+    sections = [
         *lines,
-        "- Project runbooks live in Skills (`skill_list` / `skill_search` / `skill_read`). "
+        "- Project runbooks live in Skills (`skill_list` / `skill_search` / `skill_read` / `skill_read_resource`). "
         "Most tasks have a dedicated workflow skill (pentest, SQLi, JS reverse, sandbox, OOB, proxy, etc.); "
         "the full catalogue is below.",
         "- Todos are optional (see **Todos and progress**): only call `set_todos` when an explicit plan helps.",
         "- Do not skip skill discovery because you \"already know\" the workflow — re-check when scope or domain changes.",
         "- Vague requests (`look at this`, `check`, `看下`) still need `skill_search` if you are about to run a multi-step security workflow.",
-    ])
+    ]
+    catalogue = _skill_catalogue_index()
+    if catalogue:
+        sections.extend(["", catalogue])
+    return "\n".join(sections)
 
 
 # Domains that are agent-control plumbing rather than user-facing capability
@@ -3784,7 +3819,7 @@ def _skill_catalogue_index() -> str:
     """
     rows: list[str] = []
     for sd in sorted(_SKILL_DOCS, key=lambda s: s.name):
-        if sd.disable_model_invocation:
+        if not sd.enabled or sd.disable_model_invocation:
             continue
         desc = " ".join((sd.description or "").split())
         # Keep push-breadth cheap: the full description and body remain
