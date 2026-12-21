@@ -1,5 +1,10 @@
 """Local assistant runtime registry and ACP integration."""
 
+from .acp_pool import (
+    ACPRuntimePool,
+    get_acp_runtime_pool,
+    shutdown_acp_runtime_pool,
+)
 from .acp_runtime import ACPAgentProcess, ACPClientCallbacks, test_acp_runtime
 from .acp_turn import (
     ACPTurnResult,
@@ -27,6 +32,7 @@ __all__ = [
     "ArgusAIToolBroker",
     "ACPAgentProcess",
     "ACPClientCallbacks",
+    "ACPRuntimePool",
     "ACPTurnResult",
     "ActiveACPTurn",
     "BUILTIN_AGENT_RUNTIMES",
@@ -35,6 +41,7 @@ __all__ = [
     "builtin_agent_runtimes",
     "discover_agent_runtimes",
     "fetch_acp_config_options",
+    "get_acp_runtime_pool",
     "is_synthetic_agent_chunk",
     "acp_workspace_instruction",
     "normalize_agent_runtimes",
@@ -44,6 +51,7 @@ __all__ = [
     "public_runtime_config",
     "runtime_configs",
     "run_acp_turn",
+    "shutdown_acp_runtime_pool",
     "strip_synthetic_agent_text",
     "test_acp_runtime",
 ]

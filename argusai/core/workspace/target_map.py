@@ -8,6 +8,7 @@ shares one durable, compaction-proof picture of the target.
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
 from pathlib import Path
@@ -15,6 +16,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .cases import CaseStore, _new_id, now_iso
+
+log = logging.getLogger("argusai.workspace.target_map")
 
 MAP_NODE_KINDS: frozenset[str] = frozenset({
     "target",
@@ -990,7 +993,7 @@ def notify_target_map_updated(
             payload["source"] = str(source)[:64]
         push_ui("target_map", payload)
     except Exception:
-        pass
+        log.debug("target_map notify failed for source=%s", source, exc_info=True)
 
 
 _PASSIVE_DISCOVERY_TOOLS: frozenset[str] = frozenset({
@@ -1303,4 +1306,4 @@ def passive_feed_target_map_from_tool(
                 source=fn_name,
             )
     except Exception:
-        pass
+        log.debug("target_map auto-upsert failed for tool=%s", fn_name, exc_info=True)

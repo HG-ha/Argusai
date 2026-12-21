@@ -888,6 +888,9 @@ EXPLICIT_SCHEMAS: dict[str, dict[str, Any]] = {
         "model": {"type": "string", "description": "Optional model override.", "default": ""},
         "approval_mode": {"type": "string", "enum": ["leader_auto", "manual"], "description": "leader_auto silently authorizes the approved whitelist; manual surfaces confirmations in Team chat.", "default": "leader_auto"},
         "allow_web_search": {"type": "boolean", "description": "Allow public web search for this member.", "default": True},
+        "backend": {"type": "string", "enum": ["native", "acp"], "description": "Execution backend: native (default) or acp (external runtime).", "default": "native"},
+        "runtime_id": {"type": "string", "description": "Optional enabled ACP runtime id when backend='acp'.", "default": ""},
+        "use_worktree": {"type": "boolean", "description": "Optional isolated git worktree for the member when supported.", "default": False},
     },
     "team_member_get": {
         "team_id": {"type": "string", "description": "Standing team id."},

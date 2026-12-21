@@ -25,6 +25,7 @@ _AI_PROVIDER_UNSET = object()
 _AGENT_CONTROL_TOOLS = {
     "run_subagent",
     "spawn_agent",
+    "spawn_team",
     "spawn_external_agent",
     "send_agent_input",
     "pause_agent",
@@ -33,6 +34,19 @@ _AGENT_CONTROL_TOOLS = {
     "list_agents",
     "get_agent",
     "close_agent",
+    "team_list",
+    "team_get",
+    "team_chat_get",
+    "team_message_send",
+    "team_create",
+    "team_update",
+    "team_delete",
+    "team_add_member",
+    "team_member_get",
+    "team_member_update",
+    "team_member_send_input",
+    "team_member_control",
+    "team_room_pass",
 }
 
 
@@ -46,11 +60,27 @@ def _create_isolated_ai_provider(parent: Any, model: str = "") -> Any:
     if settings_mgr is None:
         raise RuntimeError("async sub-agent requires access to current AI endpoint settings")
     settings = settings_mgr.get()
-    endpoints = list(getattr(settings, "ai_endpoints", None) or [])
-    if not bool(getattr(settings, "ai_enabled", False)) or not endpoints:
+    all_endpoints = [
+        endpoint
+        for endpoint in list(getattr(settings, "ai_endpoints", None) or [])
+        if getattr(endpoint, "enabled", True) is not False
+    ]
+    if not bool(getattr(settings, "ai_enabled", False)) or not all_endpoints:
         raise RuntimeError("async sub-agent cannot create an isolated AI provider from current settings")
     requested_raw = str(model or "").strip()
+    if not requested_raw:
+        parent_sel = getattr(parent, "native_model_selection", None)
+        if isinstance(parent_sel, dict):
+            ep = str(parent_sel.get("endpoint") or "").strip()
+            md = str(parent_sel.get("model") or "").strip()
+            if ep and md:
+                requested_raw = f"{ep}::{md}"
+            elif md:
+                requested_raw = md
+        elif isinstance(parent_sel, str):
+            requested_raw = parent_sel.strip()
     requested_model = requested_raw.lower()
+    endpoints = list(all_endpoints)
     if "::" in requested_raw:
         from dataclasses import replace
 
@@ -58,25 +88,33 @@ def _create_isolated_ai_provider(parent: Any, model: str = "") -> Any:
         endpoint_name = endpoint_name.strip().lower()
         exact_model = exact_model.strip()
         selected = [
-            endpoint
-            for endpoint in endpoints
+            replace(endpoint, model=exact_model)
+            for endpoint in all_endpoints
             if str(getattr(endpoint, "name", "") or "").strip().lower() == endpoint_name
         ]
         if not selected or not exact_model:
             raise RuntimeError(f"requested sub-agent endpoint/model is not configured: {model}")
-        endpoints = [replace(endpoint, model=exact_model) for endpoint in selected]
-    elif requested_model:
-        endpoints = [
+        fallbacks = [
             endpoint
-            for endpoint in endpoints
+            for endpoint in all_endpoints
+            if str(getattr(endpoint, "name", "") or "").strip().lower() != endpoint_name
+        ]
+        endpoints = [*selected, *fallbacks]
+    elif requested_model:
+        matched = [
+            endpoint
+            for endpoint in all_endpoints
             if requested_model
             in {
                 str(getattr(endpoint, "model", "") or "").strip().lower(),
                 str(getattr(endpoint, "name", "") or "").strip().lower(),
             }
         ]
-        if not endpoints:
+        if not matched:
             raise RuntimeError(f"requested sub-agent model is not configured: {model}")
+        matched_ids = {id(ep) for ep in matched}
+        fallbacks = [ep for ep in all_endpoints if id(ep) not in matched_ids]
+        endpoints = [*matched, *fallbacks]
     from argusai.core.ai import create_provider
 
     return create_provider(endpoints=endpoints)
@@ -108,6 +146,65 @@ def _build_child_registry(parent_registry: ToolRegistry, allowed: set[str]) -> T
     for name, tool in parent_registry._tools.items():
         if name in allowed:
             child._tools[name] = tool
+    return child
+
+
+def build_child_session(
+    parent: Any,
+    *,
+    registry: ToolRegistry,
+    ai_provider: Any,
+    depth: int,
+    timeout_seconds: int = _SUBAGENT_TIMEOUT_SECONDS,
+    approval_mode: str = "leader_auto",
+    allow_web_search: bool = True,
+    current_case_id: str = "",
+    engagement_declaration: dict[str, Any] | None = None,
+    child: Any = None,
+) -> Any:
+    """Create (or finalize a restored) child ``AssistantSession`` with shared guards."""
+    from .session import AssistantSession
+
+    if child is None:
+        child = AssistantSession(
+            registry=registry,
+            ai_provider=ai_provider,
+            kb=getattr(parent, "kb", None),
+        )
+    child._subagent_depth = int(depth)
+    child._turn_deadline_override_seconds = timeout_seconds
+    # Child must never re-offer delegation. AssistantSession re-registers
+    # control tools on construction, so strip the whole set — not just
+    # run_subagent — or a child can spawn_agent and nest.
+    for name in _AGENT_CONTROL_TOOLS:
+        child.registry._tools.pop(name, None)
+    norm_approval = (
+        "manual"
+        if str(approval_mode or "").strip().lower() == "manual"
+        else "leader_auto"
+    )
+    child._team_approval_mode = norm_approval
+    if norm_approval != "manual":
+        child._seed_unattended_child_auto_approve()
+        child._auto_approve_tools = {
+            name
+            for name in (
+                set(getattr(child, "_auto_approve_tools", set()) or set())
+                | set(getattr(parent, "_auto_approve_tools", set()) or set())
+            )
+            if name in child.registry._tools
+        }
+        child._auto_approve_permissions = (
+            set(getattr(child, "_auto_approve_permissions", set()) or set())
+            | set(getattr(parent, "_auto_approve_permissions", set()) or set())
+        )
+    child.allow_web_search = bool(allow_web_search)
+    child.engagement_declaration = (
+        dict(engagement_declaration)
+        if isinstance(engagement_declaration, dict)
+        else None
+    )
+    child.current_case_id = str(current_case_id or "")
     return child
 
 
@@ -177,6 +274,8 @@ async def run_subagent(
         from .background_jobs import BackgroundJobStore
         import asyncio
 
+        # Reuse any pre-injected store (e.g. test doubles) to preserve the
+        # run_subagent async receipt contract {ok, job_id, ...}.
         if getattr(parent, "_background_jobs", None) is None:
             parent._background_jobs = BackgroundJobStore()
         running = parent._background_jobs.running_count(name="run_subagent")
@@ -270,41 +369,25 @@ async def run_subagent(
     if mode_s != "sync":
         return {"ok": False, "error": f"unsupported mode: {mode}", "stopped_reason": "denied"}
 
-    from .session import AssistantSession
-
     allowed = set(_readonly_tool_names(parent.registry))
     child_reg = _build_child_registry(parent.registry, allowed)
     child_ai = parent.ai if _ai_provider is _AI_PROVIDER_UNSET else _ai_provider
-    child = AssistantSession(registry=child_reg, ai_provider=child_ai, kb=getattr(parent, "kb", None))
-    child._subagent_depth = depth + 1
-    child._turn_deadline_override_seconds = _SUBAGENT_TIMEOUT_SECONDS
+    child = build_child_session(
+        parent,
+        registry=child_reg,
+        ai_provider=child_ai,
+        depth=depth + 1,
+        timeout_seconds=_SUBAGENT_TIMEOUT_SECONDS,
+        approval_mode="leader_auto",
+        allow_web_search=bool(getattr(parent, "allow_web_search", True)),
+        current_case_id=str(getattr(parent, "current_case_id", "") or ""),
+        engagement_declaration=getattr(parent, "engagement_declaration", None),
+    )
     if _runtime_control is not None:
         _runtime_control["child"] = child
         cancel_event = _runtime_control.get("cancel_event")
         if cancel_event is not None and cancel_event.is_set():
             child.cancel()
-    # Child must never re-offer delegation. AssistantSession re-registers
-    # control tools on construction, so strip the whole set — not just
-    # run_subagent — or a sync child can spawn_agent and nest.
-    for name in _AGENT_CONTROL_TOOLS:
-        child.registry._tools.pop(name, None)
-    child._seed_unattended_child_auto_approve()
-    child._auto_approve_tools = {
-        name
-        for name in (
-            set(getattr(child, "_auto_approve_tools", set()) or set())
-            | set(getattr(parent, "_auto_approve_tools", set()) or set())
-        )
-        if name in child.registry._tools
-    }
-    child._auto_approve_permissions = (
-        set(getattr(child, "_auto_approve_permissions", set()) or set())
-        | set(getattr(parent, "_auto_approve_permissions", set()) or set())
-    )
-    child.allow_web_search = bool(getattr(parent, "allow_web_search", True))
-    declaration = getattr(parent, "engagement_declaration", None)
-    child.engagement_declaration = dict(declaration) if isinstance(declaration, dict) else None
-    child.current_case_id = str(getattr(parent, "current_case_id", "") or "")
 
     prompt = (
         f"[sub-agent role={role_s}]\n"
@@ -324,7 +407,12 @@ async def run_subagent(
         f"[agent-debug] event=subagent_start role={role_s!r} depth={depth + 1} "
         f"tools={len(allowed)} mode=sync"
     )
+    from argusai.core.browser.browser_pool import browser_hub_scope, child_browser_isolation
+
+    scope_id = f"subagent-{getattr(parent, '_current_turn_id', '') or int(time.time() * 1000)}-{role_s}"
     t0 = time.time()
+    scope_tok = browser_hub_scope.set(scope_id)
+    iso_tok = child_browser_isolation.set(True)
     try:
         # hide_user_message keeps the parent UI clean; child history is local.
         response = await child.chat(
@@ -342,6 +430,9 @@ async def run_subagent(
             "stopped_reason": "error",
             "rounds_used": int(getattr(child, "_current_round_index", 0) or 0),
         }
+    finally:
+        browser_hub_scope.reset(scope_tok)
+        child_browser_isolation.reset(iso_tok)
 
     text = ""
     tool_calls: list[dict[str, Any]] = []
@@ -384,8 +475,10 @@ async def run_subagent(
             uniq_artifacts.append(a)
 
     stopped = "objective_met" if status == "done" else status
+    ok = status not in {"ai_error", "error", "cancelled", "turn_deadline", "denied"}
     out = {
-        "ok": True,
+        "ok": ok,
+        "status": status,
         "role": role_s,
         "summary": summary,
         "artifacts": uniq_artifacts[:40],

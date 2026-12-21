@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
 import json
 import logging
@@ -17,14 +18,17 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .session import AssistantSession
+from .stream_hub import StreamHub
 from .streaming import _NO_AUTO_APPROVE_TOOLS
 from .subagent import (
     _AGENT_CONTROL_TOOLS,
     _SUBAGENT_TIMEOUT_SECONDS,
     _create_isolated_ai_provider,
     _readonly_tool_names,
+    build_child_session,
 )
-from .tools import ToolRegistry
+from .tools import Tool, ToolRegistry
+from .ui_protocol import normalize_block
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +55,14 @@ _PARENT_WAKE_MAX_RETRIES = 24
 _INPUT_REF_HISTORY_LIMIT = 256
 _COALESCED_INPUT_TEXT_LIMIT = 26000
 _COALESCED_INPUT_SEPARATOR = "\n\n[Next queued Team Room message]\n\n"
+_STREAM_TEXT_LIMIT = 4000
+_STREAM_PREVIEW_LIMIT = 220
+_STREAM_NOTIFY_INTERVAL_SECONDS = 0.35
+_EPHEMERAL_RECORD_KEYS = frozenset({
+    "streaming_text",
+    "streaming_status",
+    "streaming_updated_at",
+})
 _AGENT_EXECUTOR = ThreadPoolExecutor(max_workers=12, thread_name_prefix="argus-agent")
 
 # Optional UI live-push hook. The gui layer installs this at startup so child
@@ -213,6 +225,208 @@ def _sessions_root(parent: AssistantSession) -> Path | None:
     return sessions_dir / "_agents" / parent_id
 
 
+def _merge_token_usage(base: Any, delta: Any) -> dict[str, int]:
+    merged: dict[str, int] = {}
+    if isinstance(base, dict):
+        for key, value in base.items():
+            try:
+                merged[str(key)] = int(value or 0)
+            except (TypeError, ValueError):
+                continue
+    if isinstance(delta, dict):
+        for key, value in delta.items():
+            try:
+                merged[str(key)] = merged.get(str(key), 0) + int(value or 0)
+            except (TypeError, ValueError):
+                continue
+    return merged
+
+
+def _as_dict_payload(value: Any) -> dict[str, Any] | None:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith("{"):
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                return None
+            return parsed if isinstance(parsed, dict) else None
+    return None
+
+
+def _extract_structured_handoffs(
+    items: Iterable[Any],
+) -> tuple[list[str], list[dict[str, Any]], list[str]]:
+    artifacts: list[str] = []
+    findings: list[dict[str, Any]] = []
+    evidence_refs: list[str] = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        payloads: list[dict[str, Any]] = []
+        for field_name in ("result", "rawOutput", "output"):
+            candidate = _as_dict_payload(entry.get(field_name))
+            if candidate is not None:
+                payloads.append(candidate)
+        if not payloads:
+            payloads.append(entry)
+        for payload in payloads:
+            for key in ("artifact_ref", "artifact_id"):
+                ref = payload.get(key)
+                if ref:
+                    artifacts.append(str(ref))
+            for key in ("artifacts", "artifact_refs"):
+                vals = payload.get(key)
+                if isinstance(vals, list):
+                    artifacts.extend(str(v) for v in vals if v)
+            for key in ("evidence_ref", "evidence_id"):
+                ref = payload.get(key)
+                if ref:
+                    evidence_refs.append(str(ref))
+            vals = payload.get("evidence_refs")
+            if isinstance(vals, list):
+                evidence_refs.extend(str(v) for v in vals if v)
+            found = payload.get("findings")
+            if isinstance(found, list):
+                for item in found:
+                    if isinstance(item, dict):
+                        findings.append(_json_clone(item, {}))
+    return artifacts, findings, evidence_refs
+
+
+def _merge_structured_handoffs(
+    record: dict[str, Any],
+    items: Iterable[Any],
+    *,
+    limit: int = 40,
+) -> None:
+    new_artifacts, new_findings, new_evidence = _extract_structured_handoffs(items)
+    if new_artifacts:
+        existing = [str(item) for item in (record.get("artifacts") or []) if item]
+        seen = set(existing)
+        for ref in new_artifacts:
+            if ref not in seen:
+                seen.add(ref)
+                existing.append(ref)
+        record["artifacts"] = existing[:limit]
+    if new_findings:
+        existing_findings = [
+            item for item in (record.get("findings") or []) if isinstance(item, dict)
+        ]
+        seen_findings = {
+            json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
+            for item in existing_findings
+        }
+        for item in new_findings:
+            sig = json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
+            if sig not in seen_findings:
+                seen_findings.add(sig)
+                existing_findings.append(item)
+        record["findings"] = existing_findings[:limit]
+    if new_evidence:
+        existing_ev = [str(item) for item in (record.get("evidence_refs") or []) if item]
+        seen_ev = set(existing_ev)
+        for ref in new_evidence:
+            if ref not in seen_ev:
+                seen_ev.add(ref)
+                existing_ev.append(ref)
+        record["evidence_refs"] = existing_ev[:limit]
+
+
+def _prepare_team_room_context(
+    parent_id: str,
+    agent_id: str,
+    queued_item: Any,
+    turn_text: str,
+    *,
+    input_refs: list[str],
+) -> str:
+    room_provider = _TEAM_ROOM_CONTEXT
+    already_prepared = isinstance(queued_item, dict) and queued_item.get("room_context_prepared")
+    if room_provider is None or already_prepared:
+        return turn_text
+    try:
+        provider_kwargs: dict[str, Any] = {}
+        if input_refs:
+            try:
+                inspect.signature(room_provider).bind(parent_id, agent_id, input_refs=input_refs)
+            except (TypeError, ValueError):
+                pass
+            else:
+                provider_kwargs["input_refs"] = input_refs
+        room_context = str(room_provider(parent_id, agent_id, **provider_kwargs) or "").strip()
+        if room_context:
+            return room_context + "\n\n[Direct instruction for you]\n" + turn_text
+    except Exception:
+        log.debug("standing-team room context failed", exc_info=True)
+    return turn_text
+
+
+def _publish_team_room_output(
+    parent_id: str,
+    agent_id: str,
+    role: str,
+    text: str,
+    room_visibility: str,
+) -> None:
+    publisher = _TEAM_ROOM_OUTPUT
+    if publisher is None or not str(text or "").strip():
+        return
+    visibility = room_visibility if room_visibility in {"private", "group"} else None
+    try:
+        publisher(parent_id, agent_id, role, text, visibility)
+    except TypeError:
+        try:
+            publisher(parent_id, agent_id, role, text)
+        except Exception:
+            log.debug("standing-team output publish failed", exc_info=True)
+    except Exception:
+        log.debug("standing-team output publish failed", exc_info=True)
+
+
+def _rebind_tool(tool: Tool, bound_sid: str) -> Tool:
+    """Wrap a copied Tool so its executor always binds ``bound_sid`` across threads."""
+    orig_fn = tool.fn
+    if not bound_sid or not callable(orig_fn):
+        return replace(tool)
+    if inspect.iscoroutinefunction(orig_fn):
+        @functools.wraps(orig_fn)
+        async def _async_bound(*args: Any, **kwargs: Any) -> Any:
+            from .tools import tool_session_override
+
+            token = tool_session_override.set(bound_sid)
+            try:
+                return await orig_fn(*args, **kwargs)
+            finally:
+                tool_session_override.reset(token)
+
+        return replace(tool, fn=_async_bound)
+
+    @functools.wraps(orig_fn)
+    def _sync_bound(*args: Any, **kwargs: Any) -> Any:
+        from .tools import tool_session_override
+
+        token = tool_session_override.set(bound_sid)
+        try:
+            result = orig_fn(*args, **kwargs)
+        finally:
+            tool_session_override.reset(token)
+        if inspect.isawaitable(result):
+            async def _await_bound() -> Any:
+                inner_token = tool_session_override.set(bound_sid)
+                try:
+                    return await result
+                finally:
+                    tool_session_override.reset(inner_token)
+
+            return _await_bound()
+        return result
+
+    return replace(tool, fn=_sync_bound)
+
+
 def _child_registry(
     parent: AssistantSession,
     *,
@@ -236,13 +450,14 @@ def _child_registry(
     else:
         allowed = readable
 
+    bound_sid = str(session_id or "") or f"agent-{uuid.uuid4().hex}"
     child = ToolRegistry(
         api=getattr(parent_reg, "api", None),
-        session_id=str(session_id or "") or f"agent-{uuid.uuid4().hex}",
+        session_id=bound_sid,
     )
     for name, tool in parent_reg._tools.items():
         if name in allowed:
-            child._tools[name] = tool
+            child._tools[name] = _rebind_tool(tool, bound_sid)
     return child
 
 
@@ -298,6 +513,7 @@ class AgentThreadManager:
         self._condition = threading.Condition(self._lock)
         self._records: dict[str, dict[str, Any]] = {}
         self._runtimes: dict[str, dict[str, Any]] = {}
+        self._stream_hub = StreamHub()
         self._shutdown = False
         # Set by ``cancel_active`` when the parent turn is cancelled: a child
         # finishing afterwards must not re-wake the parent. Cleared on the next
@@ -328,6 +544,8 @@ class AgentThreadManager:
                     continue
                 agent_id = _safe_id(raw.get("agent_id") or path.stem, label="agent id")
                 raw["agent_id"] = agent_id
+                for key in _EPHEMERAL_RECORD_KEYS:
+                    raw.pop(key, None)
                 if str(raw.get("status") or "") in _ACTIVE_STATES:
                     raw["status"] = "paused"
                     raw["peer_resume_blocked"] = True
@@ -343,7 +561,11 @@ class AgentThreadManager:
     def _save_locked(self, record: dict[str, Any]) -> None:
         if self.root is None:
             return
-        payload = {key: value for key, value in record.items() if not str(key).startswith("_")}
+        payload = {
+            key: value
+            for key, value in record.items()
+            if not str(key).startswith("_") and key not in _EPHEMERAL_RECORD_KEYS
+        }
         path = self._path(record["agent_id"])
         tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -382,6 +604,8 @@ class AgentThreadManager:
         record["updated_at"] = _now()
         if status in _TERMINAL_STATES:
             record.pop("pending_room_visibility", None)
+        if status in _TERMINAL_STATES or status == "paused":
+            self._clear_streaming_locked(record, finish_stream=True)
         # Every fresh terminal outcome owes the parent LLM exactly one notice.
         # Recorded before persisting so a crash cannot lose the obligation.
         if status in _PARENT_NOTICE_STATES:
@@ -471,6 +695,18 @@ class AgentThreadManager:
         except (TypeError, ValueError):
             value = 12
         return max(1, min(value, 64))
+
+    def _nesting_block(self) -> dict[str, Any] | None:
+        parent = getattr(self, "parent", None)
+        depth = int(getattr(parent, "_subagent_depth", 0) or 0)
+        if depth >= 1:
+            return {
+                "ok": False,
+                "error_code": "subagent_nesting_denied",
+                "error": "child Agents cannot spawn nested Agents (max depth is 1)",
+                "depth": depth,
+            }
+        return None
 
     def _concurrency_block_locked(self) -> dict[str, Any] | None:
         running = self._active_count_locked()
@@ -692,27 +928,45 @@ class AgentThreadManager:
             "tool_calls",
             "child_session_id",
             "acp_session_id",
+            "acp_token_usage",
+            "artifacts",
+            "findings",
+            "evidence_refs",
+            "worktree_path",
+            "worktree_branch",
+            "use_worktree",
+            "requires_parent_confirmation",
+            "high_risk_tools",
             "pending_input_count",
             "pending_confirmation",
             "waiting_for_slot",
             "deferred_start",
         )
         out = {key: _json_clone(record.get(key), record.get(key)) for key in keys if key in record}
+        snapshot = record.get("child_session")
+        raw_history = snapshot.get("history") if isinstance(snapshot, dict) else []
+        visible_history = [
+            item
+            for item in (raw_history if isinstance(raw_history, list) else [])
+            if isinstance(item, dict) and not item.get("hidden") and not item.get("ui_hidden")
+        ]
+        out["history_count"] = len(visible_history)
+        streaming_text = str(record.get("streaming_text") or "")[-_STREAM_TEXT_LIMIT:]
+        out["streaming_text"] = streaming_text
+        out["streaming_preview"] = " ".join(streaming_text.split())[-_STREAM_PREVIEW_LIMIT:]
+        out["streaming_status"] = str(record.get("streaming_status") or "")
+        out["streaming_updated_at"] = float(record.get("streaming_updated_at") or 0.0)
         if include_detail:
             out["context"] = str(record.get("context") or "")
             out["events"] = _json_clone(record.get("events") or [], [])
-            snapshot = record.get("child_session")
-            history = snapshot.get("history") if isinstance(snapshot, dict) else []
-            usage = snapshot.get("token_usage_total") if isinstance(snapshot, dict) else {}
-            out["token_usage"] = _json_clone(usage or {}, {})
-            hit = int((usage or {}).get("cache_hit_tokens") or 0) if isinstance(usage, dict) else 0
-            miss = int((usage or {}).get("cache_miss_tokens") or 0) if isinstance(usage, dict) else 0
+            native_usage = snapshot.get("token_usage_total") if isinstance(snapshot, dict) else {}
+            acp_usage = record.get("acp_token_usage") if isinstance(record.get("acp_token_usage"), dict) else {}
+            usage = _merge_token_usage(native_usage, acp_usage)
+            out["token_usage"] = usage
+            hit = int(usage.get("cache_hit_tokens") or 0)
+            miss = int(usage.get("cache_miss_tokens") or 0)
             out["cache_hit_rate"] = round(100.0 * hit / (hit + miss), 1) if hit + miss > 0 else None
-            out["history"] = [
-                item
-                for item in _json_clone(history or [], [])
-                if isinstance(item, dict) and not item.get("hidden") and not item.get("ui_hidden")
-            ]
+            out["history"] = _json_clone(visible_history, [])
         return out
 
     def list(self, *, include_closed: bool = False) -> dict[str, Any]:
@@ -754,6 +1008,9 @@ class AgentThreadManager:
         approval_mode: str = "leader_auto",
         allow_web_search: bool = True,
     ) -> dict[str, Any]:
+        nesting = self._nesting_block()
+        if nesting is not None:
+            return nesting
         role_s = str(role or "").strip()
         objective_s = str(objective or "").strip()
         permission_s = str(permission or "readonly").strip().lower()
@@ -856,6 +1113,9 @@ class AgentThreadManager:
         unchanged: each child runs its own scope/permission checks and high-risk
         tools still confirm.
         """
+        nesting = self._nesting_block()
+        if nesting is not None:
+            return nesting
         mission = str(objective or "").strip()
         if not mission:
             return {"ok": False, "error": "team objective is required"}
@@ -919,8 +1179,16 @@ class AgentThreadManager:
         permission: str = "readonly",
         scope_ref: str = "",
         requested_tools: Iterable[str] = (),
+        team: str = "",
+        start_immediately: bool = True,
+        approval_mode: str = "leader_auto",
+        allow_web_search: bool = True,
+        use_worktree: bool = False,
     ) -> dict[str, Any]:
         """Create a durable child thread backed by one configured ACP runtime."""
+        nesting = self._nesting_block()
+        if nesting is not None:
+            return nesting
         role_s = str(role or "").strip()
         objective_s = str(objective or "").strip()
         runtime_key = str(runtime_id or "").strip()
@@ -973,16 +1241,18 @@ class AgentThreadManager:
             }
         with self._lock:
             blocked = self._concurrency_block_locked()
-            if blocked is not None:
+            if blocked is not None and start_immediately:
                 return blocked
             agent_id = f"agent-{uuid.uuid4().hex}"
             timestamp = _now()
+            parent_session_id = str(getattr(self.parent.registry, "session_id", "") or "")
             record: dict[str, Any] = {
                 "version": 1,
                 "agent_id": agent_id,
-                "parent_session_id": str(getattr(self.parent.registry, "session_id", "") or ""),
+                "parent_session_id": parent_session_id,
                 "backend": "acp",
                 "runtime_id": runtime_key,
+                "team": str(team or "")[:80],
                 "role": role_s[:120],
                 "objective": objective_s[:8000],
                 "context": str(context or "")[:24000],
@@ -992,30 +1262,39 @@ class AgentThreadManager:
                 "permission": permission_s,
                 "scope_ref": str(scope_ref or "")[:1000],
                 "requested_tools": requested,
-                "status": "queued",
-                "status_message": "Queued",
+                "approval_mode": (
+                    "manual"
+                    if str(approval_mode or "").lower() == "manual"
+                    else "leader_auto"
+                ),
+                "allow_web_search": bool(allow_web_search),
+                "use_worktree": bool(use_worktree),
+                "status": "queued" if start_immediately else "paused",
+                "status_message": "Queued" if start_immediately else "Waiting for first team command",
                 "created_at": timestamp,
                 "updated_at": timestamp,
                 "summary": "",
                 "stopped_reason": "",
                 "tool_calls": 0,
-                "pending_inputs": [_agent_prompt({
-                    "role": role_s,
-                    "objective": objective_s,
-                    "context": str(context or ""),
-                    "expected_output": str(expected_output or ""),
-                    "permission": permission_s,
-                    "scope_ref": str(scope_ref or ""),
-                })],
-                "pending_input_count": 1,
+                "pending_inputs": [],
+                "pending_input_count": 0,
+                "deferred_start": not bool(start_immediately),
                 "events": [],
                 "acp_session_id": "",
             }
-            self._append_event_locked(record, "agent_created", {"backend": "acp"})
+            if start_immediately:
+                record["pending_inputs"].append(_agent_prompt(record))
+                record["pending_input_count"] = 1
+            self._append_event_locked(
+                record,
+                "agent_created" if start_immediately else "agent_staged",
+                {"backend": "acp", "start_immediately": bool(start_immediately)},
+            )
             self._records[agent_id] = record
             self._save_locked(record)
             self._suppress_wake = False
-            self._start_locked(agent_id)
+            if start_immediately:
+                self._start_locked(agent_id)
             self._notify_ui(record)
             return {"ok": True, "agent": self._projection(record)}
 
@@ -1070,16 +1349,166 @@ class AgentThreadManager:
         self._start_waiting_peer_inputs_locked()
         self._condition.notify_all()
 
+    def read_stream(self, agent_id: str, offset: int = 0) -> dict[str, Any]:
+        """Read buffered live stream events for one child Agent."""
+        try:
+            safe_id = _safe_id(agent_id, label="agent id")
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "events": [],
+                "next": max(0, int(offset or 0)),
+                "done": True,
+            }
+        return self._stream_hub.read(f"agent:{safe_id}", offset)
+
+    def _ensure_stream(self, agent_id: str, *, reopen: bool = False) -> str:
+        stream_key = f"agent:{agent_id}"
+        stream = self._stream_hub.get(stream_key)
+        if stream is None:
+            try:
+                stream = self._stream_hub.create(stream_key, agent_id)
+            except ValueError:
+                stream = self._stream_hub.get(stream_key)
+        if reopen and stream is not None:
+            with stream["lock"]:
+                stream["done"] = False
+        return stream_key
+
+    def _clear_streaming_locked(
+        self,
+        record: dict[str, Any],
+        *,
+        finish_stream: bool = False,
+    ) -> None:
+        for key in _EPHEMERAL_RECORD_KEYS:
+            record.pop(key, None)
+        if finish_stream:
+            agent_id = str(record.get("agent_id") or "")
+            hub = getattr(self, "_stream_hub", None)
+            if agent_id and hub is not None:
+                hub.finish(f"agent:{agent_id}")
+
+    def _record_stream_delta(
+        self,
+        agent_id: str,
+        text: str,
+        notify_state: dict[str, float],
+    ) -> None:
+        if not text:
+            return
+        stream_key = self._ensure_stream(agent_id)
+        self._stream_hub.publish(
+            stream_key,
+            {
+                "type": "delta",
+                "text": text,
+                "kind": "text_chunk",
+                "data": {"text": text},
+            },
+        )
+        now = _now()
+        notify_record: dict[str, Any] | None = None
+        with self._lock:
+            live = self._records.get(agent_id)
+            if live is None:
+                return
+            combined = str(live.get("streaming_text") or "") + text
+            live["streaming_text"] = combined[-_STREAM_TEXT_LIMIT:]
+            live["streaming_updated_at"] = now
+            live["updated_at"] = now
+            mono = time.monotonic()
+            if mono - notify_state["last_notify"] >= _STREAM_NOTIFY_INTERVAL_SECONDS:
+                notify_state["last_notify"] = mono
+                notify_record = live
+        if notify_record is not None:
+            self._notify_ui(notify_record)
+
+    def _record_stream_status(
+        self,
+        agent_id: str,
+        text: str,
+        notify_state: dict[str, float],
+    ) -> None:
+        status_text = str(text or "")
+        if not status_text:
+            return
+        stream_key = self._ensure_stream(agent_id)
+        self._stream_hub.publish(
+            stream_key,
+            {
+                "type": "status",
+                "text": status_text,
+                "kind": "stage",
+                "data": {"label": status_text},
+            },
+        )
+        now = _now()
+        notify_record: dict[str, Any] | None = None
+        with self._lock:
+            live = self._records.get(agent_id)
+            if live is None:
+                return
+            prev_status = str(live.get("streaming_status") or "")
+            live["streaming_status"] = status_text
+            live["streaming_updated_at"] = now
+            live["updated_at"] = now
+            mono = time.monotonic()
+            if (
+                status_text != prev_status
+                or mono - notify_state["last_notify"] >= _STREAM_NOTIFY_INTERVAL_SECONDS
+            ):
+                notify_state["last_notify"] = mono
+                notify_record = live
+        if notify_record is not None:
+            self._notify_ui(notify_record)
+
+    def _record_stream_block(
+        self,
+        agent_id: str,
+        block: dict[str, Any],
+        notify_state: dict[str, float],
+    ) -> None:
+        if not isinstance(block, dict) or not block:
+            return
+        normalized = normalize_block(block)
+        stream_key = self._ensure_stream(agent_id)
+        self._stream_hub.publish(
+            stream_key,
+            {
+                "type": "block",
+                "block": normalized,
+                "kind": "block_upsert",
+                "data": {"block": normalized},
+            },
+        )
+        now = _now()
+        notify_record: dict[str, Any] | None = None
+        with self._lock:
+            live = self._records.get(agent_id)
+            if live is None:
+                return
+            live["streaming_updated_at"] = now
+            live["updated_at"] = now
+            mono = time.monotonic()
+            if mono - notify_state["last_notify"] >= _STREAM_NOTIFY_INTERVAL_SECONDS:
+                notify_state["last_notify"] = mono
+                notify_record = live
+        if notify_record is not None:
+            self._notify_ui(notify_record)
+
     def _restore_child(
         self,
         record: dict[str, Any],
         provider: Any,
         child_registry: ToolRegistry,
     ) -> AssistantSession:
+        restored: AssistantSession | None = None
         snapshot = record.get("child_session")
         if isinstance(snapshot, dict):
             try:
-                child = AssistantSession.from_dict(
+                restored = AssistantSession.from_dict(
                     snapshot,
                     registry=child_registry,
                     ai_provider=provider,
@@ -1087,38 +1516,31 @@ class AgentThreadManager:
                 )
             except Exception:
                 log.warning("failed to restore child-Agent session %s", record["agent_id"], exc_info=True)
-                child = AssistantSession(
-                    registry=child_registry,
-                    ai_provider=provider,
-                    kb=getattr(self.parent, "kb", None),
-                )
-        else:
-            child = AssistantSession(
-                registry=child_registry,
-                ai_provider=provider,
-                kb=getattr(self.parent, "kb", None),
-            )
-        child._subagent_depth = int(getattr(self.parent, "_subagent_depth", 0) or 0) + 1
-        child._turn_deadline_override_seconds = _SUBAGENT_TIMEOUT_SECONDS
-        # AssistantSession registers its own control tools during construction;
-        # remove delegation controls again so depth=1 remains an enforced
-        # capability boundary rather than a prompt-only rule.
-        for name in _AGENT_CONTROL_TOOLS:
-            child.registry._tools.pop(name, None)
+        parent_declaration = getattr(self.parent, "engagement_declaration", None)
+        child = build_child_session(
+            self.parent,
+            registry=child_registry,
+            ai_provider=provider,
+            depth=int(getattr(self.parent, "_subagent_depth", 0) or 0) + 1,
+            timeout_seconds=_SUBAGENT_TIMEOUT_SECONDS,
+            approval_mode=str(record.get("approval_mode") or "leader_auto"),
+            allow_web_search=bool(record.get("allow_web_search", True)),
+            current_case_id=str(getattr(self.parent, "current_case_id", "") or ""),
+            engagement_declaration=None if "greenlight" in record else parent_declaration,
+            child=restored,
+        )
         if str(record.get("parent_session_id") or "").startswith("team-"):
             child._register_team_room_pass_tool()
-        child._team_approval_mode = str(record.get("approval_mode") or "leader_auto")
-        child.allow_web_search = bool(record.get("allow_web_search", True))
-        self._apply_parent_auto_approve(child)
+        self._apply_parent_auto_approve(child, record)
         if "greenlight" in record:
             child.set_engagement_declaration(_member_greenlight_declaration(bool(record.get("greenlight"))))
-        else:
-            declaration = getattr(self.parent, "engagement_declaration", None)
-            child.engagement_declaration = dict(declaration) if isinstance(declaration, dict) else None
-        child.current_case_id = str(getattr(self.parent, "current_case_id", "") or "")
         return child
 
-    def _apply_parent_auto_approve(self, child: AssistantSession) -> None:
+    def _apply_parent_auto_approve(
+        self,
+        child: AssistantSession,
+        record: dict[str, Any] | None = None,
+    ) -> None:
         """Authorize the child's projected tools and copy parent extras.
 
         The parent Agent already chose this capability set when it spawned
@@ -1129,21 +1551,34 @@ class AgentThreadManager:
         permission keys so mid-run "allow all" on the parent still widens
         live children.
         """
+        member_tools = {
+            str(name)
+            for name in (record.get("member_auto_approve_tools") or [])
+            if str(name) and str(name) not in _NO_AUTO_APPROVE_TOOLS
+        } if isinstance(record, dict) else set()
+        member_permissions = {
+            str(key).strip()
+            for key in (record.get("member_auto_approve_permissions") or [])
+            if str(key).strip()
+        } if isinstance(record, dict) else set()
         if str(getattr(child, "_team_approval_mode", "leader_auto")) == "manual":
-            child._auto_approve_tools = set()
-            child._auto_approve_permissions = set()
+            child._auto_approve_tools = {
+                name for name in member_tools if name in child.registry._tools
+            }
+            child._auto_approve_permissions = set(member_permissions)
             return
         child._seed_unattended_child_auto_approve()
         inherited_tools = set(getattr(self.parent, "_auto_approve_tools", set()) or set())
         existing_tools = set(getattr(child, "_auto_approve_tools", set()) or set())
         child._auto_approve_tools = {
             name
-            for name in existing_tools | inherited_tools
+            for name in existing_tools | inherited_tools | member_tools
             if name in child.registry._tools
         }
         child._auto_approve_permissions = (
             set(getattr(child, "_auto_approve_permissions", set()) or set())
             | set(getattr(self.parent, "_auto_approve_permissions", set()) or set())
+            | member_permissions
         )
 
     def sync_auto_approve_from_parent(self) -> dict[str, Any]:
@@ -1162,7 +1597,7 @@ class AgentThreadManager:
                 runtime = self._runtimes.get(agent_id) or {}
                 child = runtime.get("child")
                 if child is not None:
-                    self._apply_parent_auto_approve(child)
+                    self._apply_parent_auto_approve(child, record)
                     synced += 1
                     record["child_session"] = child.to_dict()
                 if self._try_auto_resolve_pending_locked(agent_id, record):
@@ -1182,6 +1617,8 @@ class AgentThreadManager:
         record: dict[str, Any],
     ) -> bool:
         """Queue an allow for a paused child whose tools the parent now covers."""
+        if str(record.get("approval_mode") or "") == "manual":
+            return False
         pending = record.get("pending_confirmation")
         if not isinstance(pending, dict):
             return False
@@ -1266,6 +1703,9 @@ class AgentThreadManager:
                 permission = str(record.get("permission") or "readonly")
                 requested_tools = list(record.get("requested_tools") or [])
             provider = _create_isolated_ai_provider(self.parent, model=model)
+            active_model = model
+            active_permission = permission
+            active_requested_tools = sorted(requested_tools)
             child_registry = _child_registry(
                 self.parent,
                 permission=permission,
@@ -1281,6 +1721,10 @@ class AgentThreadManager:
 
             async def _run_turns() -> None:
                 from argusai.core.assistant.tools import tool_session_override
+                from argusai.core.browser.browser_pool import (
+                    browser_hub_scope,
+                    child_browser_isolation,
+                )
 
                 parent_id = str(getattr(self.parent.registry, "session_id", "") or "")
                 session_token = (
@@ -1288,14 +1732,21 @@ class AgentThreadManager:
                     if parent_id.startswith("team-")
                     else None
                 )
+                scope_token = browser_hub_scope.set(child_registry.session_id)
+                iso_token = child_browser_isolation.set(True)
                 try:
                     await _drain_child_turns()
                 finally:
+                    browser_hub_scope.reset(scope_token)
+                    child_browser_isolation.reset(iso_token)
                     if session_token is not None:
                         tool_session_override.reset(session_token)
 
             async def _drain_child_turns() -> None:
+                nonlocal provider, child_registry, active_model, active_permission, active_requested_tools
                 while True:
+                    meta_update: dict[str, Any] | None = None
+                    meta_snapshot: dict[str, Any] = {}
                     with self._lock:
                         current = self._records[agent_id]
                         pending = current.setdefault("pending_inputs", [])
@@ -1309,6 +1760,17 @@ class AgentThreadManager:
                             return
                         if not pending:
                             return
+                        raw_meta = current.pop("metadata_update_pending", None)
+                        if isinstance(raw_meta, dict) and raw_meta:
+                            meta_update = raw_meta
+                        meta_snapshot = {
+                            "model": str(current.get("model") or ""),
+                            "permission": str(current.get("permission") or "readonly"),
+                            "requested_tools": sorted(current.get("requested_tools") or []),
+                            "approval_mode": str(current.get("approval_mode") or "leader_auto"),
+                            "allow_web_search": bool(current.get("allow_web_search", True)),
+                            "parent_session_id": str(current.get("parent_session_id") or ""),
+                        }
                         queued_item = pending.pop(0)
                         current["active_input_refs"] = self._input_refs(queued_item)
                         current["active_input_ref"] = (
@@ -1328,6 +1790,46 @@ class AgentThreadManager:
                         )
                         self._save_locked(current)
 
+                    if meta_snapshot:
+                        new_model = meta_snapshot["model"]
+                        new_permission = meta_snapshot["permission"]
+                        new_requested = meta_snapshot["requested_tools"]
+                        if new_model != active_model:
+                            old_provider = provider
+                            new_provider = _create_isolated_ai_provider(self.parent, model=new_model)
+                            provider = new_provider
+                            child.ai = new_provider
+                            active_model = new_model
+                            if old_provider is not None:
+                                try:
+                                    await old_provider.close()
+                                except Exception:
+                                    log.debug("old child-Agent provider close failed", exc_info=True)
+                        if new_permission != active_permission or new_requested != active_requested_tools:
+                            new_registry = _child_registry(
+                                self.parent,
+                                permission=new_permission,
+                                requested_tools=new_requested,
+                                session_id=child_registry.session_id,
+                            )
+                            for name in _AGENT_CONTROL_TOOLS:
+                                new_registry._tools.pop(name, None)
+                            child_registry = new_registry
+                            child.registry = new_registry
+                            if meta_snapshot["parent_session_id"].startswith("team-"):
+                                child._register_team_room_pass_tool()
+                            active_permission = new_permission
+                            active_requested_tools = list(new_requested)
+                        if (
+                            meta_update is not None
+                            or child._team_approval_mode != meta_snapshot["approval_mode"]
+                            or child.allow_web_search != meta_snapshot["allow_web_search"]
+                        ):
+                            child._team_approval_mode = meta_snapshot["approval_mode"]
+                            child.allow_web_search = meta_snapshot["allow_web_search"]
+                            with self._lock:
+                                self._apply_parent_auto_approve(child, self._records[agent_id])
+
                     def _checkpoint() -> None:
                         with self._lock:
                             live = self._records.get(agent_id)
@@ -1338,6 +1840,18 @@ class AgentThreadManager:
                             self._save_locked(live)
                         self._notify_ui(live)
 
+                    notify_state = {"last_notify": -_STREAM_NOTIFY_INTERVAL_SECONDS}
+                    self._ensure_stream(agent_id, reopen=True)
+
+                    def _on_delta(text: str) -> None:
+                        self._record_stream_delta(agent_id, text, notify_state)
+
+                    def _on_status(text: str) -> None:
+                        self._record_stream_status(agent_id, text, notify_state)
+
+                    def _on_block(block: dict[str, Any]) -> None:
+                        self._record_stream_block(agent_id, block, notify_state)
+
                     room_visibility = (
                         str(queued_item.get("room_visibility") or "")
                         if isinstance(queued_item, dict)
@@ -1345,9 +1859,10 @@ class AgentThreadManager:
                     )
                     if item_type == "confirmation" and isinstance(queued_item, dict):
                         # Parent may have widened auto-allow while we were paused.
-                        self._apply_parent_auto_approve(child)
                         with self._lock:
+                            self._apply_parent_auto_approve(child, self._records[agent_id])
                             if self._hold_unstarted_input_locked(current, runtime, child, queued_item):
+                                self._clear_streaming_locked(current, finish_stream=True)
                                 return
                         response = await child.chat(
                             "",
@@ -1357,10 +1872,14 @@ class AgentThreadManager:
                             message_source="confirmation",
                             message_source_ref=agent_id,
                             thinking_enabled=current.get("thinking_enabled"),
+                            on_delta=_on_delta,
+                            on_status=_on_status,
+                            on_block=_on_block,
                             on_checkpoint=_checkpoint,
                         )
                     else:
-                        self._apply_parent_auto_approve(child)
+                        with self._lock:
+                            self._apply_parent_auto_approve(child, self._records[agent_id])
                         if isinstance(queued_item, dict) and item_type == "message":
                             turn_text = str(queued_item.get("text") or "")
                             turn_attachments = [
@@ -1371,34 +1890,26 @@ class AgentThreadManager:
                         else:
                             turn_text = str(queued_item)
                             turn_attachments = []
-                        room_provider = _TEAM_ROOM_CONTEXT
-                        already_prepared = isinstance(queued_item, dict) and queued_item.get("room_context_prepared")
-                        if room_provider is not None and not already_prepared:
-                            try:
-                                parent_id = str(current.get("parent_session_id") or "")
-                                input_refs = self._input_refs(queued_item)
-                                provider_kwargs: dict[str, Any] = {}
-                                if input_refs:
-                                    try:
-                                        inspect.signature(room_provider).bind(parent_id, agent_id, input_refs=input_refs)
-                                    except (TypeError, ValueError):
-                                        pass
-                                    else:
-                                        provider_kwargs["input_refs"] = input_refs
-                                room_context = str(room_provider(parent_id, agent_id, **provider_kwargs) or "").strip()
-                                if room_context:
-                                    turn_text = (
-                                        room_context
-                                        + "\n\n[Direct instruction for you]\n"
-                                        + turn_text
-                                    )
-                            except Exception:
-                                log.debug("standing-team room context failed", exc_info=True)
+                        if meta_update is not None:
+                            turn_text = (
+                                "[Typed system event · your team assignment was updated]\n"
+                                + json.dumps(meta_update, ensure_ascii=False, default=str)
+                                + "\n\n"
+                                + turn_text
+                            )
+                        turn_text = _prepare_team_room_context(
+                            str(current.get("parent_session_id") or ""),
+                            agent_id,
+                            queued_item,
+                            turn_text,
+                            input_refs=self._input_refs(queued_item),
+                        )
                         with self._lock:
                             if self._hold_unstarted_input_locked(
                                 current, runtime, child, queued_item,
                                 prepared_text=turn_text, attachments=turn_attachments,
                             ):
+                                self._clear_streaming_locked(current, finish_stream=True)
                                 return
                         response = await child.chat(
                             turn_text,
@@ -1407,10 +1918,18 @@ class AgentThreadManager:
                             message_source_ref=agent_id,
                             thinking_enabled=current.get("thinking_enabled"),
                             attachments=turn_attachments,
+                            on_delta=_on_delta,
+                            on_status=_on_status,
+                            on_block=_on_block,
                             on_checkpoint=_checkpoint,
                         )
                     pending_projection = child.pending_confirmation_projection()
                     published_record: dict[str, Any] | None = None
+                    turn_tool_trace = list(
+                        getattr(response, "tool_trace", None)
+                        or getattr(response, "tool_calls", None)
+                        or []
+                    )
                     with self._lock:
                         live = self._records[agent_id]
                         live["child_session"] = child.to_dict()
@@ -1426,8 +1945,10 @@ class AgentThreadManager:
                         if str(response.text or "").strip() and not getattr(child, "_team_room_passed", False):
                             live["summary"] = _summary(response.text)
                         live["stopped_reason"] = str(response.status or "")
-                        live["tool_calls"] = len(response.tool_trace or response.tool_calls or [])
+                        live["tool_calls"] = int(live.get("tool_calls") or 0) + len(turn_tool_trace)
+                        _merge_structured_handoffs(live, turn_tool_trace)
                         live["updated_at"] = _now()
+                        self._clear_streaming_locked(live, finish_stream=True)
                         self._finish_input_refs_locked(live)
                         self._append_event_locked(
                             live,
@@ -1439,37 +1960,23 @@ class AgentThreadManager:
                         )
                         self._save_locked(live)
                         published_record = self._projection(live)
-                    publisher = _TEAM_ROOM_OUTPUT
+                    self._notify_ui(published_record)
                     # A lead "stop everyone" cancel must not still post the
                     # partial reply into the room and wake the next turn.
-                    turn_cancelled = bool(getattr(child, "_cancel_requested", False))
+                    turn_cancelled = bool(
+                        getattr(child, "_cancel_requested", False)
+                        or runtime["cancel_event"].is_set()
+                        or runtime.get("close_requested")
+                    )
                     room_passed = bool(getattr(child, "_team_room_passed", False))
-                    if (
-                        publisher is not None
-                        and str(response.text or "").strip()
-                        and not turn_cancelled
-                        and not room_passed
-                    ):
-                        try:
-                            publisher(
-                                str((published_record or {}).get("parent_session_id") or ""),
-                                agent_id,
-                                str((published_record or {}).get("role") or "member"),
-                                str(response.text or ""),
-                                room_visibility if room_visibility in {"private", "group"} else None,
-                            )
-                        except TypeError:
-                            try:
-                                publisher(
-                                    str((published_record or {}).get("parent_session_id") or ""),
-                                    agent_id,
-                                    str((published_record or {}).get("role") or "member"),
-                                    str(response.text or ""),
-                                )
-                            except Exception:
-                                log.debug("standing-team output publish failed", exc_info=True)
-                        except Exception:
-                            log.debug("standing-team output publish failed", exc_info=True)
+                    if not turn_cancelled and not room_passed:
+                        _publish_team_room_output(
+                            str((published_record or {}).get("parent_session_id") or ""),
+                            agent_id,
+                            str((published_record or {}).get("role") or "member"),
+                            str(response.text or ""),
+                            room_visibility,
+                        )
                     # Publishing can synchronously queue a peer reply or a new
                     # leader command. Read the queue again after that callback,
                     # rather than trusting a pre-publication snapshot.
@@ -1541,12 +2048,24 @@ class AgentThreadManager:
                 record = self._records.get(agent_id)
                 if record is not None and record.get("status") in _ACTIVE_STATES:
                     record["completed_at"] = _now()
-                    record["stopped_reason"] = "application_shutdown" if self._shutdown else "cancelled"
+                    is_pause = bool(
+                        runtime.get("pause_requested") and not runtime.get("close_requested")
+                    )
+                    target = "paused" if (self._shutdown or is_pause) else "closed"
+                    record["stopped_reason"] = (
+                        "application_shutdown"
+                        if self._shutdown
+                        else ("halted" if is_pause else "cancelled")
+                    )
                     self._set_status_locked(
                         record,
-                        "paused" if self._shutdown else "closed",
-                        "Application stopped; resume explicitly" if self._shutdown else "Closed by parent",
-                        event_type="agent_paused" if self._shutdown else "agent_closed",
+                        target,
+                        (
+                            "Application stopped; resume explicitly"
+                            if self._shutdown
+                            else ("Stopped by lead" if is_pause else "Closed by parent")
+                        ),
+                        event_type="agent_paused" if target == "paused" else "agent_closed",
                     )
         except Exception as exc:
             log.exception("child-Agent %s failed", agent_id)
@@ -1614,6 +2133,8 @@ class AgentThreadManager:
                 requested_tools=requested_tools,
                 session_id=str(record.get("child_session_id") or agent_id),
             )
+            active_permission = permission
+            active_requested_tools = sorted(requested_tools)
             child = self._restore_child(record, None, child_registry)
             runtime["child"] = child
             confirmation_broker = ConfirmationBroker()
@@ -1636,6 +2157,51 @@ class AgentThreadManager:
             parent_session_id = str(getattr(self.parent.registry, "session_id", "") or "default")
             if parent_is_project:
                 cwd = str(Path(project_dir).expanduser().resolve())
+                if record.get("use_worktree"):
+                    try:
+                        from argusai.core.workspace import worktree_pool
+                    except ImportError:
+                        log.debug("worktree_pool module is unavailable; using project cwd")
+                    else:
+                        try:
+                            repo_checker = getattr(worktree_pool, "git_repo_root", None)
+                            if callable(repo_checker):
+                                in_git_repo = repo_checker(cwd) is not None
+                            else:
+                                legacy_checker = getattr(worktree_pool, "is_git_repo", None)
+                                in_git_repo = bool(callable(legacy_checker) and legacy_checker(cwd))
+                            if in_git_repo:
+                                wt = worktree_pool.ensure_worktree(cwd, agent_id)
+                                wt_path = ""
+                                wt_branch = ""
+                                if isinstance(wt, dict):
+                                    if wt.get("ok", True):
+                                        wt_path = str(wt.get("worktree_path") or wt.get("path") or "")
+                                        wt_branch = str(wt.get("branch") or wt.get("worktree_branch") or "")
+                                elif isinstance(wt, (str, Path)):
+                                    wt_path = str(wt)
+                                elif wt is not None:
+                                    wt_path = str(
+                                        getattr(wt, "worktree_path", "") or getattr(wt, "path", "") or ""
+                                    )
+                                    wt_branch = str(
+                                        getattr(wt, "branch", "") or getattr(wt, "worktree_branch", "") or ""
+                                    )
+                                if wt_path and Path(wt_path).is_dir():
+                                    cwd = str(Path(wt_path).resolve())
+                                    with self._lock:
+                                        live = self._records.get(agent_id)
+                                        if live is not None:
+                                            live["worktree_path"] = cwd
+                                            if wt_branch:
+                                                live["worktree_branch"] = wt_branch
+                                            self._save_locked(live)
+                        except Exception:
+                            log.warning(
+                                "failed to allocate git worktree for %s; falling back to project cwd",
+                                agent_id,
+                                exc_info=True,
+                            )
             else:
                 # Standing-team members keep their own sandbox. Other children
                 # still work inside the parent conversation's sandbox.
@@ -1693,6 +2259,7 @@ class AgentThreadManager:
             mcp_server = tool_broker.mcp_server(token)
 
             async def _run_turns() -> None:
+                nonlocal child_registry, active_permission, active_requested_tools
                 previous_binding = child.runtime_binding
                 if previous_binding.runtime_id != runtime_id:
                     previous_binding = SessionRuntimeBinding(runtime_id=runtime_id)
@@ -1707,6 +2274,8 @@ class AgentThreadManager:
                 )
                 child.runtime_binding = binding
                 while True:
+                    meta_update: dict[str, Any] | None = None
+                    meta_snapshot: dict[str, Any] = {}
                     with self._lock:
                         live = self._records[agent_id]
                         pending = live.setdefault("pending_inputs", [])
@@ -1718,10 +2287,23 @@ class AgentThreadManager:
                             or not pending
                         ):
                             return
+                        raw_meta = live.pop("metadata_update_pending", None)
+                        if isinstance(raw_meta, dict) and raw_meta:
+                            meta_update = raw_meta
+                        meta_snapshot = {
+                            "permission": str(live.get("permission") or "readonly"),
+                            "requested_tools": sorted(live.get("requested_tools") or []),
+                            "approval_mode": str(live.get("approval_mode") or "leader_auto"),
+                            "allow_web_search": bool(live.get("allow_web_search", True)),
+                            "parent_session_id": str(live.get("parent_session_id") or ""),
+                        }
                         queued_item = pending.pop(0)
+                        room_visibility = (
+                            str(queued_item.get("room_visibility") or "")
+                            if isinstance(queued_item, dict) else ""
+                        )
                         runtime["room_visibility"] = (
-                            str(queued_item.get("room_visibility") or "group")
-                            if isinstance(queued_item, dict) else "group"
+                            room_visibility if room_visibility in {"private", "group"} else "group"
                         )
                         live["active_input_refs"] = self._input_refs(queued_item)
                         prompt = (
@@ -1744,7 +2326,58 @@ class AgentThreadManager:
                         )
                         self._save_locked(live)
 
+                    if meta_snapshot:
+                        new_permission = meta_snapshot["permission"]
+                        new_requested = meta_snapshot["requested_tools"]
+                        if new_permission != active_permission or new_requested != active_requested_tools:
+                            new_registry = _child_registry(
+                                self.parent,
+                                permission=new_permission,
+                                requested_tools=new_requested,
+                                session_id=child_registry.session_id,
+                            )
+                            for name in _AGENT_CONTROL_TOOLS:
+                                new_registry._tools.pop(name, None)
+                            child_registry = new_registry
+                            child.registry = new_registry
+                            if meta_snapshot["parent_session_id"].startswith("team-"):
+                                child._register_team_room_pass_tool()
+                            active_permission = new_permission
+                            active_requested_tools = list(new_requested)
+                        if (
+                            meta_update is not None
+                            or child._team_approval_mode != meta_snapshot["approval_mode"]
+                            or child.allow_web_search != meta_snapshot["allow_web_search"]
+                        ):
+                            child._team_approval_mode = meta_snapshot["approval_mode"]
+                            child.allow_web_search = meta_snapshot["allow_web_search"]
+                            with self._lock:
+                                self._apply_parent_auto_approve(child, self._records[agent_id])
+                        if meta_update is not None:
+                            prompt = (
+                                "[Typed system event · your team assignment was updated]\n"
+                                + json.dumps(meta_update, ensure_ascii=False, default=str)
+                                + "\n\n"
+                                + prompt
+                            )
+
+                    notify_state = {"last_notify": -_STREAM_NOTIFY_INTERVAL_SECONDS}
+                    self._ensure_stream(agent_id, reopen=True)
+
                     def _on_update(update: dict[str, Any]) -> None:
+                        if not isinstance(update, dict):
+                            return
+                        kind = str(update.get("sessionUpdate") or "")
+                        if kind == "agent_message_chunk":
+                            content = update.get("content")
+                            delta_text = (
+                                str(content.get("text") or "")
+                                if isinstance(content, dict) and content.get("type") == "text"
+                                else ""
+                            )
+                            if delta_text:
+                                self._record_stream_delta(agent_id, delta_text, notify_state)
+                            return
                         with self._lock:
                             current = self._records.get(agent_id)
                             if current is None:
@@ -1752,6 +2385,10 @@ class AgentThreadManager:
                             self._append_event_locked(current, "acp_update", update)
                             current["updated_at"] = _now()
                             self._save_locked(current)
+                        if kind in {"tool_call", "tool_call_update"}:
+                            title = str(update.get("title") or update.get("name") or "")
+                            label = f"工具调用：{title}" if title else kind
+                            self._record_stream_status(agent_id, label, notify_state)
 
                     def _on_active(active: Any) -> None:
                         runtime["acp_turn"] = active
@@ -1761,6 +2398,13 @@ class AgentThreadManager:
                         ):
                             active.request_cancel()
 
+                    prompt = _prepare_team_room_context(
+                        str(live.get("parent_session_id") or ""),
+                        agent_id,
+                        queued_item,
+                        prompt,
+                        input_refs=self._input_refs(queued_item),
+                    )
                     note = (
                         acp_workspace_instruction(cwd, project=parent_is_project)
                         if not binding.acp_session_id
@@ -1768,22 +2412,28 @@ class AgentThreadManager:
                     )
                     permission_handler = tool_broker.permission_handler(token)
                     with self._lock:
-                        if self._hold_unstarted_input_locked(live, runtime, child, queued_item):
+                        if self._hold_unstarted_input_locked(
+                            live,
+                            runtime,
+                            child,
+                            queued_item,
+                            prepared_text=prompt,
+                            attachments=turn_attachments,
+                        ):
+                            self._clear_streaming_locked(live, finish_stream=True)
                             return
                     from argusai.core.assistant.engagement import normalize_engagement
 
                     greenlight = bool(normalize_engagement(child.engagement_declaration))
-                    result = await run_acp_turn(
-                        runtime_config,
-                        binding,
-                        message=note + prompt,
-                        attachments=turn_attachments,
-                        cwd=cwd,
-                        on_update=_on_update,
-                        on_active=_on_active,
-                        on_permission=permission_handler,
-                        mcp_servers=[mcp_server],
-                        host_instruction=(
+                    acp_kwargs: dict[str, Any] = {
+                        "message": note + prompt,
+                        "attachments": turn_attachments,
+                        "cwd": cwd,
+                        "on_update": _on_update,
+                        "on_active": _on_active,
+                        "on_permission": permission_handler,
+                        "mcp_servers": [mcp_server],
+                        "host_instruction": (
                             acp_host_instruction(
                                 greenlight_active=greenlight,
                                 allow_web_search=bool(getattr(child, "allow_web_search", False)),
@@ -1793,11 +2443,20 @@ class AgentThreadManager:
                             "Follow the assigned specialist role, objective and capability projection. "
                             "Report findings and evidence to the parent or team; do not broaden the task or delegate further."
                         ),
-                        user_habits=profile_prompt_summary(settings_mgr.get()),
-                        timeout_seconds=_SUBAGENT_TIMEOUT_SECONDS,
-                        continuation_session=child,
-                        greenlight_active=greenlight,
-                    )
+                        "user_habits": profile_prompt_summary(settings_mgr.get()),
+                        "timeout_seconds": _SUBAGENT_TIMEOUT_SECONDS,
+                        "continuation_session": child,
+                        "greenlight_active": greenlight,
+                    }
+                    try:
+                        acp_sig = inspect.signature(run_acp_turn).parameters
+                    except (TypeError, ValueError):
+                        acp_sig = {}
+                    if "pool_key" in acp_sig:
+                        acp_kwargs["pool_key"] = agent_id
+                    if "keep_alive" in acp_sig:
+                        acp_kwargs["keep_alive"] = True
+                    result = await run_acp_turn(runtime_config, binding, **acp_kwargs)
                     runtime["acp_turn"] = None
                     if result.acp_session_id:
                         options = tuple(
@@ -1819,20 +2478,30 @@ class AgentThreadManager:
                             ),
                         )
                     child.runtime_binding = binding
+                    updates_list = list(getattr(result, "updates", None) or [])
+                    turn_tool_calls = sum(
+                        1
+                        for item in updates_list
+                        if isinstance(item, dict) and item.get("sessionUpdate") == "tool_call"
+                    )
+                    published_record: dict[str, Any] | None = None
                     with self._lock:
                         current = self._records[agent_id]
                         current["acp_session_id"] = binding.acp_session_id
                         current["child_session"] = child.to_dict()
                         current["summary"] = _summary(result.text or result.error)
                         current["stopped_reason"] = result.stop_reason or result.error_code
-                        current["tool_calls"] = sum(
-                            1
-                            for item in result.updates
-                            if item.get("sessionUpdate") == "tool_call"
-                        )
+                        current["tool_calls"] = int(current.get("tool_calls") or 0) + turn_tool_calls
+                        turn_usage = getattr(result, "usage", None)
+                        if isinstance(turn_usage, dict) and turn_usage:
+                            current["acp_token_usage"] = _merge_token_usage(
+                                current.get("acp_token_usage"), turn_usage
+                            )
+                        _merge_structured_handoffs(current, updates_list)
                         current["pending_confirmation"] = None
                         current.pop("pending_room_visibility", None)
                         current["updated_at"] = _now()
+                        self._clear_streaming_locked(current, finish_stream=True)
                         self._finish_input_refs_locked(current)
                         self._append_event_locked(
                             current,
@@ -1843,6 +2512,23 @@ class AgentThreadManager:
                             },
                         )
                         self._save_locked(current)
+                        published_record = self._projection(current)
+                    self._notify_ui(published_record)
+                    turn_cancelled = bool(
+                        getattr(child, "_cancel_requested", False)
+                        or runtime["cancel_event"].is_set()
+                        or runtime.get("close_requested")
+                        or self._shutdown
+                    )
+                    room_passed = bool(getattr(child, "_team_room_passed", False))
+                    if result.ok and not turn_cancelled and not room_passed:
+                        _publish_team_room_output(
+                            str((published_record or {}).get("parent_session_id") or ""),
+                            agent_id,
+                            str((published_record or {}).get("role") or "member"),
+                            str(result.text or ""),
+                            room_visibility,
+                        )
                     if not result.ok:
                         if (
                             runtime.get("pause_requested")
@@ -1855,6 +2541,10 @@ class AgentThreadManager:
 
             async def _run_worker() -> None:
                 from argusai.core.assistant.tools import tool_session_override
+                from argusai.core.browser.browser_pool import (
+                    browser_hub_scope,
+                    child_browser_isolation,
+                )
 
                 runtime["loop"] = asyncio.get_running_loop()
                 runtime["task"] = asyncio.current_task()
@@ -1863,9 +2553,13 @@ class AgentThreadManager:
                     if parent_session_id.startswith("team-")
                     else None
                 )
+                scope_token = browser_hub_scope.set(child_registry.session_id)
+                iso_token = child_browser_isolation.set(True)
                 try:
                     await _run_turns()
                 finally:
+                    browser_hub_scope.reset(scope_token)
+                    child_browser_isolation.reset(iso_token)
                     if session_token is not None:
                         tool_session_override.reset(session_token)
                     runtime["task"] = None
@@ -2163,13 +2857,31 @@ class AgentThreadManager:
                 for item in pending_tools
                 if isinstance(item, dict)
             }
+            is_standing_team = str(
+                record.get("parent_session_id")
+                or getattr(self.parent.registry, "session_id", "")
+                or ""
+            ).startswith("team-")
+            member_tools = {
+                str(name)
+                for name in (record.get("member_auto_approve_tools") or [])
+                if str(name) and str(name) not in _NO_AUTO_APPROVE_TOOLS
+            }
+            member_permissions = {
+                str(key).strip()
+                for key in (record.get("member_auto_approve_permissions") or [])
+                if str(key).strip()
+            }
             if decision.get("type") == "confirmation_decision":
                 call_id = str(decision.get("call_id") or "")
                 tool_name = tool_by_call.get(call_id, "")
                 if decision.get("verdict") == "allow_session" and tool_name in _NO_AUTO_APPROVE_TOOLS:
                     decision["verdict"] = "allow"
                 if decision.get("verdict") == "allow_session" and tool_name:
-                    self.parent.set_auto_approve_tool(tool_name, True)
+                    if is_standing_team:
+                        member_tools.add(tool_name)
+                    else:
+                        self.parent.set_auto_approve_tool(tool_name, True)
             else:
                 decisions = decision.get("decisions")
                 if isinstance(decisions, dict):
@@ -2178,12 +2890,18 @@ class AgentThreadManager:
                         if verdict == "allow_session" and tool_name in _NO_AUTO_APPROVE_TOOLS:
                             decisions[call_id] = "allow"
                         elif verdict == "allow_session" and tool_name:
-                            self.parent.set_auto_approve_tool(tool_name, True)
+                            if is_standing_team:
+                                member_tools.add(tool_name)
+                            else:
+                                self.parent.set_auto_approve_tool(tool_name, True)
                 allowed_names = []
                 for name in decision.get("auto_allow_names") or []:
                     tool_name = str(name or "")
                     if tool_name and tool_name not in _NO_AUTO_APPROVE_TOOLS:
-                        self.parent.set_auto_approve_tool(tool_name, True)
+                        if is_standing_team:
+                            member_tools.add(tool_name)
+                        else:
+                            self.parent.set_auto_approve_tool(tool_name, True)
                         allowed_names.append(tool_name)
                 decision["auto_allow_names"] = allowed_names
                 permissions = [
@@ -2191,7 +2909,15 @@ class AgentThreadManager:
                     for key in decision.get("auto_allow_permissions") or []
                     if str(key or "").strip()
                 ]
-                self.parent._auto_approve_permissions.update(permissions)
+                if is_standing_team:
+                    member_permissions.update(permissions)
+                else:
+                    self.parent._auto_approve_permissions.update(permissions)
+            if is_standing_team:
+                if member_tools:
+                    record["member_auto_approve_tools"] = sorted(member_tools)
+                if member_permissions:
+                    record["member_auto_approve_permissions"] = sorted(member_permissions)
 
             record.setdefault("pending_inputs", []).insert(
                 0,
@@ -2206,12 +2932,18 @@ class AgentThreadManager:
             # matching the ACP path above.
             record["pending_confirmation"] = None
             record["completed_at"] = None
-            # allow_session writes onto the parent; push that wider policy onto
-            # every other live sibling so they stop pausing on the same tools.
-            for other_runtime in self._runtimes.values():
-                other_child = other_runtime.get("child")
-                if other_child is not None:
-                    self._apply_parent_auto_approve(other_child)
+            if is_standing_team:
+                # Standing-team allow_session stays scoped to the confirmed member.
+                confirmed_child = (self._runtimes.get(safe_id) or {}).get("child")
+                if confirmed_child is not None:
+                    self._apply_parent_auto_approve(confirmed_child, record)
+            else:
+                # allow_session writes onto the parent; push that wider policy onto
+                # every other live sibling so they stop pausing on the same tools.
+                for other_id, other_runtime in self._runtimes.items():
+                    other_child = other_runtime.get("child")
+                    if other_child is not None:
+                        self._apply_parent_auto_approve(other_child, self._records.get(other_id))
             self._append_event_locked(
                 record,
                 "confirmation_queued",
@@ -2284,6 +3016,8 @@ class AgentThreadManager:
             safe_id = _safe_id(agent_id, label="agent id")
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
+        runtime_to_interrupt: dict[str, Any] | None = None
+        result: dict[str, Any]
         with self._lock:
             record = self._records.get(safe_id)
             if record is None:
@@ -2306,6 +3040,7 @@ class AgentThreadManager:
                 self._start_waiting_peer_inputs_locked()
                 return {"ok": True, "agent": self._projection(record), "stopped": status in _ACTIVE_STATES or status == "queued"}
             runtime["pause_requested"] = True
+            runtime["cancel_event"].set()
             child = runtime.get("child")
             if child is not None:
                 child.cancel()
@@ -2321,7 +3056,11 @@ class AgentThreadManager:
                 "Stopping current reply",
                 event_type="agent_pause_requested",
             )
-            return {"ok": True, "agent": self._projection(record), "stopped": True}
+            runtime_to_interrupt = runtime
+            result = {"ok": True, "agent": self._projection(record), "stopped": True}
+        if runtime_to_interrupt is not None:
+            self._interrupt_runtime(runtime_to_interrupt)
+        return result
 
     def set_greenlight(self, agent_id: str, enabled: bool) -> dict[str, Any]:
         """Apply the main assistant's authorization mode to one member.
@@ -2397,6 +3136,38 @@ class AgentThreadManager:
             objective = str(payload.get("objective", record.get("objective") or "")).strip()
             if not role or not objective:
                 return {"ok": False, "error": "role and objective are required"}
+            prev_approval_mode = str(record.get("approval_mode") or "leader_auto").lower()
+            new_approval_mode = (
+                "manual"
+                if str(payload.get("approval_mode", prev_approval_mode)).lower() == "manual"
+                else "leader_auto"
+            )
+            prev_tools = set(record.get("requested_tools") or [])
+            new_tools = set(requested) if permission == "scoped" else set()
+            added_high_risk = sorted((new_tools - prev_tools) & _NO_AUTO_APPROVE_TOOLS)
+            all_high_risk = sorted(new_tools & _NO_AUTO_APPROVE_TOOLS)
+            confirm_high_risk = bool(payload.get("confirm_high_risk"))
+            if prev_approval_mode == "manual" and added_high_risk and not confirm_high_risk:
+                return {
+                    "ok": False,
+                    "error_code": "high_risk_tool_confirmation_required",
+                    "error": "cannot silently add high-risk tools to a manual member",
+                    "high_risk_tools": added_high_risk,
+                    "requires_parent_confirmation": True,
+                }
+            if (
+                prev_approval_mode == "manual"
+                and new_approval_mode != "manual"
+                and all_high_risk
+                and not confirm_high_risk
+            ):
+                return {
+                    "ok": False,
+                    "error_code": "high_risk_tool_confirmation_required",
+                    "error": "cannot silently switch a manual member with high-risk tools to leader_auto",
+                    "high_risk_tools": all_high_risk,
+                    "requires_parent_confirmation": True,
+                }
             changed = {
                 "role": role[:120],
                 "objective": objective[:8000],
@@ -2407,24 +3178,30 @@ class AgentThreadManager:
                 "permission": permission,
                 "requested_tools": requested if permission == "scoped" else [],
                 "model": str(payload.get("model", record.get("model") or ""))[:200],
-                "approval_mode": (
-                    "manual"
-                    if str(payload.get("approval_mode", record.get("approval_mode") or "leader_auto")).lower()
-                    == "manual"
-                    else "leader_auto"
-                ),
+                "approval_mode": new_approval_mode,
                 "allow_web_search": bool(
                     payload.get("allow_web_search", record.get("allow_web_search", True))
                 ),
+                "requires_parent_confirmation": bool(all_high_risk),
+                "high_risk_tools": all_high_risk,
             }
             for key, value in changed.items():
                 record[key] = value
+            if "member_auto_approve_tools" in record:
+                pruned = [
+                    str(name)
+                    for name in (record.get("member_auto_approve_tools") or [])
+                    if str(name)
+                    and str(name) not in _NO_AUTO_APPROVE_TOOLS
+                    and (permission != "scoped" or str(name) in new_tools)
+                ]
+                record["member_auto_approve_tools"] = sorted(set(pruned))
             runtime = self._runtimes.get(safe_id) or {}
             live_child = runtime.get("child")
             if live_child is not None:
                 live_child._team_approval_mode = changed["approval_mode"]
                 live_child.allow_web_search = changed["allow_web_search"]
-                self._apply_parent_auto_approve(live_child)
+                self._apply_parent_auto_approve(live_child, record)
             record["metadata_update_pending"] = changed
             self._append_event_locked(record, "agent_metadata_updated", changed)
             record["updated_at"] = _now()
@@ -2441,6 +3218,8 @@ class AgentThreadManager:
             safe_id = _safe_id(agent_id, label="agent id")
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
+        runtime_to_interrupt: dict[str, Any] | None = None
+        result: dict[str, Any]
         with self._lock:
             record = self._records.get(safe_id)
             if record is None:
@@ -2463,9 +3242,16 @@ class AgentThreadManager:
                     child.cancel()
                 acp_turn = runtime.get("acp_turn")
                 if acp_turn is not None:
-                    acp_turn.request_cancel()
+                    try:
+                        acp_turn.request_cancel()
+                    except Exception:
+                        log.debug("child-Agent ACP close cancel failed", exc_info=True)
                 self._set_status_locked(record, "closing", "Close requested", event_type="agent_close_requested")
-            return {"ok": True, "agent": self._projection(record)}
+                runtime_to_interrupt = runtime
+            result = {"ok": True, "agent": self._projection(record)}
+        if runtime_to_interrupt is not None:
+            self._interrupt_runtime(runtime_to_interrupt)
+        return result
 
     def remove(self, agent_id: str) -> dict[str, Any]:
         """Permanently remove a non-running child-Agent thread and snapshot."""
@@ -2491,6 +3277,7 @@ class AgentThreadManager:
                 except OSError as exc:
                     return {"ok": False, "error": str(exc), "agent_id": safe_id}
             self._records.pop(safe_id, None)
+            self._stream_hub.remove(f"agent:{safe_id}")
             self._condition.notify_all()
             return {"ok": True, "agent_id": safe_id, "removed": True}
 
@@ -2536,12 +3323,18 @@ class AgentThreadManager:
                 self._condition.wait(timeout=min(remaining, 0.5) if should_interrupt is not None else remaining)
             agents = [self._projection(self._records[agent_id]) for agent_id in ids]
             still_running = [item["agent_id"] for item in agents if item.get("status") in _ACTIVE_STATES]
+            needs_attention = [
+                item["agent_id"]
+                for item in agents
+                if item.get("status") == "paused" and bool(item.get("pending_confirmation"))
+            ]
             return {
                 "ok": True,
-                "completed": not still_running and not interrupted,
+                "completed": not still_running and not needs_attention and not interrupted,
                 "timed_out": bool(still_running) and not interrupted,
                 "interrupted_by_user": interrupted,
                 "running_agent_ids": still_running,
+                "needs_attention_agent_ids": needs_attention,
                 "agents": agents,
             }
 
@@ -2630,6 +3423,12 @@ class AgentThreadManager:
                 child = runtime.get("child")
                 if child is not None:
                     child.cancel()
+                acp_turn = runtime.get("acp_turn")
+                if acp_turn is not None:
+                    try:
+                        acp_turn.request_cancel()
+                    except Exception:
+                        log.debug("child-Agent ACP shutdown cancel failed", exc_info=True)
                 future = runtime.get("future")
                 if isinstance(future, Future):
                     futures.append(future)

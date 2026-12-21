@@ -17,7 +17,7 @@ import yaml
 
 log = logging.getLogger("argusai.assistant")
 
-__all__ = ['_assistant_debug_log', '_DEFAULT_MAX_AGENT_ROUNDS', '_DEFAULT_MAX_AUTO_CONTINUE', '_DEFAULT_MAX_TOOLLESS_CONTINUE_DECISIONS', '_DEFAULT_MAX_BUDGET_RESTARTS', '_DEFAULT_AUTO_ARCHIVE_TOOL_RESULTS', '_PSEUDO_TOOL_BLOCK_RE', '_PSEUDO_TAG_RE', '_DSML_INVOKE_RE', '_DSML_PARAM_RE', '_recover_dsml_tool_calls', '_strip_pseudo_tool_calls', '_REPEAT_KEY_PUNCT_RE', '_REPEAT_KEY_EMOJI_RE', '_CONFIRM_APPROVE_TERMS', '_CONFIRM_AUTO_ALLOW_TERMS', '_CONFIRM_DENY_TERMS', '_CONFIRMATION_VERDICTS', '_normalise_confirmation_text', '_confirmation_intent', '_normalize_confirmation_verdict', 'normalize_confirmation_decision', 'confirmation_decision_from_legacy_message', '_is_confirmation_protocol_message', '_repeat_key', '_collapse_repeated_response_text', '_collapse_repeated_response_text_verbose', '_collapse_repeated_line_blocks', '_PseudoTagStreamFilter', '_StreamRepetitionGuard', '_WRITE_TOOLS', '_CONFIRM_TOOLS', '_CONFIRM_LABEL_AFTER_APPROVAL', 'EXTERNAL_AGENT_TOOL', '_NO_AUTO_APPROVE_TOOLS', '_REVERSE_DYNAMIC_TOOLS', '_POLLING_TOOLS', '_PRESENTATION_TOOLS', '_CONTROL_TOOLS', 'FRESHNESS_KEYS', 'tool_kind', 'should_dedupe_tool_call', 'prepare_tool_arguments_for_dispatch', 'TOOL_ARGUMENTS_ERROR_KEY', 'parse_tool_call_arguments', 'repair_llm_json', 'tool_arguments_error']
+__all__ = ['_assistant_debug_log', '_DEFAULT_MAX_AGENT_ROUNDS', '_DEFAULT_MAX_AUTO_CONTINUE', '_DEFAULT_MAX_TOOLLESS_CONTINUE_DECISIONS', '_DEFAULT_MAX_BUDGET_RESTARTS', '_DEFAULT_AUTO_ARCHIVE_TOOL_RESULTS', '_PSEUDO_TOOL_BLOCK_RE', '_PSEUDO_TAG_RE', '_DSML_INVOKE_RE', '_DSML_PARAM_RE', '_recover_dsml_tool_calls', '_strip_pseudo_tool_calls', '_REPEAT_KEY_PUNCT_RE', '_REPEAT_KEY_EMOJI_RE', '_CONFIRM_APPROVE_TERMS', '_CONFIRM_AUTO_ALLOW_TERMS', '_CONFIRM_DENY_TERMS', '_CONFIRMATION_VERDICTS', '_normalise_confirmation_text', '_confirmation_intent', '_normalize_confirmation_verdict', 'normalize_confirmation_decision', 'confirmation_decision_from_legacy_message', '_is_confirmation_protocol_message', '_repeat_key', '_collapse_repeated_response_text', '_collapse_repeated_response_text_verbose', '_collapse_repeated_line_blocks', '_PseudoTagStreamFilter', '_StreamRepetitionGuard', '_WRITE_TOOLS', '_CONFIRM_TOOLS', '_CONFIRM_LABEL_AFTER_APPROVAL', 'EXTERNAL_AGENT_TOOL', '_NO_AUTO_APPROVE_TOOLS', '_REVERSE_DYNAMIC_TOOLS', '_DELEGATION_SCOPED_TOOLS', 'delegated_scoped_tools', '_POLLING_TOOLS', '_PRESENTATION_TOOLS', '_CONTROL_TOOLS', 'FRESHNESS_KEYS', 'tool_kind', 'should_dedupe_tool_call', 'prepare_tool_arguments_for_dispatch', 'TOOL_ARGUMENTS_ERROR_KEY', 'parse_tool_call_arguments', 'repair_llm_json', 'tool_arguments_error']
 
 def _assistant_debug_log(message: str) -> None:
     """Emit assistant runtime diagnostics to stdout AND the rotating log file.
@@ -1177,6 +1177,48 @@ _CONFIRM_TOOLS = _CONFIRM_TOOLS | _NO_AUTO_APPROVE_TOOLS
 # confirmable by construction; the agent and the ACP tool kind ride along in the
 # arguments so the per-session auto-allow key can stay narrow.
 EXTERNAL_AGENT_TOOL = "external_agent_tool"
+
+# Tools that delegate a ``permission='scoped'`` capability whitelist to a child
+# Agent. ``spawn_agent`` and ``spawn_team`` deliberately stay outside
+# unconditional ``_NO_AUTO_APPROVE_TOOLS`` so ``readonly`` teams run smoothly;
+# confirmation checks inspect ``delegated_scoped_tools(name, args)`` instead.
+_DELEGATION_SCOPED_TOOLS = frozenset({
+    "spawn_agent",
+    "spawn_team",
+    "team_add_member",
+    "team_member_update",
+})
+
+
+def delegated_scoped_tools(name: str, args: dict[str, Any] | None) -> list[str]:
+    """Return deduplicated ``requested_tools`` delegated under ``permission='scoped'``."""
+    if name not in _DELEGATION_SCOPED_TOOLS or not isinstance(args, dict):
+        return []
+    perm = str(args.get("permission") or "").strip().lower()
+    collected: list[str] = []
+    seen: set[str] = set()
+
+    def _add(items: Any) -> None:
+        if not isinstance(items, list):
+            return
+        for raw in items:
+            tool = str(raw or "").strip()
+            if tool and tool not in seen:
+                seen.add(tool)
+                collected.append(tool)
+
+    if perm == "scoped":
+        _add(args.get("requested_tools"))
+    if name == "spawn_team":
+        roles = args.get("roles")
+        if isinstance(roles, list):
+            for role in roles:
+                if not isinstance(role, dict):
+                    continue
+                role_perm = str(role.get("permission") or perm or "readonly").strip().lower()
+                if role_perm == "scoped":
+                    _add(role.get("requested_tools"))
+    return collected
 
 # Tools whose return value is INHERENTLY time-dependent or queries live
 # server/session state. Dedup must skip these — re-issuing the same call a

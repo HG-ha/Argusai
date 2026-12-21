@@ -318,6 +318,11 @@ class SessionToolMethodsMixin:
                     "items": {"type": "string"},
                     "default": [],
                 },
+                "use_worktree": {
+                    "type": "boolean",
+                    "description": "Optional isolated git worktree for the external Agent when supported.",
+                    "default": False,
+                },
             },
             self.spawn_external_agent_tool,
             required=["runtime_id", "role", "objective"],
@@ -2158,20 +2163,34 @@ class SessionToolMethodsMixin:
         permission: str = "readonly",
         scope_ref: str = "",
         requested_tools: list[Any] | None = None,
+        use_worktree: bool = False,
     ) -> dict[str, Any]:
+        import inspect
+
         from .agent_threads import get_agent_thread_manager
 
         tools = requested_tools if isinstance(requested_tools, list) else []
-        return get_agent_thread_manager(self).spawn_external(
-            runtime_id=str(runtime_id or ""),
-            role=str(role or ""),
-            objective=str(objective or ""),
-            context=str(context or ""),
-            expected_output=str(expected_output or ""),
-            permission=str(permission or "readonly"),
-            scope_ref=str(scope_ref or ""),
-            requested_tools=[str(item) for item in tools],
-        )
+        manager = get_agent_thread_manager(self)
+        kwargs: dict[str, Any] = {
+            "runtime_id": str(runtime_id or ""),
+            "role": str(role or ""),
+            "objective": str(objective or ""),
+            "context": str(context or ""),
+            "expected_output": str(expected_output or ""),
+            "permission": str(permission or "readonly"),
+            "scope_ref": str(scope_ref or ""),
+            "requested_tools": [str(item) for item in tools],
+        }
+        if use_worktree:
+            try:
+                sig = inspect.signature(manager.spawn_external)
+                if "use_worktree" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    kwargs["use_worktree"] = True
+            except (TypeError, ValueError):
+                pass
+        return manager.spawn_external(**kwargs)
 
     def send_agent_input_tool(self, agent_id: str = "", message: str = "") -> dict[str, Any]:
         from .agent_threads import get_agent_thread_manager
@@ -2221,11 +2240,13 @@ class SessionToolMethodsMixin:
                 log.debug("retiring child-Agent notices from tool result failed", exc_info=True)
         return result
 
-    def wait_for_agents_tool(
+    async def wait_for_agents_tool(
         self,
         agent_ids: list[Any] | None = None,
         timeout_seconds: float = 30,
     ) -> dict[str, Any]:
+        import asyncio
+
         from .agent_threads import get_agent_thread_manager
 
         ids = agent_ids if isinstance(agent_ids, list) else []
@@ -2238,13 +2259,14 @@ class SessionToolMethodsMixin:
                 or getattr(self, "_cancel_requested", False)
             )
 
-        result = self._retire_agent_notices_seen_in_tool_result(
-            get_agent_thread_manager(self).wait(
-                [str(item) for item in ids],
-                timeout_seconds=float(timeout_seconds or 0),
-                should_interrupt=_should_interrupt,
-            )
+        manager = get_agent_thread_manager(self)
+        raw = await asyncio.to_thread(
+            manager.wait,
+            [str(item) for item in ids],
+            timeout_seconds=float(timeout_seconds or 0),
+            should_interrupt=_should_interrupt,
         )
+        result = self._retire_agent_notices_seen_in_tool_result(raw)
         if result.get("interrupted_by_user"):
             result["note"] = (
                 "停止等待：用户正在对话。子 Agent 仍在后台运行，未受影响；"

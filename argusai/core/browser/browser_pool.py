@@ -1678,6 +1678,12 @@ def shutdown_all_browser_hubs(timeout: float = 1.0) -> None:
             pass
 
 
+from contextvars import ContextVar
+
+browser_hub_scope: ContextVar[str] = ContextVar("argusai_browser_hub_scope", default="")
+child_browser_isolation: ContextVar[bool] = ContextVar("argusai_child_browser_isolation", default=False)
+
+
 def get_browser_hub(
     *,
     headless: bool = True,
@@ -1685,16 +1691,16 @@ def get_browser_hub(
     engine: str = "chromium",
     profile: str | dict[str, Any] | None = None,
     executable_path: str = "",
+    scope_key: str = "",
+    allow_attached: bool | None = None,
 ) -> BrowserHub:
-    """Return the shared hub for ``(engine, channel, executable, headless, profile)``.
+    """Return the shared hub for ``(engine, channel, executable, headless, profile[, scope])``.
 
-    A different fingerprint profile / browser binary yields a different
-    hub so each combination runs in its own browser process and context.
-
-    When an attached hub is installed via :func:`set_attached_hub` and
-    the caller asks for ``engine == "chromium"``, we transparently return
-    the attached hub. Asking for firefox / webkit still goes through the
-    normal launch path because CDP attach only exists for Chromium.
+    A different fingerprint profile / browser binary / ``scope_key`` yields a
+    different hub so concurrent sub-agents and team members do not share
+    cookies or browser storage. Unattended child agents with
+    ``child_browser_isolation`` active will not implicitly redirect into
+    ``_ATTACHED_HUB`` unless ``allow_attached=True`` is passed explicitly.
     """
     from argusai.core.browser.browser_profiles import profile_key as _profile_key
     from argusai.core.browser.browser_profiles import resolve_profile
@@ -1702,7 +1708,9 @@ def get_browser_hub(
     engine = (engine or "chromium").lower()
     if engine not in _VALID_ENGINES:
         engine = "chromium"
-    if engine == "chromium" and _ATTACHED_HUB is not None:
+    isolated_child = bool(child_browser_isolation.get())
+    may_use_attached = (allow_attached is True) or (allow_attached is None and not isolated_child)
+    if engine == "chromium" and _ATTACHED_HUB is not None and may_use_attached:
         return _ATTACHED_HUB
     profile_name, resolved = resolve_profile(profile, fallback_engine=engine)
     # If the preset declares a preferred engine, follow it so e.g. asking
@@ -1716,9 +1724,11 @@ def get_browser_hub(
         import hashlib
 
         exec_tag = hashlib.sha1(executable_path.encode("utf-8", errors="replace")).hexdigest()[:8]
+    effective_scope = str(scope_key or browser_hub_scope.get() or "").strip()
     key = (
         f"{engine}|{channel if engine == 'chromium' else ''}"
         f"|{exec_tag}|{int(bool(headless))}|{profile_name}|{pkey}"
+        + (f"|scope={effective_scope}" if effective_scope else "")
     )
     hub = _HUBS.get(key)
     if hub is not None:

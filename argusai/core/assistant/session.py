@@ -721,10 +721,8 @@ class AssistantSession(
         finishes. High-risk tools in the projection are included: the parent
         already chose the exact tool set.
         """
-        if (
-            not self._is_unattended_child_agent()
-            or str(getattr(self, "_team_approval_mode", "leader_auto")) == "manual"
-        ):
+        approval_mode = str(getattr(self, "_team_approval_mode", "leader_auto") or "leader_auto").strip().lower()
+        if not self._is_unattended_child_agent() or approval_mode == "manual":
             return
         self.set_auto_approve_all(
             True,
@@ -772,6 +770,12 @@ class AssistantSession(
         # auto-approve set we trust their choice and execute silently.
         if self._user_auto_approve_mode:
             return True
+        if name in _DELEGATION_SCOPED_TOOLS and arguments:
+            delegated = delegated_scoped_tools(name, arguments)
+            if any(t in _NO_AUTO_APPROVE_TOOLS for t in delegated):
+                return False
+            if any(t in _CONFIRM_TOOLS and t not in self._auto_approve_tools for t in delegated):
+                return False
         if name in self._auto_approve_tools:
             return True
         if not arguments:
@@ -879,7 +883,8 @@ class AssistantSession(
     def _confirmation_requirements(self, tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Build confirmation cards, grouping each missing runtime into one card."""
         if self._is_unattended_child_agent():
-            if str(getattr(self, "_team_approval_mode", "leader_auto")) != "manual":
+            approval_mode = str(getattr(self, "_team_approval_mode", "leader_auto") or "leader_auto").strip().lower()
+            if approval_mode != "manual":
                 self._seed_unattended_child_auto_approve()
                 return []
         confirmations: list[dict[str, Any]] = []
@@ -907,6 +912,23 @@ class AssistantSession(
                 item["covered_tool_ids"].append(tool_call["id"])
                 item["covered_tool_names"].append(name)
                 continue
+            delegated = delegated_scoped_tools(name, args)
+            if delegated and not self._user_auto_approve_mode:
+                if any(t in _NO_AUTO_APPROVE_TOOLS for t in delegated):
+                    confirmations.append({
+                        "name": name,
+                        "arguments": args,
+                        "tool_call": tool_call,
+                        "always_confirm": True,
+                    })
+                    continue
+                if any(t in _CONFIRM_TOOLS and t not in self._auto_approve_tools for t in delegated):
+                    confirmations.append({
+                        "name": name,
+                        "arguments": args,
+                        "tool_call": tool_call,
+                    })
+                    continue
             if name in _CONFIRM_TOOLS and not self._tool_auto_approved(name, args):
                 confirmations.append({
                     "name": name,

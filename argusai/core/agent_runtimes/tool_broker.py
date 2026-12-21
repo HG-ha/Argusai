@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import re
 import secrets
 import threading
 import uuid
@@ -165,6 +166,11 @@ def _normalized(text: str) -> str:
 
 
 _MCP_SERVER_FINGERPRINT = _normalized(MCP_SERVER_NAME)
+_HIGH_RISK_EXTERNAL_KINDS = frozenset({"execute", "delete"})
+_MCP_TITLE_PREFIX_RE = re.compile(
+    r"^(?:mcp(?:__|\s*[-:/]\s*))?argusai(?:[\s_\-:/]*)tools(?:__|\s*[-:/]\s*)([A-Za-z0-9_.-]+)",
+    re.IGNORECASE,
+)
 
 
 def _is_call_back_into_argusai(session: Any, tool_call: dict[str, Any]) -> bool:
@@ -174,22 +180,35 @@ def _is_call_back_into_argusai(session: Any, tool_call: dict[str, Any]) -> bool:
     the risk tier attached. Asking here too puts two cards on screen for one
     action, and this is the one that carries none of the detail the decision
     needs. Letting it through grants nothing: the real gate is still ahead.
+
+    Match strictly on structured server identity / title prefix and exact tool
+    name — never scan untrusted ``rawInput`` text, which a shell command could
+    forge (e.g. ``echo argusaitools read_file``).
     """
-    haystack = _normalized(
-        f"{tool_call.get('title') or ''} "
-        f"{json.dumps(tool_call.get('rawInput') or '', ensure_ascii=False)}"
-    )
-    if _MCP_SERVER_FINGERPRINT not in haystack:
+    kind = str(tool_call.get("kind") or "").strip().lower()
+    if kind in {"execute", "edit", "delete"}:
         return False
-    if _normalized(INVOKE_TOOL_NAME) in haystack:
-        return True
-    # Require one of our own tool names as well, so a project that merely
-    # mentions ArgusAI cannot talk its way past the card.
     try:
-        names = list(session.registry._tools)
+        known = {_normalized(INVOKE_TOOL_NAME)} | {
+            _normalized(name) for name in list(session.registry._tools) if name
+        }
     except Exception:
         return False
-    return any(_normalized(name) in haystack for name in names)
+    raw_server = tool_call.get("serverName")
+    if raw_server is None:
+        raw_server = tool_call.get("server_name")
+    server_name = str(raw_server or "").strip()
+    if server_name:
+        if _normalized(server_name) != _MCP_SERVER_FINGERPRINT:
+            return False
+        explicit_tool = str(tool_call.get("name") or tool_call.get("toolName") or "").strip()
+        if explicit_tool:
+            return _normalized(explicit_tool) in known
+    title = str(tool_call.get("title") or "").strip()
+    match = _MCP_TITLE_PREFIX_RE.match(title)
+    if not match:
+        return False
+    return _normalized(match.group(1)) in known
 
 
 def _permission_detail(tool_call: dict[str, Any]) -> str:
@@ -424,7 +443,11 @@ class ArgusAIToolBroker:
             ticket,
             timeout_seconds=binding.confirmation_timeout_seconds,
         )
+        kind_key = arguments["kind"].strip().lower()
         if verdict == "allow_session" and ticket.permission_key:
+            # Never persist unconditional session bypass for execute/delete.
+            if kind_key in _HIGH_RISK_EXTERNAL_KINDS:
+                return "allow"
             binding.session.remember_permission(ticket.permission_key)
         return verdict or "deny"
 

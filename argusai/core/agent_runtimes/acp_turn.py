@@ -15,6 +15,7 @@ from typing import Any, Callable
 import acp
 
 from .acp_config import normalize_config_options
+from .acp_pool import get_acp_runtime_pool, make_pool_key
 from .acp_runtime import ACP_PERMISSION_HANDLER, ACPAgentProcess
 from .models import AgentRuntimeConfig, SessionRuntimeBinding
 
@@ -454,7 +455,15 @@ async def fetch_acp_config_options(
             "config_options": [],
         }
     finally:
-        await process.close()
+        if pool is not None:
+            await pool.release(
+                entry_key,
+                healthy=bool(release_healthy and not active.cancel_requested),
+                acp_session_id=final_session_id or active.session_id,
+                process=process,
+            )
+        else:
+            await process.close()
 
 
 async def run_acp_turn(
@@ -475,6 +484,8 @@ async def run_acp_turn(
     timeout_seconds: float = 604800,
     continuation_session: Any = None,
     greenlight_active: bool = False,
+    pool_key: str = "",
+    keep_alive: bool = False,
 ) -> ACPTurnResult:
     """Run initialize → session/new|load → optional set_config_option → prompt."""
     updates: list[dict[str, Any]] = []
@@ -532,13 +543,39 @@ async def run_acp_turn(
         if on_update is not None:
             on_update(update)
 
-    process = ACPAgentProcess(
-        runtime,
-        event_sink=_event_sink,
-        permission_handler=on_permission,
-        cwd=cwd,
-    )
+    owner_key = str(pool_key or "").strip()
+    use_pool = bool(keep_alive and owner_key)
+    pool = get_acp_runtime_pool() if use_pool else None
+    entry_key = make_pool_key(runtime.id, cwd, owner_key) if use_pool else ("", "", "")
+    reused = False
+    if pool is not None:
+        process, reused = await pool.acquire(
+            runtime,
+            owner_key=owner_key,
+            cwd=cwd,
+            loop=asyncio.get_running_loop(),
+            factory=lambda: ACPAgentProcess(
+                runtime,
+                event_sink=_event_sink,
+                permission_handler=on_permission,
+                cwd=cwd,
+            ),
+        )
+        if reused:
+            callbacks = getattr(process, "callbacks", None)
+            if callbacks is not None:
+                callbacks._event_sink = _event_sink
+                callbacks._permission_handler = on_permission
+    else:
+        process = ACPAgentProcess(
+            runtime,
+            event_sink=_event_sink,
+            permission_handler=on_permission,
+            cwd=cwd,
+        )
     active = ActiveACPTurn(asyncio.get_running_loop(), process)
+    release_healthy = False
+    final_session_id = ""
     if continuation_session is not None:
         continuation_session._cancel_requested = False
         continuation_session._pause_after_current_response = False
@@ -551,11 +588,24 @@ async def run_acp_turn(
     if on_active is not None:
         on_active(active)
     try:
-        initialize = await process.initialize(timeout_seconds=min(30.0, timeout_seconds))
-        initialize_payload = _model_dict(initialize)
+        cached_init = getattr(process, "_cached_initialize_payload", None)
+        if not isinstance(cached_init, dict):
+            raw_init = getattr(process, "_initialize_payload", None)
+            if isinstance(raw_init, dict):
+                cached_init = raw_init
+        if reused and process.connection is not None and isinstance(cached_init, dict):
+            initialize_payload = dict(cached_init)
+        else:
+            initialize = await process.initialize(timeout_seconds=min(30.0, timeout_seconds))
+            initialize_payload = _model_dict(initialize)
+            try:
+                process._cached_initialize_payload = dict(initialize_payload)
+            except Exception:
+                pass
         capabilities = dict(initialize_payload.get("agentCapabilities") or {})
         prompt_capabilities = normalize_prompt_capabilities(capabilities)
         if binding.acp_system_prompt_mode == "override" and not _supports_system_prompt_override(capabilities):
+            release_healthy = True
             return ACPTurnResult(
                 ok=False, runtime_id=runtime.id, agent_capabilities=capabilities,
                 prompt_capabilities=prompt_capabilities,
@@ -565,6 +615,7 @@ async def run_acp_turn(
         if binding.acp_system_prompt_mode == "override" and not host_instruction.strip():
             raise ValueError("systemPrompt.override requires complete ArgusAI host instructions")
         if greenlight_active and not _supports_system_prompt(capabilities):
+            release_healthy = True
             return ACPTurnResult(
                 ok=False, runtime_id=runtime.id, agent_capabilities=capabilities,
                 prompt_capabilities=prompt_capabilities,
@@ -639,6 +690,8 @@ async def run_acp_turn(
             any(str(item.get("type") or "").lower() == "image" for item in prompt_attachments)
             and not prompt_capabilities.get("image")
         ):
+            release_healthy = True
+            final_session_id = session_id
             return ACPTurnResult(
                 ok=False,
                 runtime_id=runtime.id,
@@ -662,6 +715,8 @@ async def run_acp_turn(
             prompt_capabilities,
         )
         if not prompt_blocks:
+            release_healthy = True
+            final_session_id = session_id
             return ACPTurnResult(
                 ok=False,
                 runtime_id=runtime.id,
@@ -711,6 +766,8 @@ async def run_acp_turn(
         await asyncio.sleep(0.05)
         response_payload = _model_dict(response)
         stalled = bool(getattr(continuation_session, "_auto_continue_stalled", False))
+        release_healthy = not stalled
+        final_session_id = session_id
         return ACPTurnResult(
             ok=not stalled,
             runtime_id=runtime.id,
@@ -770,7 +827,15 @@ async def run_acp_turn(
             )),
         )
     finally:
-        await process.close()
+        if pool is not None:
+            await pool.release(
+                entry_key,
+                healthy=bool(release_healthy and not active.cancel_requested),
+                acp_session_id=final_session_id or active.session_id,
+                process=process,
+            )
+        else:
+            await process.close()
 
 
 def acp_native_continuation(session: Any, reply: str) -> str:

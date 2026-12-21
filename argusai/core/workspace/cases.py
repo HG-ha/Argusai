@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 import re
 import string
+import threading
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -68,9 +71,16 @@ def _norm(value: Any, allowed: set[str], default: str) -> str:
 
 def _atomic_write(path: Path, obj: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _append_jsonl(path: Path, obj: dict[str, Any]) -> None:
@@ -138,6 +148,18 @@ class CaseStore:
     def __init__(self, root: Path | str) -> None:
         self.root = Path(root).expanduser()
         self.root.mkdir(parents=True, exist_ok=True)
+
+    _LOCK_GUARD = threading.Lock()
+    _CASE_LOCKS: dict[str, threading.RLock] = {}
+
+    def _lock_for(self, case_id: str) -> threading.RLock:
+        key = str((self.root / str(case_id or "").strip()).resolve())
+        with self._LOCK_GUARD:
+            lock = self._CASE_LOCKS.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._CASE_LOCKS[key] = lock
+            return lock
 
     def _case_dir(self, case_id: str) -> Path:
         cid = str(case_id or "").strip()
@@ -236,29 +258,30 @@ class CaseStore:
         media_type: str = "",
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        case_dir, data = self._load(case_id)
-        artifact_id = _new_id("art")
-        safe_name = filename if SAFE_FILENAME_RE.match(filename or "") else f"{artifact_id}.txt"
-        rel = f"artifacts/{artifact_id}-{safe_name}"
-        path = case_dir / rel
-        raw = content if isinstance(content, bytes) else str(content or "").encode("utf-8")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(raw)
-        ref = ArtifactRef(
-            id=artifact_id,
-            kind=kind,
-            title=title,
-            path=rel,
-            domain=domain,
-            media_type=media_type,
-            sha256=_sha256_bytes(raw),
-            size=len(raw),
-            metadata=dict(metadata or {}),
-        ).to_dict()
-        data.setdefault("artifacts", []).append(ref)
-        self._write(case_dir, data)
-        self._event(case_dir, "artifact_added", {"id": artifact_id, "kind": ref["kind"], "path": rel})
-        return ref
+        with self._lock_for(case_id):
+            case_dir, data = self._load(case_id)
+            artifact_id = _new_id("art")
+            safe_name = filename if SAFE_FILENAME_RE.match(filename or "") else f"{artifact_id}.txt"
+            rel = f"artifacts/{artifact_id}-{safe_name}"
+            path = case_dir / rel
+            raw = content if isinstance(content, bytes) else str(content or "").encode("utf-8")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(raw)
+            ref = ArtifactRef(
+                id=artifact_id,
+                kind=kind,
+                title=title,
+                path=rel,
+                domain=domain,
+                media_type=media_type,
+                sha256=_sha256_bytes(raw),
+                size=len(raw),
+                metadata=dict(metadata or {}),
+            ).to_dict()
+            data.setdefault("artifacts", []).append(ref)
+            self._write(case_dir, data)
+            self._event(case_dir, "artifact_added", {"id": artifact_id, "kind": ref["kind"], "path": rel})
+            return ref
 
     def read_artifact(self, case_id: str, artifact_id: str, *, max_chars: int = 32768, offset: int = 0) -> dict[str, Any]:
         case_dir, data = self._load(case_id)
@@ -293,22 +316,23 @@ class CaseStore:
         summary: str = "",
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        case_dir, data = self._load(case_id)
-        ref = EvidenceRef(
-            id=_new_id("ev"),
-            kind=kind,
-            title=title,
-            confidence=confidence,
-            artifact_refs=[str(x) for x in (artifact_refs or []) if str(x)],
-            interaction_refs=[str(x) for x in (interaction_refs or []) if str(x)],
-            finding_uid=str(finding_uid or ""),
-            summary=str(summary or "")[:4000],
-            metadata=dict(metadata or {}),
-        ).to_dict()
-        data.setdefault("evidence", []).append(ref)
-        self._write(case_dir, data)
-        self._event(case_dir, "evidence_added", {"id": ref["id"], "kind": ref["kind"]})
-        return ref
+        with self._lock_for(case_id):
+            case_dir, data = self._load(case_id)
+            ref = EvidenceRef(
+                id=_new_id("ev"),
+                kind=kind,
+                title=title,
+                confidence=confidence,
+                artifact_refs=[str(x) for x in (artifact_refs or []) if str(x)],
+                interaction_refs=[str(x) for x in (interaction_refs or []) if str(x)],
+                finding_uid=str(finding_uid or ""),
+                summary=str(summary or "")[:4000],
+                metadata=dict(metadata or {}),
+            ).to_dict()
+            data.setdefault("evidence", []).append(ref)
+            self._write(case_dir, data)
+            self._event(case_dir, "evidence_added", {"id": ref["id"], "kind": ref["kind"]})
+            return ref
 
     def add_link(
         self,
@@ -321,25 +345,26 @@ class CaseStore:
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Add a lightweight graph edge between case resources."""
-        case_dir, data = self._load(case_id)
         src = str(source_ref or "").strip()[:240]
         dst = str(target_ref or "").strip()[:240]
         rel = str(relation or "").strip().lower()[:80]
         if not src or not dst or not rel:
             raise ValueError("source_ref, relation and target_ref are required")
-        link = {
-            "id": _new_id("link"),
-            "source_ref": src,
-            "relation": rel,
-            "target_ref": dst,
-            "note": str(note or "")[:1000],
-            "metadata": dict(metadata or {}),
-            "created_at": now_iso(),
-        }
-        data.setdefault("links", []).append(link)
-        self._write(case_dir, data)
-        self._event(case_dir, "link_added", {"id": link["id"], "source_ref": src, "relation": rel, "target_ref": dst})
-        return link
+        with self._lock_for(case_id):
+            case_dir, data = self._load(case_id)
+            link = {
+                "id": _new_id("link"),
+                "source_ref": src,
+                "relation": rel,
+                "target_ref": dst,
+                "note": str(note or "")[:1000],
+                "metadata": dict(metadata or {}),
+                "created_at": now_iso(),
+            }
+            data.setdefault("links", []).append(link)
+            self._write(case_dir, data)
+            self._event(case_dir, "link_added", {"id": link["id"], "source_ref": src, "relation": rel, "target_ref": dst})
+            return link
 
     def graph(self, case_id: str) -> dict[str, Any]:
         """Build a small evidence graph from artifacts, evidence and links."""
@@ -424,23 +449,24 @@ class CaseStore:
         """Persist idempotent asset & relation updates onto ``case.json``."""
         from .target_map import upsert_target_map_data
 
-        case_dir, data = self._load(case_id)
-        counts = upsert_target_map_data(
-            data,
-            nodes=nodes,
-            relations=relations,
-            remove_node_ids=remove_node_ids,
-            session_id=session_id,
-            task_id=task_id,
-            target=target,
-            title=title,
-            note=note,
-            explicit=explicit,
-        )
-        self._write(case_dir, data)
-        if any(counts.values()):
-            self._event(case_dir, "target_map_updated", counts)
-        return data, counts
+        with self._lock_for(case_id):
+            case_dir, data = self._load(case_id)
+            counts = upsert_target_map_data(
+                data,
+                nodes=nodes,
+                relations=relations,
+                remove_node_ids=remove_node_ids,
+                session_id=session_id,
+                task_id=task_id,
+                target=target,
+                title=title,
+                note=note,
+                explicit=explicit,
+            )
+            self._write(case_dir, data)
+            if any(counts.values()):
+                self._event(case_dir, "target_map_updated", counts)
+            return data, counts
 
     def register_codec(
         self,
@@ -452,46 +478,47 @@ class CaseStore:
         enabled: bool = True,
     ) -> dict[str, Any]:
         """Persist a reusable Python request/response codec under the Case directory."""
-        case_dir, data = self._load(case_id)
-        clean_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name or "default").strip())[:64] or "default"
-        rel = f"codecs/{clean_name}.py"
-        path = (case_dir / rel).resolve()
-        if not str(path).startswith(str(case_dir.resolve())):
-            raise ValueError("invalid codec name")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(str(script or ""), encoding="utf-8")
-        entry = {
-            "name": clean_name,
-            "path": rel,
-            "description": str(description or "").strip()[:400],
-            "enabled": bool(enabled),
-            "sha256": _sha256_bytes(str(script or "").encode("utf-8")),
-            "updated_at": now_iso(),
-        }
-        codecs = [
-            c for c in (data.get("codecs") or [])
-            if isinstance(c, dict) and str(c.get("name") or "") != clean_name
-        ]
-        codecs.append(entry)
-        data["codecs"] = codecs
-        # Also reflect the signer/codec as an asset node on the Target Map!
-        from .target_map import upsert_target_map_data
+        with self._lock_for(case_id):
+            case_dir, data = self._load(case_id)
+            clean_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name or "default").strip())[:64] or "default"
+            rel = f"codecs/{clean_name}.py"
+            path = (case_dir / rel).resolve()
+            if not str(path).startswith(str(case_dir.resolve())):
+                raise ValueError("invalid codec name")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(str(script or ""), encoding="utf-8")
+            entry = {
+                "name": clean_name,
+                "path": rel,
+                "description": str(description or "").strip()[:400],
+                "enabled": bool(enabled),
+                "sha256": _sha256_bytes(str(script or "").encode("utf-8")),
+                "updated_at": now_iso(),
+            }
+            codecs = [
+                c for c in (data.get("codecs") or [])
+                if isinstance(c, dict) and str(c.get("name") or "") != clean_name
+            ]
+            codecs.append(entry)
+            data["codecs"] = codecs
+            # Also reflect the signer/codec as an asset node on the Target Map!
+            from .target_map import upsert_target_map_data
 
-        upsert_target_map_data(
-            data,
-            nodes=[{
-                "id": f"crypto_signer:{clean_name}",
-                "kind": "crypto_signer",
-                "value": clean_name,
-                "label": f"Codec: {clean_name}",
-                "status": "clean" if enabled else "blocked",
-                "summary": entry["description"] or "Active request/response codec",
-            }],
-            explicit=True,
-        )
-        self._write(case_dir, data)
-        self._event(case_dir, "codec_registered", {"name": clean_name, "enabled": bool(enabled)})
-        return entry
+            upsert_target_map_data(
+                data,
+                nodes=[{
+                    "id": f"crypto_signer:{clean_name}",
+                    "kind": "crypto_signer",
+                    "value": clean_name,
+                    "label": f"Codec: {clean_name}",
+                    "status": "clean" if enabled else "blocked",
+                    "summary": entry["description"] or "Active request/response codec",
+                }],
+                explicit=True,
+            )
+            self._write(case_dir, data)
+            self._event(case_dir, "codec_registered", {"name": clean_name, "enabled": bool(enabled)})
+            return entry
 
     def events(self, case_id: str, *, tail: int = 200) -> list[dict[str, Any]]:
         case_dir, _data = self._load(case_id)

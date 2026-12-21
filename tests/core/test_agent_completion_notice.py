@@ -341,7 +341,7 @@ def test_reading_a_finished_child_through_a_tool_retires_its_notice(
         manager._set_status_locked(record, "completed", "done", event_type="agent_completed")
     assert len(manager.pending_parent_notices()) == 1
 
-    result = parent.wait_for_agents_tool(["agent-read"], timeout_seconds=0)
+    result = asyncio.run(parent.wait_for_agents_tool(["agent-read"], timeout_seconds=0))
 
     assert result["completed"] is True
     # The tool result already carried status + summary, so no wake is owed.
