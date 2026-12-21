@@ -142,3 +142,32 @@ def test_invalid_privacy_pane_is_rejected(monkeypatch) -> None:
 def test_per_resource_permissions_never_probe_for_authorization(monkeypatch, pane) -> None:
     monkeypatch.setattr(dp.subprocess, "run", lambda *a, **kw: pytest.fail("must not trigger by probing"))
     assert dp.request_permission(pane)["error_code"] == "macos_permission_requires_settings"
+
+
+def test_desktop_permissions_are_requestable_and_trigger_prompts(monkeypatch) -> None:
+    from argusai.core.workspace import darwin_notifications as dn
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(dp, "accessibility_trusted", lambda: False)
+    monkeypatch.setattr(dp, "screen_capture_granted", lambda: False)
+    monkeypatch.setattr(dp, "listen_event_status", lambda: "denied")
+    monkeypatch.setattr(dp, "microphone_status", lambda: "granted")
+    monkeypatch.setattr(dn, "notification_status", lambda: "granted")
+    snap = dp.permission_center_snapshot()
+    rows = {row["id"]: row for row in snap["permissions"]}
+    assert rows["accessibility"]["requestable"] is True
+    assert rows["screen_capture"]["requestable"] is True
+    assert rows["screen_capture"]["needs_restart_hint"] is True
+    assert rows["listen_event"]["requestable"] is True
+
+    called = []
+    monkeypatch.setattr(dp, "request_accessibility_prompt", lambda: called.append("ax") or False)
+    monkeypatch.setattr(dp, "request_screen_capture_prompt", lambda: called.append("sc") or False)
+    monkeypatch.setattr(dp, "request_listen_event_prompt", lambda: called.append("le") or True)
+    ax = dp.request_permission("accessibility")
+    sc = dp.request_permission("screen_capture")
+    le = dp.request_permission("listen_event")
+    assert called == ["ax", "sc", "le"]
+    assert ax["ok"] and ax["pending"] is True and ax["status"] == "denied"
+    assert sc["ok"] and sc["needs_restart"] is True and sc["status"] == "denied"
+    assert le["ok"] and le["granted"] is True and le["pending"] is False

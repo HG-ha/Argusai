@@ -273,7 +273,9 @@ class UpdateManager:
             "status": "idle", "current_version": current_version, "version": "",
             "notes": "", "release_url": "https://github.com/HG-ha/Argusai/releases",
             "platform": self.platform_key, "downloaded_bytes": 0, "total_bytes": 0,
-            "error": "", "error_code": "", "install_mode": "automatic" if self.packaged else "source",
+            "error": "", "error_code": "", "install_stage": "", "busy_reasons": [],
+            "just_updated": None,
+            "install_mode": "automatic" if self.packaged else "source",
         }
         if self.platform_key not in SUFFIXES:
             self._state["install_mode"] = "manual"
@@ -332,6 +334,19 @@ class UpdateManager:
                 if not regular_cache_file(entry):
                     continue
                 candidate_version = None
+                if entry.name == "install-result.json":
+                    if entry.stat().st_size <= 16384:
+                        result = json.loads(entry.read_text(encoding="utf-8-sig"))
+                        if (isinstance(result, dict) and result.get("ok") is True
+                                and result.get("version") == self.current_version
+                                and regular_cache_file(entry)):
+                            self._state["just_updated"] = {
+                                "from": str(result.get("current_version") or ""),
+                                "to": self.current_version,
+                            }
+                            entry.unlink()
+                            self._cleanup_installed_install_leftovers()
+                    continue
                 if entry.name == "verified-update.json":
                     if entry.stat().st_size > MAX_MANIFEST_BYTES:
                         continue
@@ -348,6 +363,33 @@ class UpdateManager:
                         and regular_cache_file(entry)):
                     entry.unlink()
             except (OSError, ValueError, TypeError):
+                continue
+
+    def _cleanup_installed_install_leftovers(self) -> None:
+        """Remove empty staging dirs and stale prior-version backups after a verified upgrade."""
+        if not self.packaged or self.edition == "shell":
+            return
+        try:
+            target = _target(self.executable, self.platform_key)
+        except ValueError:
+            return
+        parent = target.parent
+        backup_re = re.compile(rf"^{re.escape(target.name)}\.previous-((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-[0-9]+)?$")
+        try:
+            entries = list(parent.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.name.startswith(".argusai-update-") and entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                    continue
+                match = backup_re.fullmatch(entry.name)
+                if match and _version(match.group(1)) < _version(self.current_version) and entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+            except (OSError, ValueError):
                 continue
 
     def _restore_ready(self) -> None:
@@ -559,6 +601,7 @@ class UpdateManager:
                 return {"ok": False, "error": "Source installations cannot be replaced automatically"}
             try:
                 asset = self._manifest["assets"][self.platform_key]
+                self._set(install_stage="verifying", busy_reasons=[], error="", error_code="")
                 verify_package(self._package, asset)
                 target = _target(self.executable, self.platform_key)
                 for protected in self.protected_paths:
@@ -568,24 +611,25 @@ class UpdateManager:
                     raise ValueError("Update cache must be outside the installation directory")
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
                 (self.cache_dir / "install-result.json").unlink(missing_ok=True)
+                self._set(install_stage="staging")
                 if self.platform_key.startswith("win-"):
                     command, helper = self._windows_helper(target)
                 else:
                     command, helper = self._unix_helper(target)
-                self._set(status="installing", error="")
+                self._set(status="installing", install_stage="restarting", error="")
                 return {"ok": True, "command": command, "cwd": str(self.cache_dir),
                         "helper_path": str(helper), "package_path": str(self._package)}
             except Exception as exc:
                 manual = isinstance(exc, PermissionError) or any(text in str(exc) for text in (
                     "not writable", "outside the installation", "packaged ArgusAI", "installed ArgusAI.app"))
-                self._set(error=str(exc), error_code="manual_install_required" if manual else "install_prepare_failed",
+                self._set(error=str(exc), install_stage="", error_code="manual_install_required" if manual else "install_prepare_failed",
                           install_mode="manual" if manual else self._state["install_mode"])
                 return {"ok": False, "error": str(exc), "error_code": self._state["error_code"],
                         "package_path": str(self._package)}
 
     def installation_aborted(self, error: str = "") -> dict[str, Any]:
         """Restore the ready state when the GUI cannot launch/quit for update."""
-        return self._set(status="downloaded" if self._package else "available", error=error)
+        return self._set(status="downloaded" if self._package else "available", install_stage="", error=error)
 
     def _windows_helper(self, target: Path) -> tuple[list[str], Path]:
         helper = self.cache_dir / f"install-{self._manifest['version']}.ps1"
@@ -697,6 +741,7 @@ try {{
                     if attached:
                         _run_hdiutil(["detach", str(mount)], timeout=30)
             launcher = _macos_launcher(payload) if self.platform_key.startswith("macos-") else payload / "ArgusAI"
+            self._set(install_stage="checking")
             # Preflight another onefile binary as a fresh process, not a child
             # of the currently running application's bootstrap.
             probe_env = dict(os.environ)
@@ -707,9 +752,7 @@ try {{
             if json.loads(probe.stdout).get("version") != self._manifest["version"]:
                 raise ValueError("New application version does not match the update manifest")
             helper = self.cache_dir / f"install-{self._manifest['version']}.sh"
-            backup = target.with_name(target.name + ".previous-" + self._manifest["version"])
-            if backup.exists():
-                raise ValueError(f"An earlier update backup exists: {backup}; inspect it before retrying")
+            backup = target.with_name(target.name + ".previous-" + self._manifest["version"] + "-" + str(time.time_ns()))
             q = shlex.quote
             wait_condition = " || ".join(f"kill -0 {pid} 2>/dev/null" for pid in _update_parent_pids())
             launch = f"/usr/bin/open {q(str(target))}" if self.platform_key.startswith("macos-") else f"{q(str(target / 'ArgusAI'))} --gui"
@@ -735,8 +778,8 @@ report={q(str(self.cache_dir / 'install-result.json'))}
 count=0
 while {wait_condition}; do
   count=$((count+1))
-  if [ "$count" -ge 120 ]; then printf '%s\\n' '{{"ok":false,"error":"Application did not exit"}}' > "$report"; exit 1; fi
-  sleep 1
+  if [ "$count" -ge 1200 ]; then printf '%s\\n' '{{"ok":false,"error":"Application did not exit"}}' > "$report"; exit 1; fi
+  sleep 0.1
 done
 {instance_check}
 rollback() {{
@@ -746,8 +789,10 @@ rollback() {{
 trap rollback HUP INT TERM
 if ! mv "$target" "$backup"; then rollback; exit 1; fi
 if ! mv "$payload" "$target"; then rollback; exit 1; fi
+rmdir "$stage/mount" 2>/dev/null || true
+rmdir "$stage" 2>/dev/null || true
 printf '%s\\n' '{{"ok":true}}' > "$report"
-# Keep the prior installation for recovery. User data is never copied/deleted.
+# Keep the prior installation for recovery until the new version launches cleanly.
 {launch} >/dev/null 2>&1 &
 trap - HUP INT TERM
 """

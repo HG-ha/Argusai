@@ -166,6 +166,21 @@ def listen_event_status() -> str:
         return "unknown"
 
 
+def request_listen_event_prompt() -> bool:
+    """Ask TCC to register/prompt for Input Monitoring for *this* process."""
+    if sys.platform != "darwin":
+        return True
+    if listen_event_status() == "granted":
+        return True
+    try:
+        iokit = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
+        iokit.IOHIDRequestAccess.argtypes = [ctypes.c_uint32]
+        iokit.IOHIDRequestAccess.restype = ctypes.c_bool
+        return bool(iokit.IOHIDRequestAccess(_kIOHIDRequestTypeListenEvent))
+    except Exception:
+        return listen_event_status() == "granted"
+
+
 def open_privacy_settings(pane: str = "accessibility") -> dict[str, Any]:
     """Open System Settings to a Privacy pane. Returns ``{ok, pane, url}``."""
     if sys.platform != "darwin":
@@ -258,8 +273,13 @@ def permission_center_snapshot() -> dict[str, Any]:
     for row in snap["permissions"]:
         status = (listen_event_status() if row["id"] == "listen_event"
                   else "granted" if row["granted"] else "denied")
-        rows.append({**row, "status": status, "requestable": False,
-                     "granted": True if status == "granted" else False if status == "denied" else None})
+        rows.append({
+            **row,
+            "status": status,
+            "requestable": status != "granted",
+            "needs_restart_hint": row["id"] == "screen_capture",
+            "granted": True if status == "granted" else False if status == "denied" else None,
+        })
     for key, status in (("microphone", microphone_status()), ("notifications", notification_status())):
         rows.append({"id": key, "status": status, "granted": True if status == "granted" else False if status in {"denied", "restricted"} else None,
                      "requestable": status == "not_determined", "settings_url": _SETTINGS_URLS[key][0]})
@@ -277,6 +297,41 @@ def request_permission(pane: str) -> dict[str, Any]:
         from .darwin_notifications import request_notifications
 
         return request_notifications()
+    if pane == "accessibility":
+        granted = bool(request_accessibility_prompt())
+        return {
+            "ok": True,
+            "pane": pane,
+            "status": "granted" if granted else "denied",
+            "granted": granted,
+            "pending": not granted,
+            "prompted": True,
+            "settings_url": _SETTINGS_URLS[pane][0],
+        }
+    if pane == "screen_capture":
+        granted = bool(request_screen_capture_prompt())
+        return {
+            "ok": True,
+            "pane": pane,
+            "status": "granted" if granted else "denied",
+            "granted": granted,
+            "pending": not granted,
+            "prompted": True,
+            "needs_restart": not granted,
+            "settings_url": _SETTINGS_URLS[pane][0],
+        }
+    if pane == "listen_event":
+        granted = bool(request_listen_event_prompt())
+        status = "granted" if granted else listen_event_status()
+        return {
+            "ok": True,
+            "pane": pane,
+            "status": status,
+            "granted": True if status == "granted" else False if status == "denied" else None,
+            "pending": status != "granted",
+            "prompted": True,
+            "settings_url": _SETTINGS_URLS[pane][0],
+        }
     return {"ok": False, "error_code": "macos_permission_requires_settings", "pane": pane}
 
 

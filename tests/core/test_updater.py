@@ -351,6 +351,31 @@ def test_successful_upgrade_cleans_known_installed_cache_files_only(tmp_path):
     assert mgr.executable.read_bytes() == installed_contents
 
 
+def test_just_updated_report_sets_notice_and_cleans_leftovers(tmp_path):
+    install_dir = tmp_path / "Applications"
+    app = install_dir / "ArgusAI.app"
+    exe = app / "Contents/MacOS/ArgusAI"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"new-app")
+    stale_backup = install_dir / "ArgusAI.app.previous-0.1.3-12345"
+    stale_backup.mkdir()
+    (stale_backup / "old").write_text("old")
+    stale_stage = install_dir / ".argusai-update-deadbeef"
+    stale_stage.mkdir()
+    newer_backup = install_dir / "ArgusAI.app.previous-0.1.5-99999"
+    newer_backup.mkdir()
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    report = cache / "install-result.json"
+    report.write_text(json.dumps({"ok": True, "current_version": "0.1.3", "version": "0.1.4"}), encoding="utf-8")
+    upgraded = UpdateManager(cache, "0.1.4", platform_key="macos-arm64", packaged=True, executable=exe)
+    assert upgraded.status()["just_updated"] == {"from": "0.1.3", "to": "0.1.4"}
+    assert not report.exists()
+    assert not stale_backup.exists()
+    assert not stale_stage.exists()
+    assert newer_backup.exists()
+
+
 def test_pending_failed_newer_update_is_kept_for_retry_during_cleanup(tmp_path):
     mgr, _, _ = manager(tmp_path)
     mgr.check()
