@@ -118,6 +118,7 @@ For notarization, first store credentials with xcrun notarytool store-credential
     parser.add_argument("--sign-identity", default=os.environ.get("ARGUSAI_CODESIGN_IDENTITY", "-"))
     parser.add_argument("--notarize", action="store_true")
     parser.add_argument("--notary-profile", default=os.environ.get("ARGUSAI_NOTARY_PROFILE", ""))
+    parser.add_argument("--notary-keychain", default=os.environ.get("ARGUSAI_NOTARY_KEYCHAIN", ""))
     parser.add_argument("--dry-run", action="store_true", help="Print the build plan without modifying files")
     args = parser.parse_args(argv)
     args.system = system
@@ -520,7 +521,10 @@ def notarize(path: Path, args: argparse.Namespace) -> None:
         if path.suffix != ".dmg":
             archive = Path(temporary) / "app.zip"
             run(["ditto", "-c", "-k", "--keepParent", path, archive])
-        run(["xcrun", "notarytool", "submit", archive, "--wait", "--keychain-profile", args.notary_profile])
+        command = ["xcrun", "notarytool", "submit", archive, "--wait", "--keychain-profile", args.notary_profile]
+        if args.notary_keychain:
+            command += ["--keychain", args.notary_keychain]
+        run(command)
     run(["xcrun", "stapler", "staple", path])
 
 

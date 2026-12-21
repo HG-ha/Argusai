@@ -466,7 +466,12 @@ def test_skipped_frontend_requires_existing_dist(monkeypatch, tmp_path):
 
 
 def test_macos_signing_and_notarization_commands(monkeypatch, tmp_path):
-    args = options(monkeypatch, "Darwin", "--sign-identity", "Developer ID Application: Example", "--notarize", "--notary-profile", "test-profile")
+    args = options(
+        monkeypatch, "Darwin",
+        "--sign-identity", "Developer ID Application: Example",
+        "--notarize", "--notary-profile", "test-profile",
+        "--notary-keychain", "/tmp/ci-signing.keychain-db",
+    )
     calls = []
     monkeypatch.setattr(build, "run", lambda command, **kwargs: calls.append([str(x) for x in command]))
     app = tmp_path / "ArgusAI.app"
@@ -474,7 +479,9 @@ def test_macos_signing_and_notarization_commands(monkeypatch, tmp_path):
     build.notarize(app, args)
     assert "--options" in calls[0] and "runtime" in calls[0]
     assert "--entitlements" in calls[0]
-    assert any(command[:3] == ["xcrun", "notarytool", "submit"] and "test-profile" in command for command in calls)
+    submit = next(command for command in calls if command[:3] == ["xcrun", "notarytool", "submit"])
+    assert "test-profile" in submit
+    assert "--keychain" in submit and "/tmp/ci-signing.keychain-db" in submit
     assert calls[-1] == ["xcrun", "stapler", "staple", str(app)]
 
 
