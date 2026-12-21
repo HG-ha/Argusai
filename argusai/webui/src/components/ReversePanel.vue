@@ -923,7 +923,6 @@ onUnmounted(() => {
     <header class="page-head">
       <div>
         <h2>{{ t('reverse.title') }}</h2>
-        <p>{{ t('reverse.subtitle') }}</p>
       </div>
       <div class="row-gap-sm">
         <NButton size="small" quaternary :loading="loading" @click="load">

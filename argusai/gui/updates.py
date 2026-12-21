@@ -54,6 +54,7 @@ class UpdatesMixin:
         state = self._updates().status()
         if getattr(self, "_update_handoff_pending", False):
             state["status"] = "installing"
+            state["install_stage"] = "restarting"
         return {**state, **getattr(self, "_update_handoff_error", {})}
 
     def download_update(self) -> dict[str, Any]:
@@ -154,11 +155,11 @@ class UpdatesMixin:
                     self._update_handoff_pending = False
                     self._update_install_lock.release()
 
-            timer = threading.Timer(0.35, finish)
+            timer = threading.Timer(0.15, finish)
             timer.daemon = True
             timer.start()
             scheduled = True
-            return {**manager.status(), "ok": True, "status": "installing"}
+            return {**manager.status(), "ok": True, "status": "installing", "install_stage": "restarting"}
         except Exception as exc:
             if helper is not None:
                 helper.terminate()

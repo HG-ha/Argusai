@@ -1,7 +1,12 @@
 <script setup>
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api } from '../api.js'
-import { t } from '../i18n.js'
+import { i18n, t } from '../i18n.js'
+
+function tt(key, zhFallback, enFallback, vars) {
+  const fb = String(i18n.locale || '').startsWith('zh') ? zhFallback : enFallback
+  return t(key, vars, fb)
+}
 import { showToast } from '../state.js'
 import { useAssistantTabs } from '../composables/useAssistantTabs.js'
 import { useClientList } from '../composables/useClientList.js'
@@ -133,7 +138,13 @@ const selectedSession = computed(() =>
 
 const activeAgents = computed(() => agents.value.filter(agent => {
   const status = String(agent?.status || '').toLowerCase()
-  return ['running', 'queued', 'pending', 'waiting', 'paused'].includes(status)
+  const hasPending = Boolean(
+    agent?.pending_confirmation?.pending_tools?.length
+    || agent?.pending_confirmation?.pending_blocks?.some(block =>
+      ['confirm', 'command_plan', 'user_decision', 'user_decision_batch'].includes(block?.type),
+    ),
+  )
+  return ['queued', 'running', 'closing'].includes(status) || hasPending
 }))
 
 const activeJobs = computed(() => runJobs.value.filter(job => {
@@ -374,7 +385,6 @@ onUnmounted(() => {
     <header class="page-head assistant-center-head">
       <div>
         <h2>{{ t('assistantCenter.title') }}</h2>
-        <p>{{ t('assistantCenter.subtitle') }}</p>
       </div>
       <div class="row-actions">
         <button type="button" class="ghost" :disabled="loading || refreshing" @click="loadSessions()">
@@ -449,6 +459,14 @@ onUnmounted(() => {
                 <span>{{ formatTime(session.updated_at) }}</span>
                 <span v-if="session.sandbox?.exists">{{ t('assistantCenter.sandboxFileCount', { count: session.sandbox.file_count || 0 }) }}</span>
                 <span v-else-if="session.has_sandbox">{{ t('assistantCenter.hasSandbox') }}</span>
+                <span
+                  v-if="Number(session.running_agent_count || 0) > 0"
+                  class="session-agent-badge is-running"
+                >{{ tt('assistantCenter.runningAgentsBadge', '{count} 子 Agent 运行中', '{count} sub-agent(s) running', { count: Number(session.running_agent_count) }) }}</span>
+                <span
+                  v-if="Number(session.pending_agent_count || 0) > 0"
+                  class="session-agent-badge is-pending"
+                >{{ tt('assistantCenter.pendingAgentsBadge', '{count} 子 Agent 待确认', '{count} sub-agent(s) awaiting confirmation', { count: Number(session.pending_agent_count) }) }}</span>
               </span>
             </button>
             <template #actions>
@@ -748,6 +766,22 @@ onUnmounted(() => {
   border-radius: 5px;
   color: var(--muted);
   font: 10px/1.25 var(--mono);
+}
+.session-agent-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 650;
+}
+.session-agent-badge.is-running {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.session-agent-badge.is-pending {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
 }
 .assistant-center-detail {
   overflow-x: hidden;

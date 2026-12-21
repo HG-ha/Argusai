@@ -103,7 +103,66 @@ const sandboxSessionId = computed(() =>
 )
 const { state: explainState, closeExplain } = useSandboxExplain()
 const { sidebarCollapsed } = useSidebarCollapse()
-const { updateState: appUpdate, noticeVisible: updateNoticeVisible, dismissUpdateNotice } = useUpdates()
+const {
+  updateState: appUpdate,
+  progress: updateProgress,
+  noticeVisible: updateNoticeVisible,
+  downloadUpdate,
+  cancelUpdateDownload,
+  installUpdate,
+  acknowledgeUpdatedNotice,
+  dismissUpdateNotice,
+} = useUpdates()
+
+const updateCardVisible = computed(() =>
+  updateNoticeVisible.value && !(route.name === 'settings' && route.params?.section === 'updates'),
+)
+const updateSpeedText = computed(() => {
+  const speed = Number(appUpdate.download_speed) || 0
+  if (speed <= 0) return ''
+  return speed >= 1024 * 1024 ? `${(speed / 1024 / 1024).toFixed(1)} MB/s` : `${Math.ceil(speed / 1024)} KB/s`
+})
+const updateEtaText = computed(() => {
+  const eta = Number(appUpdate.eta_seconds) || 0
+  if (eta <= 0 || eta > 3600) return ''
+  return t('updates.etaSeconds', { seconds: eta })
+})
+const updateBytesText = computed(() => {
+  const fmt = (val) => {
+    const size = Math.max(0, Number(val) || 0)
+    return size >= 1024 * 1024 ? `${(size / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(size / 1024)} KB`
+  }
+  return `${fmt(appUpdate.downloaded_bytes)} / ${fmt(appUpdate.total_bytes)}`
+})
+const updateStageText = computed(() => {
+  const stage = appUpdate.install_stage || 'restarting'
+  return t(`updates.installStages.${stage}`)
+})
+const updateOnlyProxyBusy = computed(() =>
+  Array.isArray(appUpdate.busy_reasons) && appUpdate.busy_reasons.length === 1 && appUpdate.busy_reasons[0] === 'proxy',
+)
+async function handleQuickRestartUpdate() {
+  const result = await installUpdate()
+  if (result && result.ok === false) {
+    if (['app_busy', 'busy', 'active_tasks'].includes(result.error_code)) {
+      const reasons = Array.isArray(result.busy_reasons) ? result.busy_reasons : []
+      if (reasons.length) {
+        const items = reasons.map(r => t(`updates.busyNames.${r}`)).join('、')
+        showToast(t('updates.busyDetail', { items }), 'error')
+      } else {
+        showToast(t('updates.busyError'), 'error')
+      }
+      navigate('settings/updates')
+    } else if (result.error) {
+      showToast(result.error, 'error')
+    }
+  }
+}
+watch(() => appUpdate.just_updated, (updated) => {
+  if (!updated?.to) return
+  showToast(t('updates.updatedTo', { version: updated.to }), 'ok')
+  acknowledgeUpdatedNotice()
+}, { immediate: true })
 
 function onExplainSendToAssistant() {
   const pending = explainState.pending
@@ -944,13 +1003,8 @@ const commandPaletteShortcutLabel = computed(() => {
   >
     <Sidebar />
     <main class="main">
-      <div v-if="updateNoticeVisible && route.name !== 'settings'" class="app-update-notice" role="status" aria-live="polite">
-        <span>{{ appUpdate.status === 'downloaded' ? t('updates.readyNotice', { version: appUpdate.version }) : t('updates.availableNotice', { version: appUpdate.version }) }}</span>
-        <button class="ghost tiny" type="button" @click="navigate('settings/updates')">{{ t('updates.viewUpdate') }}</button>
-        <button class="app-update-dismiss" type="button" :aria-label="t('updates.dismiss')" @click="dismissUpdateNotice">×</button>
-      </div>
       <div class="workbench-card">
-        <component :is="currentView" :key="route?.raw || currentView" />
+        <component :is="currentView" :key="route?.name === 'team' ? 'team' : (route?.raw || currentView)" />
       </div>
     </main>
     <SandboxPanel
@@ -1080,6 +1134,75 @@ const commandPaletteShortcutLabel = computed(() => {
     </section>
   </div>
   <Teleport to="body">
+    <Transition name="update-card-slide">
+      <aside
+        v-if="updateCardVisible"
+        class="app-update-card"
+        :class="['is-' + appUpdate.status, { 'is-sidebar-collapsed': sidebarCollapsed }]"
+        role="status"
+        aria-live="polite"
+      >
+        <div class="app-update-card-row">
+          <div class="app-update-card-icon" aria-hidden="true">
+            <img :src="argusIcon" alt="" />
+            <span class="app-update-card-dot"></span>
+          </div>
+          <div class="app-update-card-copy">
+            <div class="app-update-card-title">
+              <span v-if="appUpdate.status === 'downloading'">{{ t('updates.downloadingNotice', { version: appUpdate.version }) }}</span>
+              <span v-else-if="appUpdate.status === 'downloaded'">{{ t('updates.readyNotice', { version: appUpdate.version }) }}</span>
+              <span v-else>{{ t('updates.availableNotice', { version: appUpdate.version }) }}</span>
+            </div>
+            <div v-if="appUpdate.status === 'downloading'" class="app-update-card-sub">
+              <span>{{ Math.floor(updateProgress) }}% · {{ updateBytesText }}</span>
+              <span v-if="updateSpeedText"> · {{ updateSpeedText }}</span>
+              <span v-if="updateEtaText"> · {{ updateEtaText }}</span>
+            </div>
+            <div v-else class="app-update-card-sub">
+              <span>v{{ appUpdate.current_version || state.version }} → v{{ appUpdate.version }}</span>
+            </div>
+          </div>
+          <button
+            v-if="appUpdate.status !== 'downloading'"
+            class="app-update-dismiss"
+            type="button"
+            :aria-label="t('updates.dismiss')"
+            @click="dismissUpdateNotice"
+          >×</button>
+        </div>
+        <div v-if="appUpdate.status === 'downloading'" class="app-update-card-progress" role="progressbar" :aria-valuenow="Math.floor(updateProgress)" aria-valuemin="0" aria-valuemax="100">
+          <div class="app-update-card-progress-fill" :style="{ width: `${updateProgress.toFixed(1)}%` }"></div>
+        </div>
+        <div class="app-update-card-actions">
+          <template v-if="appUpdate.status === 'available'">
+            <button class="primary tiny" type="button" @click="downloadUpdate">{{ t('updates.downloadNow') }}</button>
+            <button class="ghost tiny" type="button" @click="navigate('settings/updates')">{{ t('updates.releaseNotes') }}</button>
+          </template>
+          <template v-else-if="appUpdate.status === 'downloading'">
+            <button class="ghost tiny" type="button" @click="cancelUpdateDownload">{{ t('updates.cancelDownload') }}</button>
+            <button class="ghost tiny" type="button" @click="navigate('settings/updates')">{{ t('updates.viewUpdate') }}</button>
+          </template>
+          <template v-else-if="appUpdate.status === 'downloaded'">
+            <button v-if="appUpdate.install_mode === 'automatic' && !updateOnlyProxyBusy" class="primary tiny" type="button" @click="handleQuickRestartUpdate">{{ t('updates.restartNow') }}</button>
+            <button class="ghost tiny" type="button" @click="navigate('settings/updates')">{{ t('updates.viewUpdate') }}</button>
+          </template>
+        </div>
+      </aside>
+    </Transition>
+    <Transition name="restart-overlay-fade">
+      <div v-if="appUpdate.status === 'installing'" class="app-restart-overlay" role="alertdialog" aria-modal="true" :aria-label="t('updates.restartOverlayTitle', { version: appUpdate.version })">
+        <div class="app-restart-card">
+          <div class="app-restart-logo">
+            <img :src="argusIcon" alt="" />
+            <span class="app-restart-ring" aria-hidden="true"></span>
+          </div>
+          <h3>{{ t('updates.restartOverlayTitle', { version: appUpdate.version }) }}</h3>
+          <p class="app-restart-stage">{{ updateStageText }}</p>
+          <div class="app-restart-bar" aria-hidden="true"><span></span></div>
+          <p class="app-restart-hint">{{ t('updates.restartOverlayHint') }}</p>
+        </div>
+      </div>
+    </Transition>
     <div v-if="toast.visible" class="toast" :class="toast.kind">
       {{ toast.message }}
     </div>
@@ -1090,38 +1213,230 @@ const commandPaletteShortcutLabel = computed(() => {
 </template>
 
 <style scoped>
-.app-update-notice {
+.app-update-card {
+  position: fixed;
+  left: calc(var(--sidebar-width, 220px) + 20px);
+  bottom: 20px;
+  z-index: calc(var(--z-popover, 11000) + 50);
   display: flex;
-  flex: 0 0 auto;
-  align-items: center;
+  flex-direction: column;
   gap: 10px;
-  margin-bottom: 10px;
-  padding: 10px 14px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--panel);
+  width: min(376px, calc(100vw - var(--sidebar-width, 220px) - 40px));
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--panel) 96%, transparent);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34), 0 0 0 1px rgba(255, 255, 255, 0.03) inset;
   color: var(--fg);
-  font-size: 13px;
+  transition: left 180ms ease;
 }
-.app-update-notice > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.app-update-card.is-sidebar-collapsed {
+  left: 84px;
+  width: min(376px, calc(100vw - 104px));
+}
+.app-update-card-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.app-update-card-icon {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.app-update-card-icon img {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+}
+.app-update-card-dot {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  border: 1.5px solid var(--panel);
+  background: var(--accent);
+}
+.app-update-card.is-downloaded .app-update-card-dot {
+  background: var(--ok);
+}
+.app-update-card.is-downloading .app-update-card-dot {
+  animation: updatePulse 1.3s ease-in-out infinite;
+}
+.app-update-card-copy {
+  flex: 1;
+  min-width: 0;
+}
+.app-update-card-title {
+  color: var(--fg-strong);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.app-update-card-sub {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.app-update-card-progress {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+.app-update-card-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 220ms linear;
+}
+.app-update-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .app-update-dismiss {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
   padding: 0;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--muted);
   cursor: pointer;
-  font-size: 20px;
+  font-size: 17px;
   line-height: 1;
 }
 .app-update-dismiss:hover {
   background: var(--panel-hover);
   color: var(--fg-strong);
+}
+.update-card-slide-enter-active,
+.update-card-slide-leave-active {
+  transition: opacity 200ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.update-card-slide-enter-from,
+.update-card-slide-leave-to {
+  opacity: 0;
+  transform: translateY(10px) scale(0.98);
+}
+.app-restart-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 99990;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(10, 12, 16, 0.72);
+  backdrop-filter: blur(10px);
+}
+.app-restart-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  width: min(360px, calc(100vw - 40px));
+  padding: 28px 26px 24px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 16px;
+  background: var(--panel);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+}
+.app-restart-logo {
+  position: relative;
+  width: 58px;
+  height: 58px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 16px;
+}
+.app-restart-logo img {
+  width: 34px;
+  height: 34px;
+  object-fit: contain;
+}
+.app-restart-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  border: 2px solid color-mix(in srgb, var(--border) 70%, transparent);
+  border-top-color: var(--accent);
+  animation: appRestartSpin 0.9s linear infinite;
+}
+.app-restart-card h3 {
+  margin: 0 0 6px;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+.app-restart-stage {
+  margin: 0 0 14px;
+  font-size: 13px;
+  color: var(--fg);
+}
+.app-restart-bar {
+  position: relative;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+.app-restart-bar span {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 38%;
+  border-radius: 999px;
+  background: var(--accent);
+  animation: appRestartSlide 1.3s ease-in-out infinite;
+}
+.app-restart-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+.restart-overlay-fade-enter-active,
+.restart-overlay-fade-leave-active {
+  transition: opacity 180ms ease;
+}
+.restart-overlay-fade-enter-from,
+.restart-overlay-fade-leave-to {
+  opacity: 0;
+}
+@keyframes appRestartSpin {
+  to { transform: rotate(360deg); }
+}
+@keyframes appRestartSlide {
+  0% { left: -40%; }
+  100% { left: 102%; }
+}
+@keyframes updatePulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 .window-resize-zone {
   position: fixed;

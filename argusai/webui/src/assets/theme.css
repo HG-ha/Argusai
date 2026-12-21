@@ -1095,8 +1095,7 @@ body.app-has-titlebar { --titlebar-h: 36px; }
 .list-page > .page-head,
 .list-page > .list-toolbar,
 .list-page > .list-batch,
-.list-page > .todo-create,
-.list-page > .cron-advice {
+.list-page > .todo-create {
   flex-shrink: 0;
 }
 .list-body,
@@ -1497,8 +1496,9 @@ body.app-has-titlebar { --titlebar-h: 36px; }
 }
 .field input, .field textarea, .field select {
   width: 100%; border: 1px solid var(--border); border-radius: 8px;
-  background: var(--card-bg, var(--input-bg)); color: var(--fg); padding: 8px 10px; font: inherit; font-size: 12px;
+  background-color: var(--card-bg, var(--input-bg)); color: var(--fg); padding: 8px 10px; font: inherit; font-size: 12px;
 }
+.field select { padding-right: 30px; }
 .field textarea { min-height: 64px; resize: vertical; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }

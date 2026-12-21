@@ -1,6 +1,7 @@
 <script setup>
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api } from '../api.js'
+import { route, navigate } from '../router.js'
 import { t } from '../i18n.js'
 import { isImeKeydown } from '../ime.js'
 import { showToast } from '../state.js'
@@ -30,40 +31,71 @@ const teamChatLoading = ref(false)
 const activeMemberId = ref('')
 const memberDetail = ref(null)
 const memberSearch = ref('')
-const chatTargetId = ref('all')
+const chatSearchOpen = ref(false)
+const chatSearchQuery = ref('')
 const decisionBusy = ref(false)
-const steerDraft = ref('')
+const decisionBusyByMember = reactive({})
+const stagedToolDecisions = reactive({})
 const sendingSteer = ref(false)
 const chatBodyEl = ref(null)
 const chatStreamEl = ref(null)
-const chatFollowScroll = ref(true)
+const bottomChromeEl = ref(null)
+const jumpBottomOffset = ref(112)
 const composerEl = ref(null)
 const mentionOpen = ref(false)
 const mentionQuery = ref('')
 const mentionIndex = ref(0)
 const fileInputEl = ref(null)
-const pendingAttachments = ref([])
-const teamWebSearch = ref(true)
-const teamApprovalMode = ref('leader_auto')
+// Per-conversation state keyed by `${teamId}:${memberId || 'group'}`.
+const draftByConv = reactive({})
+const attachmentsByConv = reactive({})
+const followScrollByConv = reactive({})
+const chatTargetByTeam = reactive({})
+// Group chat web toggle is an explicit per-send override (null = follow member default)
+// so sending a group message never silently mutates every member record.
+const groupWebOverride = ref(null) // null | true | false
+const privateWebOverride = ref(null) // null | true | false
 const teamGreenlight = ref(false)
 const greenlightBusy = ref(false)
 const stoppingTeam = ref(false)
+const haltingMembers = reactive({})
+const closingMembers = reactive({})
 const avatarMenu = ref(null)
+const avatarMenuEl = ref(null)
+let avatarMenuTriggerEl = null
 const showTokenStats = ref(false)
 const tokenStats = ref(null)
 const tokenStatsLoading = ref(false)
+
+// Edit-team modal
+const showEditTeam = ref(false)
+const showObjectivePopover = ref(false)
+const editTeamName = ref('')
+const editTeamObjective = ref('')
+const savingTeam = ref(false)
 
 // Create-team modal
 const showCreateTeam = ref(false)
 const newTeamName = ref('')
 const newTeamObjective = ref('')
 const newTeamPreset = ref('')
+const autoFilledTeamName = ref('')
 const creatingTeam = ref(false)
 
-// Add-member modal
+// Member Inspector & Worktree Diff drawer
+const showInspector = ref(false)
+const diffLoading = ref(false)
+const diffBusy = ref(false)
+const memberDiff = ref(null)
+const memberDiffError = ref('')
+
+// Add/Edit-member modal
 const showAddMember = ref(false)
 const addMemberTargetTeamId = ref('')
 const editingMemberId = ref('')
+const memberBackend = ref('native')
+const memberRuntimeId = ref('')
+const memberUseWorktree = ref(false)
 const memberRole = ref('')
 const memberObjective = ref('')
 const memberPermission = ref('readonly')
@@ -73,10 +105,74 @@ const memberWebSearch = ref(true)
 const addingMember = ref(false)
 const modelCatalog = ref([])
 const modelsLoading = ref(false)
+const runtimeCatalog = ref([])
+const runtimesLoading = ref(false)
+const warmRuntimeIds = ref(new Set())
 const showMemberModelPicker = ref(false)
 const showTeamSandboxes = ref(false)
 const teamSandboxes = ref([])
 const teamSandboxesLoading = ref(false)
+const teamSandboxSummary = computed(() => {
+  const rows = Array.isArray(teamSandboxes.value) ? teamSandboxes.value : []
+  let files = 0
+  let size = 0
+  for (const row of rows) {
+    files += Number(row?.file_count || 0)
+    size += Number(row?.total_size || row?.size || 0)
+  }
+  return { count: rows.length, files, size }
+})
+const exportMenuOpen = ref(false)
+
+// Request sequence tokens for race-safe async updates
+let teamsSeq = 0
+let teamDetailSeq = 0
+let teamChatSeq = 0
+let memberSeq = 0
+let tokenStatsSeq = 0
+let sandboxesSeq = 0
+let greenlightSeq = 0
+let diffSeq = 0
+let dirtyWhileHidden = false
+
+const conversationKey = computed(() =>
+  activeTeamId.value ? `${activeTeamId.value}:${activeMemberId.value || 'group'}` : '',
+)
+
+const steerDraft = computed({
+  get: () => (conversationKey.value ? String(draftByConv[conversationKey.value] || '') : ''),
+  set: (value) => {
+    const key = conversationKey.value
+    if (!key) return
+    draftByConv[key] = String(value ?? '')
+  },
+})
+
+const pendingAttachments = computed({
+  get: () => (conversationKey.value ? (attachmentsByConv[conversationKey.value] || []) : []),
+  set: (value) => {
+    const key = conversationKey.value
+    if (!key) return
+    attachmentsByConv[key] = Array.isArray(value) ? value : []
+  },
+})
+
+const chatFollowScroll = computed({
+  get: () => (conversationKey.value ? followScrollByConv[conversationKey.value] !== false : true),
+  set: (value) => {
+    const key = conversationKey.value
+    if (!key) return
+    followScrollByConv[key] = Boolean(value)
+  },
+})
+
+const chatTargetId = computed({
+  get: () => (activeTeamId.value ? (chatTargetByTeam[activeTeamId.value] || 'all') : 'all'),
+  set: (value) => {
+    if (!activeTeamId.value) return
+    chatTargetByTeam[activeTeamId.value] = String(value || 'all')
+  },
+})
 
 // Tool picker (scoped members): load the real catalog, no manual typing.
 const toolCatalog = ref([])
@@ -98,8 +194,13 @@ const ROLE_TOOL_SUGGESTIONS = {
   'vuln-analyst': ['http_probe', 'sqli_probe_param', 'ssrf_probe_url_param', 'idor_compare_request'],
   reporter: ['export_task_report', 'show_structured_card'],
   'surface-mapper': ['network_discover_hosts', 'network_scan_ports', 'network_fingerprint_services'],
+  'tech-fingerprint': ['http_probe', 'fetch_page_source', 'network_fingerprint_services', 'extract_page_text'],
   'static-analyst': ['binary_list_functions', 'binary_disassemble', 'binary_decompile'],
   'crypto-spotter': ['sandbox_eval_js', 'js_eval_unpack'],
+}
+
+function roleSuggestionsFor(role) {
+  return ROLE_TOOL_SUGGESTIONS[String(role || '').trim().toLowerCase()] || []
 }
 
 const statusFilterOptions = computed(() => [
@@ -118,7 +219,15 @@ const presetOptions = computed(() => [
   { value: 'reverse_triage', label: t('team.presetReverseTriage'), desc: 'static-analyst · crypto-spotter' },
 ])
 
-const roleQuickChips = ['recon', 'vuln-analyst', 'reporter', 'surface-mapper', 'static-analyst', 'crypto-spotter']
+const roleQuickChips = [
+  'recon',
+  'vuln-analyst',
+  'reporter',
+  'surface-mapper',
+  'tech-fingerprint',
+  'static-analyst',
+  'crypto-spotter',
+]
 
 function riskRank(risk) {
   return { high: 0, 'medium-high': 1, medium: 2, 'medium-low': 3, low: 4 }[risk] ?? 5
@@ -136,6 +245,19 @@ function riskClass(risk) {
   if (risk === 'high' || risk === 'medium-high') return 'high'
   if (risk === 'medium' || risk === 'medium-low') return 'medium'
   return 'low'
+}
+
+const toolRiskByName = computed(() => {
+  const map = new Map()
+  for (const tl of toolCatalog.value) {
+    if (tl?.name) map.set(String(tl.name), tl.risk || 'low')
+  }
+  return map
+})
+
+function toolRiskFor(tool) {
+  if (tool?.risk) return String(tool.risk)
+  return toolRiskByName.value.get(String(tool?.name || '')) || 'medium'
 }
 
 async function loadToolCatalog() {
@@ -164,6 +286,14 @@ const selectedMemberModelLabel = computed(() => {
   return found?.label || found?.model || memberModel.value
 })
 
+const acpRuntimes = computed(() =>
+  runtimeCatalog.value.filter(item => String(item?.backend || '') === 'acp'),
+)
+
+const selectedAcpRuntime = computed(() =>
+  acpRuntimes.value.find(item => String(item?.id || '') === memberRuntimeId.value) || null,
+)
+
 async function loadModelCatalog(refresh = false) {
   if (!refresh && (modelCatalog.value.length || modelsLoading.value)) return
   modelsLoading.value = true
@@ -174,6 +304,36 @@ async function loadModelCatalog(refresh = false) {
     showToast(t('toast.error', { msg: e.message || e }), 'error')
   } finally {
     modelsLoading.value = false
+  }
+}
+
+async function loadAcpRuntimes() {
+  if (runtimesLoading.value) return
+  runtimesLoading.value = true
+  try {
+    // list_agent_runtimes is the bridge wrapper around discover_agent_runtimes().
+    const [res, warmRes] = await Promise.all([
+      api.call('list_agent_runtimes'),
+      api.call('list_acp_warm_runtimes').catch(() => null),
+    ])
+    runtimeCatalog.value = res?.ok && Array.isArray(res.runtimes) ? res.runtimes : []
+    const warmIds = new Set()
+    const rawWarm = warmRes?.runtimes || warmRes?.warm_runtimes || warmRes?.ids || []
+    if (Array.isArray(rawWarm)) {
+      for (const item of rawWarm) {
+        const id = typeof item === 'string' ? item : String(item?.runtime_id || item?.id || '')
+        if (id) warmIds.add(id)
+      }
+    }
+    warmRuntimeIds.value = warmIds
+    if (!memberRuntimeId.value && acpRuntimes.value.length) {
+      const firstAvail = acpRuntimes.value.find(rt => rt.enabled !== false && rt.probe?.available)
+      memberRuntimeId.value = String((firstAvail || acpRuntimes.value[0])?.id || '')
+    }
+  } catch (e) {
+    showToast(t('toast.error', { msg: e.message || e }), 'error')
+  } finally {
+    runtimesLoading.value = false
   }
 }
 
@@ -218,7 +378,7 @@ function toggleSelectAllFiltered() {
   selectedTools.value = next
 }
 function applyRoleSuggestion() {
-  const picks = ROLE_TOOL_SUGGESTIONS[memberRole.value.trim()] || []
+  const picks = roleSuggestionsFor(memberRole.value)
   if (!picks.length) return
   const avail = new Set(toolCatalog.value.map(tl => tl.name))
   const next = new Set(selectedTools.value)
@@ -228,6 +388,14 @@ function applyRoleSuggestion() {
 function clearSelectedTools() {
   selectedTools.value = new Set()
 }
+
+const canSubmitMember = computed(() => {
+  if (addingMember.value) return false
+  if (!memberRole.value.trim() || !memberObjective.value.trim()) return false
+  if (memberBackend.value === 'acp' && !editingMemberId.value && !memberRuntimeId.value) return false
+  if (memberPermission.value === 'scoped' && selectedTools.value.size === 0) return false
+  return true
+})
 
 const inDetail = computed(() => !!activeTeamId.value && !!teamDetail.value)
 const members = computed(() => (teamDetail.value?.members) || [])
@@ -246,6 +414,20 @@ const activeFilterMember = computed(() =>
   members.value.find(m => m.agent_id === activeMemberId.value) || null,
 )
 
+const inspectedMember = computed(() => {
+  const summary = activeFilterMember.value
+  const detail = memberDetail.value
+  if (summary && detail) return { ...summary, ...detail }
+  return detail || summary || null
+})
+
+const membersNeedingConfirmation = computed(() =>
+  members.value.filter(m => {
+    const tools = m?.pending_confirmation?.pending_tools
+    return Array.isArray(tools) && tools.length > 0
+  }),
+)
+
 const chatTargetOptions = computed(() => [
   {
     value: 'all',
@@ -260,6 +442,44 @@ const chatTargetOptions = computed(() => [
 const chatTargetMember = computed(() =>
   members.value.find(m => m.agent_id === chatTargetId.value) || null,
 )
+
+const webToggleLabel = computed(() => {
+  const val = activeMemberId.value ? privateWebOverride.value : groupWebOverride.value
+  if (val === null) {
+    if (activeMemberId.value) {
+      const enabled = activeFilterMember.value?.allow_web_search !== false
+      return `${t('team.webSearch')} · ${enabled ? t('team.stateOn', null, 'On') : t('team.stateOff', null, 'Off')}`
+    }
+    return `${t('team.webSearch')} · ${t('team.webFollowMember', null, 'Auto')}`
+  }
+  return val
+    ? `${t('team.webSearch')} · ${t('team.stateOn', null, 'On')}`
+    : `${t('team.webSearch')} · ${t('team.stateOff', null, 'Off')}`
+})
+
+const webToggleActive = computed(() => {
+  const val = activeMemberId.value ? privateWebOverride.value : groupWebOverride.value
+  if (val !== null) return val
+  return activeMemberId.value ? activeFilterMember.value?.allow_web_search !== false : false
+})
+
+const webToggleTitle = computed(() =>
+  activeMemberId.value
+    ? t('team.webTogglePrivateHint', null, 'Toggle web search override for this message only (does not mutate member defaults).')
+    : t('team.webToggleGroupHint', null, 'Cycles Auto (keep each member setting) → On → Off for this send only; never mutates member records.'),
+)
+
+function cycleWebOverride() {
+  if (activeMemberId.value) {
+    const memberDefault = activeFilterMember.value?.allow_web_search !== false
+    if (privateWebOverride.value === null) privateWebOverride.value = !memberDefault
+    else privateWebOverride.value = null
+    return
+  }
+  if (groupWebOverride.value === null) groupWebOverride.value = true
+  else if (groupWebOverride.value === true) groupWebOverride.value = false
+  else groupWebOverride.value = null
+}
 
 function fuzzyMentionScore(label, query) {
   const source = String(label || '').toLowerCase()
@@ -296,7 +516,16 @@ const mentionCandidates = computed(() => {
     .slice(0, 8)
 })
 
+function resizeComposer() {
+  const el = composerEl.value
+  if (!el) return
+  el.style.height = 'auto'
+  const nextHeight = Math.min(Math.max(el.scrollHeight || 38, 38), 160)
+  el.style.height = `${nextHeight}px`
+}
+
 function updateMentionState(event) {
+  resizeComposer()
   if (activeMemberId.value) {
     mentionOpen.value = false
     return
@@ -304,8 +533,7 @@ function updateMentionState(event) {
   const el = event?.target || composerEl.value
   const cursor = Number(el?.selectionStart ?? steerDraft.value.length)
   const before = steerDraft.value.slice(0, cursor)
-  // Match @ anywhere before the caret (Chinese text commonly has no space,
-  // e.g. “请让@surface-mapper复核”). The token itself still ends at whitespace.
+  // Match @ anywhere before the caret (Chinese text commonly has no space).
   const match = before.match(/@([^\s@]*)$/)
   if (!match) {
     mentionOpen.value = false
@@ -330,6 +558,7 @@ async function pickMention(candidate) {
   mentionOpen.value = false
   mentionQuery.value = ''
   await nextTick()
+  resizeComposer()
   el?.focus()
   const caret = atIndex + token.length
   el?.setSelectionRange?.(caret, caret)
@@ -365,6 +594,14 @@ function onComposerKeydown(event) {
   }
 }
 
+function onEditTeamNameKeydown(event) {
+  if (isImeKeydown(event)) return
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    saveTeamEdit()
+  }
+}
+
 function onNewTeamNameKeydown(event) {
   if (isImeKeydown(event)) return
   if (event.key === 'Enter') {
@@ -373,23 +610,91 @@ function onNewTeamNameKeydown(event) {
   }
 }
 
+// Match backend argusai/gui/teams.py:402-420 word-boundary + longest-match @mention parsing.
+function escapeRegExp(value) {
+  return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+const MENTION_LEFT = '(?<![A-Za-z0-9_@])@'
+const MENTION_RIGHT = '(?![\\p{L}\\p{N}_·-]|\\.[A-Za-z0-9])'
+const MENTION_ALL_RE = new RegExp(`${MENTION_LEFT}(?:all|everyone|全体成员|全体|全员)${MENTION_RIGHT}`, 'iu')
+
+function hasExplicitAllMention(text) {
+  return MENTION_ALL_RE.test(String(text || ''))
+}
+
 function mentionRecipientIds(text) {
-  const lower = String(text || '').toLowerCase()
-  if (["@all", "@everyone", "@全体", "@全员"].some(token => lower.includes(token))) {
-    return []
+  const source = String(text || '').toLowerCase()
+  if (hasExplicitAllMention(source)) return []
+  const matches = []
+  for (const m of members.value) {
+    const role = String(m.role || '').trim().toLowerCase()
+    if (!role) continue
+    const re = new RegExp(`${MENTION_LEFT}${escapeRegExp(role)}${MENTION_RIGHT}`, 'giu')
+    let match
+    while ((match = re.exec(source)) !== null) {
+      matches.push({ start: match.index, length: role.length, agentId: String(m.agent_id || '') })
+      if (match[0].length === 0) break
+    }
   }
-  const ids = members.value
-    .filter(m => {
-      const role = String(m.role || '').trim().toLowerCase()
-      return role && lower.includes(`@${role}`)
-    })
-    .map(m => String(m.agent_id || ''))
-  return [...new Set(ids)]
+  const longest = new Map()
+  for (const hit of matches) {
+    longest.set(hit.start, Math.max(longest.get(hit.start) || 0, hit.length))
+  }
+  const ids = []
+  for (const hit of matches) {
+    if (hit.length === longest.get(hit.start) && hit.agentId && !ids.includes(hit.agentId)) {
+      ids.push(hit.agentId)
+    }
+  }
+  return ids
 }
 
 const runningTeamMembers = computed(() =>
   members.value.filter(m => ['running', 'queued', 'closing'].includes(String(m.status || ''))),
 )
+
+const visibleTypingMembers = computed(() =>
+  activeMemberId.value
+    ? runningTeamMembers.value.filter(m => m.agent_id === activeMemberId.value)
+    : runningTeamMembers.value,
+)
+
+const visibleStreamingMembers = computed(() => {
+  const rows = visibleTeamChat.value
+  const out = []
+  for (const member of visibleTypingMembers.value) {
+    const detail = memberDetail.value && memberDetail.value.agent_id === member.agent_id
+      ? memberDetail.value
+      : null
+    const summaryTs = Number(member?.streaming_updated_at || 0)
+    const detailTs = Number(detail?.streaming_updated_at || 0)
+    const merged = detail ? { ...member, ...detail } : member
+    const source = detail && summaryTs > detailTs ? member : merged
+    const fullText = String(source?.streaming_text ?? '').trim()
+    const preview = String(source?.streaming_preview ?? '').trim()
+    const status = String(source?.streaming_status ?? '').trim()
+    const body = fullText || preview
+    if (!body) continue
+    const normalized = body.replace(/\s+/g, ' ').trim()
+    let finalized = false
+    for (let i = rows.length - 1; i >= Math.max(0, rows.length - 12); i -= 1) {
+      const row = rows[i]
+      if (!row || row.type === 'activity' || row.role === 'user') continue
+      if (row.agent_id !== member.agent_id) continue
+      const content = String(row.content || '').replace(/\s+/g, ' ').trim()
+      if (content && content === normalized) finalized = true
+      break
+    }
+    if (finalized) continue
+    out.push({
+      agent_id: member.agent_id,
+      role: member.role || 'member',
+      status,
+      body,
+    })
+  }
+  return out
+})
 
 // Same set the main assistant folds behind "工具调用 · N 项". Model-authored
 // cards stay visible; only the tool-result rows collapse.
@@ -438,6 +743,7 @@ function partitionTeamBlocks(item) {
 
 const visibleTeamChat = computed(() => {
   const selected = activeMemberId.value
+  const q = chatSearchQuery.value.trim().toLowerCase()
   const rows = !selected
     ? teamChat.value.filter(item => String(item.visibility || 'group') !== 'private')
     : teamChat.value.filter(item => {
@@ -448,10 +754,23 @@ const visibleTeamChat = computed(() => {
         return participants.includes(selected)
       })
 
+  const filteredRows = q
+    ? rows.filter(item => {
+        const hay = [
+          item.content,
+          item.role_name,
+          item.sender_role,
+          Array.isArray(item.tool_names) ? item.tool_names.join(' ') : '',
+          Array.isArray(item.target_roles) ? item.target_roles.join(' ') : '',
+        ].filter(Boolean).join(' ').toLowerCase()
+        return hay.includes(q)
+      })
+    : rows
+
   // Consecutive tool-only turns from the same member are one compact activity
   // row instead of a wall of separate pills.
   const merged = []
-  for (const raw of rows) {
+  for (const raw of filteredRows) {
     const item = { ...raw }
     const previous = merged[merged.length - 1]
     if (
@@ -462,11 +781,11 @@ const visibleTeamChat = computed(() => {
       previous.tool_names = [
         ...new Set([...(previous.tool_names || []), ...(item.tool_names || [])]),
       ]
-      previous.activity_count = Number(previous.activity_count || 1) + 1
+      previous.activity_count = Number(previous.activity_count || 1) + Number(item.activity_count || 1)
       previous.timestamp = Math.max(Number(previous.timestamp || 0), Number(item.timestamp || 0))
       continue
     }
-    if (item.type === 'activity') item.activity_count = 1
+    if (item.type === 'activity') item.activity_count = Number(item.activity_count || 1)
     else item.blockGroups = partitionTeamBlocks(item)
     merged.push(item)
   }
@@ -503,12 +822,57 @@ const overviewStats = computed(() => {
   }
 })
 
+function stripMarkdownPreview(text) {
+  return String(text || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/^\s{0,3}(?:#{1,6}|>+|\*+|-+|\d+\.)\s+/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/\*([^*\n]+)\*/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/[*#`]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
 function monogram(text) {
   const s = String(text || '').trim()
   if (!s) return 'TM'
-  const parts = s.split(/[\s\-_/]+/).filter(Boolean)
+  const prefix = s.split(/[·・:：/]+/)[0].trim()
+  // Chinese specialist names like "漏洞猎人B·注入与输入面" -> "猎B", "验证员A" -> "验A"
+  const cjkIndexed = prefix.match(/[\u4e00-\u9fff]*?([\u4e00-\u9fff])(?:员|者|师|手|人)?([A-Za-z0-9])$/)
+  if (cjkIndexed) {
+    return `${cjkIndexed[1]}${cjkIndexed[2].toUpperCase()}`
+  }
+  const cjkAny = prefix.match(/([\u4e00-\u9fff]).*?([A-Za-z0-9])\b/)
+  if (cjkAny && /[\u4e00-\u9fff]/.test(prefix)) {
+    return `${cjkAny[1]}${cjkAny[2].toUpperCase()}`
+  }
+  const parts = prefix.split(/[\s\-_/]+/).filter(Boolean)
   if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase()
-  return s.slice(0, 2).toUpperCase()
+  return prefix.slice(0, 2).toUpperCase()
+}
+
+const AVATAR_TONES = ['tone-blue', 'tone-violet', 'tone-teal', 'tone-amber', 'tone-rose', 'tone-emerald']
+function avatarToneClass(text) {
+  const s = String(text || '').trim()
+  if (!s) return 'tone-blue'
+  let hash = 0
+  for (let i = 0; i < s.length; i++) hash = ((hash * 31) + s.charCodeAt(i)) >>> 0
+  return AVATAR_TONES[hash % AVATAR_TONES.length]
+}
+
+async function copyTeamObjective() {
+  const text = String(teamDetail.value?.objective || '').trim()
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    showToast(t('team.copied', null, 'Copied'), 'ok')
+  } catch {
+    showToast(t('team.copyFailed', null, 'Failed to copy'), 'err')
+  }
 }
 
 function statusKind(overall) {
@@ -542,24 +906,30 @@ function statusLabel(summary) {
 }
 
 function memberStatusKind(m) {
-  if (m?.deferred_start) return 'idle'
+  if (m?.deferred_start) return 'standby'
   const pending = m?.pending_confirmation?.pending_tools
   if (Array.isArray(pending) && pending.length) return 'attention'
   const status = String(m?.status || '')
-  if (status === 'running' || status === 'queued' || status === 'closing') return 'running'
+  if (status === 'needs_confirmation') return 'attention'
+  if (status === 'closing') return 'closing'
+  if (status === 'running' || status === 'queued') return 'running'
   if (status === 'failed') return 'failed'
   if (status === 'paused') return 'paused'
   if (status === 'completed') return 'done'
+  if (status === 'closed') return 'closed'
   return 'idle'
 }
 
 function memberPillClass(m) {
   return {
     running: 'run',
+    closing: 'warn',
     attention: 'warn',
     paused: 'warn',
     failed: 'err',
     done: 'info',
+    standby: '',
+    closed: '',
     idle: '',
   }[memberStatusKind(m)] || ''
 }
@@ -567,18 +937,19 @@ function memberPillClass(m) {
 function memberStatusLabel(m) {
   if (m?.deferred_start) return t('team.mStatusStandby')
   const kind = memberStatusKind(m)
-  if (kind === 'attention') return t('team.statusAttention')
+  if (kind === 'attention') return t('team.mStatusNeedsConfirm', null, 'Needs confirmation')
   const status = String(m?.status || '')
   const key = {
-    running: 'team.mStatusRunning',
-    queued: 'team.mStatusQueued',
-    closing: 'team.mStatusRunning',
-    paused: 'team.mStatusPaused',
-    completed: 'team.mStatusCompleted',
-    failed: 'team.mStatusFailed',
-    closed: 'team.mStatusClosed',
-  }[status] || 'team.mStatusIdle'
-  return t(key)
+    running: ['team.mStatusRunning'],
+    queued: ['team.mStatusQueued'],
+    closing: ['team.mStatusClosing', null, 'Closing…'],
+    paused: ['team.mStatusPaused'],
+    completed: ['team.mStatusCompleted'],
+    failed: ['team.mStatusFailed'],
+    closed: ['team.mStatusClosed'],
+  }[status]
+  if (key) return key.length === 1 ? t(key[0]) : t(key[0], key[1], key[2])
+  return t('team.mStatusIdle')
 }
 
 function latestPrivatePreview(agentId) {
@@ -606,13 +977,22 @@ function memberActivityLine(m) {
   if (Array.isArray(pending) && pending.length) {
     return t('team.pendingConfirm', { name: pending[0]?.name || 'tool' })
   }
+  if (m.deferred_start) {
+    return stripMarkdownPreview(m.objective) || t('team.mStatusStandby')
+  }
+  if (m.status === 'closing') {
+    return stripMarkdownPreview(m.status_message) || t('team.mStatusClosing', null, 'Closing…')
+  }
+  if (m.status === 'paused') {
+    return stripMarkdownPreview(m.status_message) || t('team.mStatusPaused')
+  }
   if (m.status === 'running' || m.status === 'queued') {
-    return m.status_message || m.objective || t('team.mStatusRunning')
+    return stripMarkdownPreview(m.status_message || m.objective) || t('team.mStatusRunning')
   }
   // The member row opens a private thread. The agent summary is the last
   // thing they said in any room, so using it here pasted group replies
   // onto the private entry.
-  return latestPrivatePreview(m.agent_id) || m.objective || ''
+  return stripMarkdownPreview(latestPrivatePreview(m.agent_id) || m.objective || '')
 }
 
 function formatTime(value) {
@@ -722,38 +1102,177 @@ function removeAttachment(id) {
   pendingAttachments.value = pendingAttachments.value.filter(item => item.id !== id)
 }
 
+function formatPartialErrors(errors) {
+  if (!Array.isArray(errors) || !errors.length) return ''
+  return errors.map(item => {
+    if (typeof item === 'string') return item
+    return [item?.role || item?.agent_id, item?.error || item?.message].filter(Boolean).join(': ')
+  }).filter(Boolean).join('; ')
+}
+
+function formatPrettyJson(value) {
+  try {
+    return JSON.stringify(value ?? {}, null, 2)
+  } catch (_) {
+    return String(value ?? '')
+  }
+}
+
+function formatCompactArgs(value) {
+  try {
+    const raw = JSON.stringify(value ?? {})
+    return raw.length > 140 ? `${raw.slice(0, 140)}…` : raw
+  } catch (_) {
+    return String(value ?? '')
+  }
+}
+
+function isBackendRestartError(message) {
+  return /positional arguments|takes from 2 to 4|takes 2 positional arguments|Unknown API method/i.test(String(message || ''))
+}
+
+async function copyTextToClipboard(text) {
+  const str = String(text ?? '')
+  try {
+    if (navigator?.clipboard?.writeText) {
+      await navigator.clipboard.writeText(str)
+      return true
+    }
+  } catch (_) { /* fallback below */ }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = str
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch (_) {
+    return false
+  }
+}
+
+async function copyMessage(item) {
+  const ok = await copyTextToClipboard(String(item?.content || ''))
+  showToast(
+    ok ? t('team.copied', null, 'Copied') : t('team.copyFailed', null, 'Failed to copy'),
+    ok ? 'ok' : 'error',
+  )
+}
+
+function exportChat(format) {
+  exportMenuOpen.value = false
+  const rows = visibleTeamChat.value
+  const teamName = String(teamDetail.value?.name || activeTeamId.value || 'team').replace(/[^\w\-\u4e00-\u9fa5]+/g, '_')
+  const room = activeFilterMember.value ? `dm-${String(activeFilterMember.value.role || 'member').replace(/[^\w\-\u4e00-\u9fa5]+/g, '_')}` : 'group'
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
+  let body = ''
+  let mime = 'text/plain;charset=utf-8'
+  let ext = 'txt'
+  if (format === 'json') {
+    body = JSON.stringify({
+      team_id: activeTeamId.value,
+      team_name: teamDetail.value?.name || '',
+      room: activeMemberId.value ? 'private' : 'group',
+      member_id: activeMemberId.value || null,
+      exported_at: new Date().toISOString(),
+      messages: rows.map(item => ({
+        id: item.id,
+        type: item.type,
+        role: item.role,
+        role_name: item.role_name,
+        timestamp: item.timestamp,
+        visibility: item.visibility || 'group',
+        target_roles: item.target_roles || [],
+        tool_names: item.tool_names || [],
+        activity_count: item.activity_count || undefined,
+        content: item.content || '',
+      })),
+    }, null, 2)
+    mime = 'application/json;charset=utf-8'
+    ext = 'json'
+  } else {
+    const lines = [
+      `# ${teamDetail.value?.name || 'Team'} — ${activeFilterMember.value ? `@${activeFilterMember.value.role}` : t('team.groupChat')}`,
+      '',
+    ]
+    for (const item of rows) {
+      const ts = formatFullTime(item.timestamp)
+      if (item.type === 'activity') {
+        const count = Number(item.activity_count || 1) > 1 ? ` ×${item.activity_count}` : ''
+        lines.push(`> [${ts}] **${item.role_name || 'member'}** ${t('team.usedTools')} \`${(item.tool_names || []).join(', ')}\`${count}`)
+        lines.push('')
+      } else {
+        const who = item.role === 'user' ? t('team.roleLead') : `@${item.role_name || 'member'}`
+        const targets = item.role === 'user' && (item.target_roles || []).length
+          ? ` → ${(item.target_roles || []).map(r => `@${r}`).join(', ')}`
+          : ''
+        lines.push(`### ${who}${targets} (${ts})`)
+        if (String(item.content || '').trim()) lines.push('', String(item.content || ''))
+        if ((item.tool_names || []).length) lines.push('', `${t('team.usedTools')}: \`${item.tool_names.join(', ')}\``)
+        lines.push('')
+      }
+    }
+    body = lines.join('\n')
+    mime = 'text/markdown;charset=utf-8'
+    ext = 'md'
+  }
+  const blob = new Blob([body], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = `argusai-team-${teamName}-${room}-${stamp}.${ext}`
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+  showToast(t('team.exported', { format: ext.toUpperCase() }, `Exported ${ext.toUpperCase()}`), 'ok')
+}
+
 async function openTokenStats() {
-  if (!activeTeamId.value) return
+  const teamId = activeTeamId.value
+  if (!teamId) return
+  const seq = ++tokenStatsSeq
+  tokenStats.value = null
   showTokenStats.value = true
   tokenStatsLoading.value = true
   try {
-    const res = await api.call('get_team_token_usage', activeTeamId.value)
+    const res = await api.call('get_team_token_usage', teamId)
+    if (seq !== tokenStatsSeq || activeTeamId.value !== teamId) return
     if (!res?.ok) throw new Error(res?.error || t('team.tokenLoadFailed'))
     tokenStats.value = res
   } catch (e) {
+    if (seq !== tokenStatsSeq || activeTeamId.value !== teamId) return
     showToast(t('toast.error', { msg: e.message || e }), 'error')
   } finally {
-    tokenStatsLoading.value = false
+    if (seq === tokenStatsSeq) tokenStatsLoading.value = false
   }
 }
 
 async function loadTeams() {
+  const seq = ++teamsSeq
   loading.value = true
   try {
     const res = await api.call('list_teams')
+    if (seq !== teamsSeq) return
     teams.value = (res && res.teams) || []
   } catch (e) {
+    if (seq !== teamsSeq) return
     showToast(t('toast.error', { msg: e.message || e }), 'error')
   } finally {
-    loading.value = false
+    if (seq === teamsSeq) loading.value = false
   }
 }
 
 async function loadTeamDetail(teamId, { quiet = false } = {}) {
   if (!teamId) return
+  const seq = ++teamDetailSeq
   try {
     const res = await api.call('get_team', teamId)
-    if (activeTeamId.value !== teamId) return
+    if (seq !== teamDetailSeq || activeTeamId.value !== teamId) return
     if (res && res.ok) {
       teamDetail.value = res.team
       teamGreenlight.value = Boolean(res.team?.greenlight)
@@ -761,12 +1280,17 @@ async function loadTeamDetail(teamId, { quiet = false } = {}) {
       if (activeMemberId.value && !ms.some(m => m.agent_id === activeMemberId.value)) {
         activeMemberId.value = ''
         memberDetail.value = null
+        showInspector.value = false
         chatTargetId.value = 'all'
+      }
+      if (ms.some(m => Array.isArray(m?.pending_confirmation?.pending_tools) && m.pending_confirmation.pending_tools.length)) {
+        loadToolCatalog()
       }
     } else if (!quiet) {
       showToast(res?.error || t('team.loadFailed'), 'error')
     }
   } catch (e) {
+    if (seq !== teamDetailSeq || activeTeamId.value !== teamId) return
     if (!quiet) showToast(t('toast.error', { msg: e.message || e }), 'error')
   }
 }
@@ -783,18 +1307,42 @@ function scrollTeamChatToBottom() {
   el.scrollTop = el.scrollHeight
 }
 
+let scrollRafId = 0
+let scrollTimerId = 0
+function cancelPendingScroll() {
+  if (scrollRafId) {
+    cancelAnimationFrame(scrollRafId)
+    scrollRafId = 0
+  }
+  if (scrollTimerId) {
+    clearTimeout(scrollTimerId)
+    scrollTimerId = 0
+  }
+}
+
 function pinTeamChatToBottom() {
+  cancelPendingScroll()
+  const expectedKey = conversationKey.value
   nextTick(() => {
+    if (conversationKey.value !== expectedKey || !chatFollowScroll.value) return
     scrollTeamChatToBottom()
-    requestAnimationFrame(() => {
+    scrollRafId = requestAnimationFrame(() => {
+      scrollRafId = 0
+      if (conversationKey.value !== expectedKey || !chatFollowScroll.value) return
       scrollTeamChatToBottom()
-      setTimeout(scrollTeamChatToBottom, 80)
+      scrollTimerId = setTimeout(() => {
+        scrollTimerId = 0
+        if (conversationKey.value !== expectedKey || !chatFollowScroll.value) return
+        scrollTeamChatToBottom()
+      }, 80)
     })
   })
 }
 
 function onTeamChatScroll() {
-  chatFollowScroll.value = isTeamChatNearBottom(80)
+  const near = isTeamChatNearBottom(80)
+  chatFollowScroll.value = near
+  if (!near) cancelPendingScroll()
 }
 
 function jumpTeamChatToBottom() {
@@ -803,24 +1351,38 @@ function jumpTeamChatToBottom() {
 }
 
 let chatResizeObserver = null
+let bottomChromeObserver = null
 function bindTeamChatFollow() {
   chatResizeObserver?.disconnect()
   chatResizeObserver = null
   const stream = chatStreamEl.value
-  if (!stream || typeof ResizeObserver === 'undefined') return
-  chatResizeObserver = new ResizeObserver(() => {
-    if (chatFollowScroll.value) scrollTeamChatToBottom()
-  })
-  chatResizeObserver.observe(stream)
+  if (stream && typeof ResizeObserver !== 'undefined') {
+    chatResizeObserver = new ResizeObserver(() => {
+      if (chatFollowScroll.value) scrollTeamChatToBottom()
+    })
+    chatResizeObserver.observe(stream)
+  }
+  bottomChromeObserver?.disconnect()
+  bottomChromeObserver = null
+  const chrome = bottomChromeEl.value
+  if (chrome && typeof ResizeObserver !== 'undefined') {
+    const updateOffset = () => {
+      jumpBottomOffset.value = Math.ceil(chrome.getBoundingClientRect().height || 112)
+    }
+    updateOffset()
+    bottomChromeObserver = new ResizeObserver(updateOffset)
+    bottomChromeObserver.observe(chrome)
+  }
 }
 
 async function loadTeamChat(teamId, { quiet = false, scrollBottom = false } = {}) {
   if (!teamId) return
+  const seq = ++teamChatSeq
   const stick = scrollBottom || chatFollowScroll.value
   teamChatLoading.value = true
   try {
     const res = await api.call('get_team_chat', teamId)
-    if (activeTeamId.value !== teamId) return
+    if (seq !== teamChatSeq || activeTeamId.value !== teamId) return
     if (res?.ok) {
       teamChat.value = Array.isArray(res.messages) ? res.messages : []
       if (stick) {
@@ -833,24 +1395,30 @@ async function loadTeamChat(teamId, { quiet = false, scrollBottom = false } = {}
       showToast(res?.error || t('team.loadFailed'), 'error')
     }
   } catch (e) {
+    if (seq !== teamChatSeq || activeTeamId.value !== teamId) return
     if (!quiet) showToast(t('toast.error', { msg: e.message || e }), 'error')
   } finally {
-    if (activeTeamId.value === teamId) teamChatLoading.value = false
+    if (seq === teamChatSeq && activeTeamId.value === teamId) teamChatLoading.value = false
   }
 }
 
 async function openTeamSandboxes() {
-  if (!activeTeamId.value) return
+  const teamId = activeTeamId.value
+  if (!teamId) return
+  const seq = ++sandboxesSeq
+  teamSandboxes.value = []
   showTeamSandboxes.value = true
   teamSandboxesLoading.value = true
   try {
-    const res = await api.call('get_team_sandboxes', activeTeamId.value)
+    const res = await api.call('get_team_sandboxes', teamId)
+    if (seq !== sandboxesSeq || activeTeamId.value !== teamId) return
     if (!res?.ok) throw new Error(res?.error || t('team.sandboxLoadFailed'))
     teamSandboxes.value = Array.isArray(res.sandboxes) ? res.sandboxes : []
   } catch (e) {
+    if (seq !== sandboxesSeq || activeTeamId.value !== teamId) return
     showToast(t('toast.error', { msg: e.message || e }), 'error')
   } finally {
-    teamSandboxesLoading.value = false
+    if (seq === sandboxesSeq) teamSandboxesLoading.value = false
   }
 }
 
@@ -864,83 +1432,244 @@ function browseMemberSandbox(row) {
 async function loadMember(agentId, { quiet = false, scrollBottom = false } = {}) {
   const teamId = activeTeamId.value
   if (!teamId || !agentId) return
+  const seq = ++memberSeq
   try {
     const res = await api.call('get_team_member', teamId, agentId)
-    if (activeTeamId.value !== teamId || activeMemberId.value !== agentId) return
+    if (seq !== memberSeq || activeTeamId.value !== teamId || activeMemberId.value !== agentId) return
     if (res && res.ok) {
       const payload = (res.agent && typeof res.agent === 'object') ? res.agent : res
       memberDetail.value = payload
+      if (Array.isArray(payload?.pending_confirmation?.pending_tools) && payload.pending_confirmation.pending_tools.length) {
+        loadToolCatalog()
+      }
       if (scrollBottom) {
-        await nextTick()
-        if (chatBodyEl.value) chatBodyEl.value.scrollTop = chatBodyEl.value.scrollHeight
+        chatFollowScroll.value = true
+        pinTeamChatToBottom()
       }
     } else if (!quiet) {
       showToast(res?.error || t('team.loadFailed'), 'error')
     }
   } catch (e) {
+    if (seq !== memberSeq || activeTeamId.value !== teamId || activeMemberId.value !== agentId) return
     if (!quiet) showToast(t('toast.error', { msg: e.message || e }), 'error')
   }
 }
 
-function openTeam(teamId) {
+function routerSupportsTeamParams() {
+  return Boolean(route?.params && Object.prototype.hasOwnProperty.call(route.params, 'teamId'))
+}
+
+function syncRouteForTeam(teamId, memberId = '') {
+  if (!routerSupportsTeamParams()) return
+  const nextPath = teamId
+    ? (memberId ? `/team/${encodeURIComponent(teamId)}/${encodeURIComponent(memberId)}` : `/team/${encodeURIComponent(teamId)}`)
+    : '/team'
+  if (route.raw !== `#${nextPath}`) navigate(nextPath)
+}
+
+function resetDiffState() {
+  diffSeq += 1
+  memberDiff.value = null
+  memberDiffError.value = ''
+  diffLoading.value = false
+  diffBusy.value = false
+}
+
+function openTeam(teamId, initialMemberId = '', { syncRoute = true } = {}) {
+  cancelPendingScroll()
+  resetDiffState()
   activeTeamId.value = teamId
-  activeMemberId.value = ''
+  activeMemberId.value = initialMemberId || ''
   memberDetail.value = null
   teamDetail.value = null
   teamChat.value = []
-  chatTargetId.value = 'all'
+  showInspector.value = false
+  groupWebOverride.value = null
+  privateWebOverride.value = null
+  mentionOpen.value = false
+  mentionQuery.value = ''
+  chatSearchOpen.value = false
+  chatSearchQuery.value = ''
+  exportMenuOpen.value = false
+  if (!chatTargetByTeam[teamId]) chatTargetByTeam[teamId] = 'all'
   chatFollowScroll.value = true
-  Promise.all([
+  if (syncRoute) syncRouteForTeam(teamId, initialMemberId || '')
+  const tasks = [
     loadTeamDetail(teamId),
     loadTeamChat(teamId, { scrollBottom: true }),
-  ])
+  ]
+  if (initialMemberId) tasks.push(loadMember(initialMemberId, { quiet: true }))
+  Promise.all(tasks)
+  nextTick(() => {
+    bindTeamChatFollow()
+    resizeComposer()
+  })
 }
 
-function backToTeams() {
+function backToTeams({ syncRoute = true } = {}) {
+  cancelPendingScroll()
+  resetDiffState()
   activeTeamId.value = ''
   teamDetail.value = null
   teamChat.value = []
   activeMemberId.value = ''
   memberDetail.value = null
-  chatTargetId.value = 'all'
+  showInspector.value = false
+  mentionOpen.value = false
+  chatSearchOpen.value = false
+  chatSearchQuery.value = ''
+  exportMenuOpen.value = false
+  if (syncRoute) syncRouteForTeam('', '')
   loadTeams()
 }
 
-function openGroupChat() {
+function openGroupChat({ syncRoute = true } = {}) {
+  cancelPendingScroll()
+  resetDiffState()
   activeMemberId.value = ''
   memberDetail.value = null
-  chatTargetId.value = 'all'
-  teamApprovalMode.value = 'leader_auto'
-  teamWebSearch.value = true
+  showInspector.value = false
+  privateWebOverride.value = null
+  mentionOpen.value = false
+  mentionQuery.value = ''
+  exportMenuOpen.value = false
+  chatFollowScroll.value = true
+  if (syncRoute) syncRouteForTeam(activeTeamId.value, '')
   nextTick(() => {
-    if (chatBodyEl.value) chatBodyEl.value.scrollTop = chatBodyEl.value.scrollHeight
+    bindTeamChatFollow()
+    resizeComposer()
+    pinTeamChatToBottom()
   })
 }
 
-function openMember(agentId) {
+function openMember(agentId, { syncRoute = true } = {}) {
+  cancelPendingScroll()
+  resetDiffState()
   activeMemberId.value = agentId
   memberDetail.value = null
-  chatTargetId.value = agentId
-  const member = members.value.find(item => item.agent_id === agentId)
-  teamApprovalMode.value = String(member?.approval_mode || 'leader_auto')
-  teamWebSearch.value = member?.allow_web_search !== false
+  privateWebOverride.value = null
+  mentionOpen.value = false
+  mentionQuery.value = ''
+  exportMenuOpen.value = false
+  chatFollowScroll.value = true
+  if (syncRoute) syncRouteForTeam(activeTeamId.value, agentId)
   loadMember(agentId)
   nextTick(() => {
-    if (chatBodyEl.value) chatBodyEl.value.scrollTop = chatBodyEl.value.scrollHeight
+    bindTeamChatFollow()
+    resizeComposer()
+    pinTeamChatToBottom()
   })
+}
+
+function toggleInspector() {
+  showInspector.value = !showInspector.value
+  if (showInspector.value && activeMemberId.value) {
+    loadMember(activeMemberId.value, { quiet: true })
+  }
+}
+
+async function loadMemberDiff() {
+  const teamId = activeTeamId.value
+  const agentId = activeMemberId.value
+  if (!teamId || !agentId) return
+  const seq = ++diffSeq
+  diffLoading.value = true
+  memberDiff.value = null
+  memberDiffError.value = ''
+  try {
+    const res = await api.call('get_team_member_diff', teamId, agentId)
+    if (seq !== diffSeq || activeTeamId.value !== teamId || activeMemberId.value !== agentId) return
+    if (!res?.ok) throw new Error(res?.error || t('team.diffLoadFailed', null, 'Failed to load worktree diff'))
+    memberDiff.value = res
+  } catch (e) {
+    if (seq !== diffSeq || activeTeamId.value !== teamId || activeMemberId.value !== agentId) return
+    memberDiffError.value = String(e?.message || e)
+  } finally {
+    if (seq === diffSeq) diffLoading.value = false
+  }
+}
+
+async function mergeMemberWorktree() {
+  const teamId = activeTeamId.value
+  const member = inspectedMember.value
+  if (!teamId || !member?.agent_id || diffBusy.value) return
+  const ok = await confirmDialog({
+    title: t('team.mergeWorktreeTitle', null, 'Merge worktree branch?'),
+    content: t('team.mergeWorktreeConfirm', { branch: member.worktree_branch || '' }, `Merge changes from "${member.worktree_branch || ''}" into the base branch?`),
+    positiveText: t('team.mergeWorktree', null, 'Merge'),
+    negativeText: t('common.cancel'),
+    type: 'warning',
+  })
+  if (!ok) return
+  diffBusy.value = true
+  try {
+    const res = await api.call('merge_team_member_worktree', teamId, member.agent_id)
+    if (!res?.ok) throw new Error(res?.error || t('team.mergeWorktreeFailed', null, 'Failed to merge worktree'))
+    showToast(t('team.mergeWorktreeDone', null, 'Worktree merged'), 'ok')
+    await Promise.all([
+      loadTeamDetail(teamId, { quiet: true }),
+      loadMember(member.agent_id, { quiet: true }),
+    ])
+    memberDiff.value = null
+  } catch (e) {
+    showToast(t('toast.error', { msg: e.message || e }), 'error')
+  } finally {
+    diffBusy.value = false
+  }
+}
+
+async function cleanupMemberWorktree() {
+  const teamId = activeTeamId.value
+  const member = inspectedMember.value
+  if (!teamId || !member?.agent_id || diffBusy.value) return
+  const ok = await confirmDialog({
+    title: t('team.cleanupWorktreeTitle', null, 'Clean up worktree?'),
+    content: t('team.cleanupWorktreeConfirm', { branch: member.worktree_branch || '' }, `Remove isolated worktree "${member.worktree_branch || ''}"? Unmerged changes will be discarded.`),
+    positiveText: t('team.cleanupWorktree', null, 'Cleanup'),
+    negativeText: t('common.cancel'),
+    type: 'error',
+  })
+  if (!ok) return
+  diffBusy.value = true
+  try {
+    const res = await api.call('cleanup_team_member_worktree', teamId, member.agent_id)
+    if (!res?.ok) throw new Error(res?.error || t('team.cleanupWorktreeFailed', null, 'Failed to clean up worktree'))
+    showToast(t('team.cleanupWorktreeDone', null, 'Worktree cleaned up'), 'ok')
+    memberDiff.value = null
+    await Promise.all([
+      loadTeamDetail(teamId, { quiet: true }),
+      loadMember(member.agent_id, { quiet: true }),
+    ])
+  } catch (e) {
+    showToast(t('toast.error', { msg: e.message || e }), 'error')
+  } finally {
+    diffBusy.value = false
+  }
+}
+
+function diffLineClass(line) {
+  if (line.startsWith('+++') || line.startsWith('---')) return 'diff-meta'
+  if (line.startsWith('@@')) return 'diff-hunk'
+  if (line.startsWith('+')) return 'diff-add'
+  if (line.startsWith('-')) return 'diff-del'
+  return ''
 }
 
 function openCreateModal() {
   newTeamName.value = ''
   newTeamObjective.value = ''
   newTeamPreset.value = ''
+  autoFilledTeamName.value = ''
   showCreateTeam.value = true
 }
 
 function selectPreset(preset) {
   newTeamPreset.value = preset.value
-  if (preset.value && !newTeamName.value.trim()) {
-    newTeamName.value = preset.label
+  const current = newTeamName.value.trim()
+  if (!current || current === autoFilledTeamName.value) {
+    const nextName = preset.value ? preset.label : ''
+    newTeamName.value = nextName
+    autoFilledTeamName.value = nextName
   }
 }
 
@@ -956,6 +1685,12 @@ async function createTeam() {
     })
     if (!res || !res.ok) throw new Error(res?.error || t('team.createFailed'))
     showCreateTeam.value = false
+    if (Array.isArray(res.preset_errors) && res.preset_errors.length) {
+      showToast(
+        t('team.presetErrors', { msg: formatPartialErrors(res.preset_errors) }, `Some preset members failed: ${formatPartialErrors(res.preset_errors)}`),
+        'error',
+      )
+    }
     await loadTeams()
     if (res.team?.team_id) openTeam(res.team.team_id)
   } catch (e) {
@@ -965,9 +1700,43 @@ async function createTeam() {
   }
 }
 
+function openEditTeamModal() {
+  if (!teamDetail.value) return
+  editTeamName.value = String(teamDetail.value.name || '')
+  editTeamObjective.value = String(teamDetail.value.objective || '')
+  showEditTeam.value = true
+}
+
+async function saveTeamEdit() {
+  const teamId = activeTeamId.value
+  const name = editTeamName.value.trim()
+  if (!teamId || !name) { showToast(t('team.nameRequired'), 'error'); return }
+  savingTeam.value = true
+  try {
+    const res = await api.call('update_team', teamId, {
+      name,
+      objective: editTeamObjective.value.trim(),
+    })
+    if (!res?.ok) throw new Error(res?.error || t('team.updateTeamFailed', null, 'Failed to update team'))
+    if (activeTeamId.value === teamId && res.team) {
+      teamDetail.value = res.team
+    }
+    showEditTeam.value = false
+    showToast(t('team.updateTeamDone', null, 'Team updated'), 'ok')
+    loadTeams()
+  } catch (e) {
+    showToast(t('toast.error', { msg: e.message || e }), 'error')
+  } finally {
+    savingTeam.value = false
+  }
+}
+
 function openAddMemberModal(teamId = '') {
   addMemberTargetTeamId.value = teamId || activeTeamId.value
   editingMemberId.value = ''
+  memberBackend.value = 'native'
+  memberRuntimeId.value = ''
+  memberUseWorktree.value = false
   memberRole.value = ''
   memberObjective.value = ''
   memberPermission.value = 'readonly'
@@ -980,12 +1749,16 @@ function openAddMemberModal(teamId = '') {
   showAddMember.value = true
   loadToolCatalog()
   loadModelCatalog()
+  loadAcpRuntimes()
 }
 
 function openEditMemberModal(member) {
   if (!member?.agent_id) return
   addMemberTargetTeamId.value = activeTeamId.value
   editingMemberId.value = String(member.agent_id)
+  memberBackend.value = String(member.backend || 'native') === 'acp' ? 'acp' : 'native'
+  memberRuntimeId.value = String(member.runtime_id || '')
+  memberUseWorktree.value = Boolean(member.use_worktree || member.worktree_branch)
   memberRole.value = String(member.role || '')
   memberObjective.value = String(member.objective || '')
   memberPermission.value = String(member.permission || 'readonly')
@@ -1000,6 +1773,7 @@ function openEditMemberModal(member) {
   showAddMember.value = true
   loadToolCatalog()
   loadModelCatalog()
+  if (memberBackend.value === 'acp') loadAcpRuntimes()
 }
 
 function openMemberModelPicker() {
@@ -1019,6 +1793,10 @@ async function addMember() {
     showToast(t('team.memberFieldsRequired'), 'error')
     return
   }
+  if (memberBackend.value === 'acp' && !editingMemberId.value && !memberRuntimeId.value) {
+    showToast(t('team.acpRuntimeRequired', null, 'Please select a local ACP runtime'), 'error')
+    return
+  }
   if (memberPermission.value === 'scoped' && selectedTools.value.size === 0) {
     showToast(t('team.scopedNeedsTools'), 'error')
     return
@@ -1030,21 +1808,34 @@ async function addMember() {
       objective,
       permission: memberPermission.value,
       requested_tools: memberPermission.value === 'scoped' ? [...selectedTools.value] : [],
-      model: memberModel.value,
       approval_mode: memberApprovalMode.value,
       allow_web_search: memberWebSearch.value,
     }
-    const res = editingMemberId.value
-      ? await api.call('update_team_member', targetId, editingMemberId.value, payload)
+    if (memberBackend.value === 'acp') {
+      if (!editingMemberId.value) {
+        payload.backend = 'acp'
+        payload.runtime_id = memberRuntimeId.value
+        payload.use_worktree = Boolean(memberUseWorktree.value)
+      }
+    } else {
+      payload.model = memberModel.value
+      if (!editingMemberId.value) payload.backend = 'native'
+    }
+    const wasEditingId = editingMemberId.value
+    const res = wasEditingId
+      ? await api.call('update_team_member', targetId, wasEditingId, payload)
       : await api.call('add_team_member', targetId, payload)
     if (!res || !res.ok) {
-      throw new Error(res?.error || (editingMemberId.value ? t('team.updateMemberFailed') : t('team.addMemberFailed')))
+      throw new Error(res?.error || (wasEditingId ? t('team.updateMemberFailed') : t('team.addMemberFailed')))
     }
     showAddMember.value = false
     if (activeTeamId.value === targetId) {
       await loadTeamDetail(targetId, { quiet: true })
-      const nextId = editingMemberId.value || res.agent?.agent_id
-      if (nextId) openMember(nextId)
+      // Stay in Group Chat after adding a member from Group Chat; only refresh the
+      // open private member if we were editing or already viewing them.
+      if (wasEditingId && activeMemberId.value === wasEditingId) {
+        await loadMember(wasEditingId, { quiet: true })
+      }
     } else {
       openTeam(targetId)
     }
@@ -1098,15 +1889,63 @@ async function resumeMember(m, message = '') {
   }
 }
 
-async function stopMember(m) {
-  if (!activeTeamId.value || !m?.agent_id) return
+// Non-destructive halt for a single member (keeps the member active in the team).
+async function haltMember(m) {
+  const teamId = activeTeamId.value
+  const agentId = m?.agent_id
+  if (!teamId || !agentId || haltingMembers[agentId]) return
+  haltingMembers[agentId] = true
   try {
-    const res = await api.call('close_team_member', activeTeamId.value, m.agent_id)
+    const res = await api.call('stop_team_members', teamId, [agentId])
+    if (!res?.ok) {
+      const detail = formatPartialErrors(res?.errors)
+      throw new Error(res?.error || detail || t('team.stopAllFailed'))
+    }
+    if (Array.isArray(res.errors) && res.errors.length) {
+      showToast(
+        t('team.partialStopErrors', { msg: formatPartialErrors(res.errors) }, `Stop reported errors: ${formatPartialErrors(res.errors)}`),
+        'error',
+      )
+    } else {
+      showToast(t('team.stopMemberDone', { role: m.role || agentId }, `Stopped @${m.role || agentId}`), 'ok')
+    }
+    await loadTeamDetail(teamId, { quiet: true })
+    if (activeMemberId.value === agentId) await loadMember(agentId, { quiet: true })
+  } catch (e) {
+    const message = String(e?.message || e)
+    showToast(
+      isBackendRestartError(message) ? t('team.backendRestartRequired') : t('toast.error', { msg: message }),
+      'error',
+    )
+  } finally {
+    delete haltingMembers[agentId]
+  }
+}
+
+// Destructive archive/close behind confirmation dialog.
+async function closeMember(m) {
+  const teamId = activeTeamId.value
+  const agentId = m?.agent_id
+  if (!teamId || !agentId || closingMembers[agentId]) return
+  const ok = await confirmDialog({
+    title: t('team.closeMemberTitle', null, 'Archive member?'),
+    content: t('team.closeMemberConfirm', { role: m.role || agentId }, `Archive and shut down "${m.role || agentId}"? Conversation history is kept, and the member leaves active execution.`),
+    positiveText: t('team.closeMember', null, 'Archive'),
+    negativeText: t('common.cancel'),
+    type: 'warning',
+  })
+  if (!ok) return
+  closingMembers[agentId] = true
+  try {
+    const res = await api.call('close_team_member', teamId, agentId)
     if (!res?.ok) throw new Error(res?.error || t('common.failed'))
-    await loadTeamDetail(activeTeamId.value, { quiet: true })
-    if (activeMemberId.value === m.agent_id) await loadMember(m.agent_id, { quiet: true })
+    showToast(t('team.closeMemberDone', { role: m.role || agentId }, `Archived @${m.role || agentId}`), 'ok')
+    await loadTeamDetail(teamId, { quiet: true })
+    if (activeMemberId.value === agentId) await loadMember(agentId, { quiet: true })
   } catch (e) {
     showToast(t('toast.error', { msg: e.message || e }), 'error')
+  } finally {
+    delete closingMembers[agentId]
   }
 }
 
@@ -1131,6 +1970,7 @@ async function removeMember(m) {
 }
 
 async function sendSteer() {
+  const convKey = conversationKey.value
   const draft = steerDraft.value
   const msg = draft.trim()
   const teamId = activeTeamId.value
@@ -1141,15 +1981,15 @@ async function sendSteer() {
   const sameChat = () => activeTeamId.value === teamId && activeMemberId.value === memberId
   let accepted = false
   sendingSteer.value = true
-  // The room message can be visible before member delivery finishes.
   // Consume this submission now; a later response must not clear a new draft.
-  steerDraft.value = ''
-  pendingAttachments.value = []
+  draftByConv[convKey] = ''
+  attachmentsByConv[convKey] = []
   mentionOpen.value = false
   mentionQuery.value = ''
+  await nextTick()
+  resizeComposer()
   try {
-    const lower = msg.toLowerCase()
-    const explicitAll = ["@all", "@everyone", "@全体", "@全员"].some(token => lower.includes(token))
+    const explicitAll = hasExplicitAllMention(msg)
     const mentioned = mentionRecipientIds(msg)
     const privateMode = Boolean(memberId)
     const recipients = privateMode
@@ -1161,6 +2001,9 @@ async function sendSteer() {
           : targetId === 'all'
             ? []
             : [targetId]
+    const options = {}
+    const webOverride = privateMode ? privateWebOverride.value : groupWebOverride.value
+    if (webOverride !== null) options.allow_web_search = webOverride
     const res = await api.call(
       'send_team_message',
       teamId,
@@ -1168,26 +2011,32 @@ async function sendSteer() {
       recipients,
       privateMode ? 'private' : 'group',
       attachments,
-      {
-        allow_web_search: teamWebSearch.value,
-      },
+      options,
     )
     // A persisted room receipt is accepted even if no member could receive it.
     accepted = Boolean(res?.ok || res?.message?.id)
     if (!res?.ok) {
-      const errors = Array.isArray(res?.errors) ? res.errors : []
-      const detail = errors.map(item => [item.role || item.agent_id, item.error].filter(Boolean).join(': ')).join('; ')
+      const detail = formatPartialErrors(res?.errors)
       throw new Error(res?.error || detail || t('team.steerFailed'))
     }
+    if (Array.isArray(res?.errors) && res.errors.length) {
+      const detail = formatPartialErrors(res.errors)
+      showToast(
+        t('team.partialDeliveryErrors', { msg: detail }, `Delivered with errors: ${detail}`),
+        'error',
+      )
+    }
+    if (privateMode) privateWebOverride.value = null
+    else groupWebOverride.value = null
   } catch (e) {
-    if (!accepted && sameChat() && chatTargetId.value === targetId
-      && !steerDraft.value && !pendingAttachments.value.length) {
-      steerDraft.value = draft
-      pendingAttachments.value = attachments
+    if (!accepted && !draftByConv[convKey] && !(attachmentsByConv[convKey] || []).length) {
+      draftByConv[convKey] = draft
+      attachmentsByConv[convKey] = attachments
+      if (sameChat()) nextTick(resizeComposer)
     }
     const message = String(e?.message || e)
     showToast(
-      /positional arguments|takes from 2 to 4/i.test(message)
+      isBackendRestartError(message)
         ? t('team.backendRestartRequired')
         : t('toast.error', { msg: message }),
       'error',
@@ -1209,17 +2058,126 @@ const pendingTools = computed(() => {
   return (p && Array.isArray(p.pending_tools)) ? p.pending_tools : []
 })
 
-async function decideMember(verdict) {
-  const tools = pendingTools.value
-  if (!tools.length || decisionBusy.value) return
+const pendingBatchKey = computed(() => {
+  const first = pendingTools.value[0]
+  if (!first) return ''
+  return `${activeMemberId.value}:${first.pending_id || ''}:${first.version || 0}`
+})
+
+watch(pendingBatchKey, () => {
+  for (const k of Object.keys(stagedToolDecisions)) delete stagedToolDecisions[k]
+})
+
+function stagedVerdict(tool) {
+  return stagedToolDecisions[String(tool?.id || '')] || ''
+}
+
+const allToolsDecided = computed(() =>
+  pendingTools.value.length > 0
+  && pendingTools.value.every(tl => Boolean(stagedToolDecisions[String(tl?.id || '')])),
+)
+
+const decidedToolsCount = computed(() =>
+  pendingTools.value.filter(tl => Boolean(stagedToolDecisions[String(tl?.id || '')])).length,
+)
+
+function canAllowSession(tool) {
+  return tool?.no_auto_approve !== true && tool?.can_allow_session !== false
+}
+
+async function submitConfirmation(teamId, agentId, confirmation) {
+  if (!teamId || !agentId) return
+  decisionBusyByMember[agentId] = true
+  if (agentId === activeMemberId.value) decisionBusy.value = true
+  try {
+    const res = await api.call('confirm_team_member_action', teamId, agentId, confirmation)
+    if (!res || !res.ok) throw new Error(res?.error || t('assistant.agentConfirmationFailed'))
+    await loadTeamDetail(teamId, { quiet: true })
+    if (activeMemberId.value === agentId) await loadMember(agentId, { quiet: true })
+  } catch (e) {
+    showToast(t('toast.error', { msg: e.message || e }), 'error')
+  } finally {
+    delete decisionBusyByMember[agentId]
+    if (agentId === activeMemberId.value) decisionBusy.value = false
+  }
+}
+
+function getPendingBinding(tools) {
   const binding = {
-    pending_id: String(tools[0]?.pending_id || ''),
-    version: Number(tools[0]?.version || 0),
+    pending_id: String(tools?.[0]?.pending_id || ''),
+    version: Number(tools?.[0]?.version || 0),
   }
   if (!binding.pending_id || !Number.isInteger(binding.version) || binding.version < 1) {
     showToast(t('assistant.agentConfirmationExpired'), 'error')
+    return null
+  }
+  return binding
+}
+
+async function onToolVerdict(tool, verdict) {
+  const tools = pendingTools.value
+  if (!tools.length || decisionBusy.value) return
+  const callId = String(tool?.id || '')
+  if (tools.length === 1) {
+    const binding = getPendingBinding(tools)
+    if (!binding) return
+    await submitConfirmation(activeTeamId.value, activeMemberId.value, {
+      type: 'confirmation_decision',
+      call_id: callId,
+      verdict,
+      ...binding,
+    })
     return
   }
+  stagedToolDecisions[callId] = verdict
+}
+
+async function submitStagedDecisions() {
+  const tools = pendingTools.value
+  if (!tools.length || !allToolsDecided.value || decisionBusy.value) return
+  const binding = getPendingBinding(tools)
+  if (!binding) return
+  const decisions = Object.fromEntries(
+    tools.map(tl => [String(tl?.id || ''), stagedToolDecisions[String(tl?.id || '')] || 'deny']),
+  )
+  await submitConfirmation(activeTeamId.value, activeMemberId.value, {
+    type: 'batch_confirmation_decision',
+    decisions,
+    ...binding,
+  })
+}
+
+async function decideMember(verdict) {
+  const tools = pendingTools.value
+  if (!tools.length || decisionBusy.value) return
+  const binding = getPendingBinding(tools)
+  if (!binding) return
+  let confirmation
+  if (verdict === 'deny') {
+    confirmation = { type: 'confirmation_decision', verdict: 'deny', ...binding }
+  } else if (tools.length === 1) {
+    confirmation = {
+      type: 'confirmation_decision',
+      call_id: String(tools[0]?.id || ''),
+      verdict,
+      ...binding,
+    }
+  } else {
+    confirmation = {
+      type: 'batch_confirmation_decision',
+      decisions: Object.fromEntries(tools.map(tl => [String(tl?.id || ''), verdict])),
+      ...binding,
+    }
+  }
+  await submitConfirmation(activeTeamId.value, activeMemberId.value, confirmation)
+}
+
+async function decideMemberQuick(member, verdict) {
+  const agentId = String(member?.agent_id || '')
+  const tools = member?.pending_confirmation?.pending_tools || []
+  if (!agentId || !tools.length || decisionBusyByMember[agentId]) return
+  const binding = getPendingBinding(tools)
+  if (!binding) return
   let confirmation
   if (verdict === 'deny') {
     confirmation = { type: 'confirmation_decision', verdict: 'deny', ...binding }
@@ -1237,20 +2195,14 @@ async function decideMember(verdict) {
       ...binding,
     }
   }
-  decisionBusy.value = true
-  try {
-    const res = await api.call('confirm_team_member_action', activeTeamId.value, activeMemberId.value, confirmation)
-    if (!res || !res.ok) throw new Error(res?.error || t('assistant.agentConfirmationFailed'))
-    await loadTeamDetail(activeTeamId.value, { quiet: true })
-    await loadMember(activeMemberId.value, { quiet: true })
-  } catch (e) {
-    showToast(t('toast.error', { msg: e.message || e }), 'error')
-  } finally {
-    decisionBusy.value = false
-  }
+  await submitConfirmation(activeTeamId.value, agentId, confirmation)
 }
 
 useLiveChannel('teams', (payload) => {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    dirtyWhileHidden = true
+    return
+  }
   if (!activeTeamId.value) {
     loadTeams()
     return
@@ -1269,26 +2221,50 @@ function memberByRole(role) {
   return members.value.find(m => String(m.role || '').trim().toLowerCase() === name) || null
 }
 
-function openAvatarMenu(event, source) {
+function openAvatarMenu(event, source, { fromKeyboard = false } = {}) {
   const role = String(source?.role_name || source?.role || '').trim()
   const agentId = String(source?.agent_id || '')
   const member = (agentId && members.value.find(m => m.agent_id === agentId)) || memberByRole(role)
   if (!member) return
+  avatarMenuTriggerEl = event?.currentTarget || event?.target || null
   const menuWidth = 240
   const menuHeight = 132
   const minTop = (typeof document !== 'undefined' && document.body?.classList?.contains('app-has-titlebar') ? 36 : 0) + 8
-  const x = Math.min(event.clientX, window.innerWidth - menuWidth - 8)
-  const y = Math.min(event.clientY, window.innerHeight - menuHeight - 8)
+  let x = event?.clientX
+  let y = event?.clientY
+  if (fromKeyboard || (!Number.isFinite(x) && !Number.isFinite(y))) {
+    const rect = avatarMenuTriggerEl?.getBoundingClientRect?.()
+    x = rect ? rect.left : 24
+    y = rect ? rect.bottom + 4 : minTop
+  }
+  x = Math.min(x, window.innerWidth - menuWidth - 8)
+  y = Math.min(y, window.innerHeight - menuHeight - 8)
   avatarMenu.value = {
     x: Math.max(8, x),
     y: Math.max(minTop, y),
     agentId: member.agent_id,
     role: member.role,
   }
+  nextTick(() => {
+    const firstBtn = avatarMenuEl.value?.querySelector?.('[role="menuitem"]')
+    firstBtn?.focus?.()
+  })
 }
 
-function closeAvatarMenu() {
+function closeAvatarMenu({ restoreFocus = false } = {}) {
   avatarMenu.value = null
+  const trigger = avatarMenuTriggerEl
+  avatarMenuTriggerEl = null
+  if (restoreFocus && trigger?.focus) nextTick(() => trigger.focus())
+}
+
+function onAvatarTriggerKeydown(event, source) {
+  if (isImeKeydown(event)) return
+  if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10') || event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault()
+    event.stopPropagation()
+    openAvatarMenu(event, source, { fromKeyboard: true })
+  }
 }
 
 function mentionFromMenu() {
@@ -1300,7 +2276,10 @@ function mentionFromMenu() {
   const current = String(steerDraft.value || '')
   steerDraft.value = current && !/\s$/.test(current) ? `${current} ${token}` : `${current}${token}`
   chatTargetId.value = 'all'
-  nextTick(() => composerEl.value?.focus())
+  nextTick(() => {
+    resizeComposer()
+    composerEl.value?.focus()
+  })
 }
 
 function privateChatFromMenu() {
@@ -1319,26 +2298,40 @@ function directTargetFromMenu() {
 }
 
 async function toggleTeamGreenlight() {
-  if (!activeTeamId.value || greenlightBusy.value) return
-  const enabled = !teamGreenlight.value
+  const teamId = activeTeamId.value
+  if (!teamId || greenlightBusy.value) return
+  const seq = ++greenlightSeq
+  const previous = teamGreenlight.value
+  const enabled = !previous
   greenlightBusy.value = true
   teamGreenlight.value = enabled
   try {
-    const res = await api.call('set_team_greenlight', activeTeamId.value, enabled)
+    const res = await api.call('set_team_greenlight', teamId, enabled)
+    if (seq !== greenlightSeq || activeTeamId.value !== teamId) return
     if (!res?.ok) throw new Error(res?.error || t('team.greenlightFailed'))
     teamGreenlight.value = Boolean(res.greenlight)
     if (res.team) teamDetail.value = res.team
-    showToast(teamGreenlight.value ? t('team.greenlightOn') : t('team.greenlightOff'))
+    if (Array.isArray(res.errors) && res.errors.length) {
+      showToast(
+        t('team.partialGreenlightErrors', { msg: formatPartialErrors(res.errors) }, `Authorization toggled with errors: ${formatPartialErrors(res.errors)}`),
+        'error',
+      )
+    } else {
+      showToast(teamGreenlight.value ? t('team.greenlightOn') : t('team.greenlightOff'))
+    }
   } catch (e) {
-    teamGreenlight.value = !enabled
-    showToast(t('toast.error', { msg: e.message || e }), 'error')
+    if (seq === greenlightSeq && activeTeamId.value === teamId) {
+      teamGreenlight.value = previous
+      showToast(t('toast.error', { msg: e.message || e }), 'error')
+    }
   } finally {
-    greenlightBusy.value = false
+    if (seq === greenlightSeq) greenlightBusy.value = false
   }
 }
 
 async function stopAllMembers() {
-  if (!activeTeamId.value || stoppingTeam.value || !runningTeamMembers.value.length) return
+  const teamId = activeTeamId.value
+  if (!teamId || stoppingTeam.value || !runningTeamMembers.value.length) return
   const ok = await confirmDialog({
     title: t('team.stopAllTitle'),
     content: t('team.stopAllConfirm'),
@@ -1349,13 +2342,22 @@ async function stopAllMembers() {
   if (!ok) return
   stoppingTeam.value = true
   try {
-    const res = await api.call('stop_team_members', activeTeamId.value)
+    const res = await api.call('stop_team_members', teamId)
     if (!res?.ok) throw new Error(res?.error || t('team.stopAllFailed'))
-    showToast(t('team.stopAllDone', { n: res.stopped_count || 0 }))
-    await Promise.all([
-      loadTeamDetail(activeTeamId.value, { quiet: true }),
-      loadTeamChat(activeTeamId.value, { quiet: true }),
-    ])
+    if (Array.isArray(res.errors) && res.errors.length) {
+      showToast(
+        t('team.partialStopErrors', { msg: formatPartialErrors(res.errors) }, `Stopped ${res.stopped_count || 0} with errors: ${formatPartialErrors(res.errors)}`),
+        'error',
+      )
+    } else {
+      showToast(t('team.stopAllDone', { n: res.stopped_count || 0 }))
+    }
+    if (activeTeamId.value === teamId) {
+      await Promise.all([
+        loadTeamDetail(teamId, { quiet: true }),
+        loadTeamChat(teamId, { quiet: true }),
+      ])
+    }
   } catch (e) {
     showToast(t('toast.error', { msg: e.message || e }), 'error')
   } finally {
@@ -1363,27 +2365,102 @@ async function stopAllMembers() {
   }
 }
 
-function onAvatarMenuDismiss() {
+function onAvatarMenuDismiss(event) {
   if (avatarMenu.value) closeAvatarMenu()
+  if (exportMenuOpen.value) exportMenuOpen.value = false
+  if (showObjectivePopover.value && !event?.target?.closest?.('.objective-info-wrap')) {
+    showObjectivePopover.value = false
+  }
 }
 
 function onAvatarMenuKeydown(event) {
-  if (!avatarMenu.value || isImeKeydown(event)) return
+  if (isImeKeydown(event)) return
   if (event.key === 'Escape') {
+    if (showObjectivePopover.value) {
+      event.preventDefault()
+      showObjectivePopover.value = false
+      return
+    }
+    if (avatarMenu.value) {
+      event.preventDefault()
+      event.stopPropagation()
+      closeAvatarMenu({ restoreFocus: true })
+      return
+    }
+    if (exportMenuOpen.value) {
+      exportMenuOpen.value = false
+      return
+    }
+    if (showInspector.value) {
+      showInspector.value = false
+      return
+    }
+  }
+  if (!avatarMenu.value) return
+  const items = [...(avatarMenuEl.value?.querySelectorAll?.('[role="menuitem"]') || [])]
+  if (!items.length) return
+  const currentIdx = items.indexOf(document.activeElement)
+  if (event.key === 'ArrowDown') {
     event.preventDefault()
-    event.stopPropagation()
-    closeAvatarMenu()
+    items[(currentIdx + 1 + items.length) % items.length]?.focus?.()
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    items[(currentIdx - 1 + items.length) % items.length]?.focus?.()
+  } else if (event.key === 'Home') {
+    event.preventDefault()
+    items[0]?.focus?.()
+  } else if (event.key === 'End') {
+    event.preventDefault()
+    items[items.length - 1]?.focus?.()
   }
 }
+
+function onVisibilityChange() {
+  if (typeof document === 'undefined' || document.visibilityState !== 'visible') return
+  if (!dirtyWhileHidden) return
+  dirtyWhileHidden = false
+  if (!activeTeamId.value) {
+    loadTeams()
+  } else {
+    loadTeamDetail(activeTeamId.value, { quiet: true })
+    loadTeamChat(activeTeamId.value, { quiet: true })
+    if (activeMemberId.value) loadMember(activeMemberId.value, { quiet: true })
+  }
+}
+
+// React to route param changes when router supports /team/:teamId(/:memberId)
+watch(
+  () => [route?.name, route?.params?.teamId, route?.params?.memberId],
+  ([name, paramTeamId, paramMemberId]) => {
+    if (name !== 'team') return
+    const nextTeam = String(paramTeamId || '')
+    const nextMember = String(paramMemberId || '')
+    if (!nextTeam && routerSupportsTeamParams() && activeTeamId.value) {
+      backToTeams({ syncRoute: false })
+      return
+    }
+    if (nextTeam && nextTeam !== activeTeamId.value) {
+      openTeam(nextTeam, nextMember, { syncRoute: false })
+    } else if (nextTeam && nextTeam === activeTeamId.value && nextMember !== activeMemberId.value) {
+      if (nextMember) openMember(nextMember, { syncRoute: false })
+      else openGroupChat({ syncRoute: false })
+    }
+  },
+)
 
 let pollTimer = null
 onMounted(() => {
   document.addEventListener('pointerdown', onAvatarMenuDismiss)
   document.addEventListener('keydown', onAvatarMenuKeydown)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   window.addEventListener('blur', onAvatarMenuDismiss)
   window.addEventListener('scroll', onAvatarMenuDismiss, true)
   loadTeams()
+  if (route?.name === 'team' && route?.params?.teamId) {
+    openTeam(String(route.params.teamId), String(route.params.memberId || ''), { syncRoute: false })
+  }
   pollTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
     if (!activeTeamId.value) {
       if (teams.value.some(tm => tm.status?.overall === 'running')) loadTeams()
       return
@@ -1404,9 +2481,12 @@ onMounted(() => {
 })
 onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer)
+  cancelPendingScroll()
   chatResizeObserver?.disconnect()
+  bottomChromeObserver?.disconnect()
   document.removeEventListener('pointerdown', onAvatarMenuDismiss)
   document.removeEventListener('keydown', onAvatarMenuKeydown)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   window.removeEventListener('blur', onAvatarMenuDismiss)
   window.removeEventListener('scroll', onAvatarMenuDismiss, true)
 })
@@ -1419,7 +2499,6 @@ onUnmounted(() => {
       <header class="page-head team-page-head">
         <div>
           <h2>{{ t('team.title') }}</h2>
-          <p>{{ t('team.subtitle') }}</p>
         </div>
         <div class="row-actions">
           <button type="button" class="ghost" :disabled="loading" @click="loadTeams">
@@ -1541,7 +2620,7 @@ onUnmounted(() => {
             </div>
 
             <!-- Objective -->
-            <p class="team-card-objective" :class="{ muted: !team.objective }">
+            <p class="team-card-objective" :class="{ muted: !team.objective }" :title="team.objective || ''">
               {{ team.objective || t('team.noObjective') }}
             </p>
 
@@ -1555,11 +2634,14 @@ onUnmounted(() => {
                   :class="`is-${memberStatusKind(mp)}`"
                 >
                   <span class="roster-dot" :class="memberStatusKind(mp)" aria-hidden="true"></span>
-                  <strong class="roster-role">{{ mp.role }}</strong>
-                  <span class="roster-activity">{{ mp.status_message || mp.summary || mp.objective || memberStatusLabel(mp) }}</span>
+                  <strong class="roster-role" :title="mp.role">{{ mp.role }}</strong>
+                  <span
+                    class="roster-activity"
+                    :title="mp.status_message || mp.summary || mp.objective || memberStatusLabel(mp)"
+                  >{{ mp.status_message || mp.summary || mp.objective || memberStatusLabel(mp) }}</span>
                   <span v-if="mp.tool_calls" class="roster-tools mono">{{ t('team.toolCallCount', { n: mp.tool_calls }, `${mp.tool_calls} tools`) }}</span>
                   <span class="roster-state" :class="memberStatusKind(mp)">{{ memberStatusLabel(mp) }}</span>
-                  <div v-if="memberStatusKind(mp) === 'running'" class="roster-progress-bar" aria-hidden="true">
+                  <div v-if="['running', 'closing'].includes(memberStatusKind(mp))" class="roster-progress-bar" aria-hidden="true">
                     <i></i>
                   </div>
                 </div>
@@ -1589,33 +2671,60 @@ onUnmounted(() => {
     <template v-else>
       <header class="page-head team-detail-head">
         <div class="team-detail-head-left">
-          <button type="button" class="ghost sm" @click="backToTeams">
+          <button type="button" class="ghost sm team-back-btn" @click="backToTeams">
             ← {{ t('team.backToTeams') }}
           </button>
-          <div class="team-detail-title-block">
-            <div class="team-detail-title-row">
-              <h2>{{ teamDetail.name }}</h2>
-              <span class="pill" :class="statusPillClass(teamDetail.status?.overall)">
-                <span
-                  v-if="teamDetail.status?.overall === 'running' || teamDetail.status?.overall === 'attention'"
-                  class="pill-live-dot"
-                  aria-hidden="true"
-                ></span>
-                {{ statusLabel(teamDetail.status) }}
-              </span>
-              <span class="pill">{{ t('team.memberCount', { n: teamDetail.status?.member_count || 0 }) }}</span>
+          <div class="team-detail-title-row">
+            <h2 :title="teamDetail.name">{{ teamDetail.name }}</h2>
+            <span class="pill" :class="statusPillClass(teamDetail.status?.overall)">
+              <span
+                v-if="teamDetail.status?.overall === 'running' || teamDetail.status?.overall === 'attention'"
+                class="pill-live-dot"
+                aria-hidden="true"
+              ></span>
+              {{ statusLabel(teamDetail.status) }}
+            </span>
+            <span class="pill team-count-pill">{{ t('team.memberCount', { n: teamDetail.status?.member_count || 0 }) }}</span>
+            <div v-if="teamDetail.objective" class="objective-info-wrap" @pointerdown.stop>
+              <button
+                type="button"
+                class="ghost sm objective-info-btn"
+                :class="{ active: showObjectivePopover }"
+                :title="teamDetail.objective"
+                :aria-expanded="showObjectivePopover"
+                :aria-label="t('team.objective')"
+                @click="showObjectivePopover = !showObjectivePopover"
+              >
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9.5"/>
+                  <path d="M12 10.5v5.5"/>
+                  <circle cx="12" cy="7.5" r="0.9" fill="currentColor" stroke="none"/>
+                </svg>
+              </button>
+              <div v-if="showObjectivePopover" class="objective-popover" role="dialog" :aria-label="t('team.objective')">
+                <div class="objective-popover-head">
+                  <strong>{{ t('team.objective') }}</strong>
+                  <div class="objective-popover-actions">
+                    <button type="button" class="ghost sm" @click="copyTeamObjective">{{ t('team.copy', null, 'Copy') }}</button>
+                    <button type="button" class="ghost sm" @click="showObjectivePopover = false; openEditTeamModal()">{{ t('team.editTeam', null, 'Edit') }}</button>
+                  </div>
+                </div>
+                <p class="objective-popover-body">{{ teamDetail.objective }}</p>
+              </div>
             </div>
-            <p>{{ teamDetail.objective || t('team.noObjective') }}</p>
           </div>
         </div>
-        <div class="row-actions">
-          <button type="button" class="ghost" @click="openTeamSandboxes">
+        <div class="team-detail-actions">
+          <button type="button" class="ghost sm" @click="openEditTeamModal">
+            {{ t('team.editTeam', null, 'Edit team') }}
+          </button>
+          <button type="button" class="ghost sm" @click="openTeamSandboxes">
             {{ t('team.teamSandbox') }}
           </button>
-          <button type="button" class="ghost" @click="loadTeamDetail(activeTeamId); loadTeamChat(activeTeamId)">
+          <button type="button" class="ghost sm" @click="loadTeamDetail(activeTeamId); loadTeamChat(activeTeamId)">
             {{ t('common.refresh') }}
           </button>
-          <button type="button" class="primary" @click="openAddMemberModal(activeTeamId)">
+          <button type="button" class="primary sm" @click="openAddMemberModal(activeTeamId)">
             + {{ t('team.addMember') }}
           </button>
         </div>
@@ -1636,7 +2745,8 @@ onUnmounted(() => {
             type="button"
             class="team-group-entry"
             :class="{ active: !activeMemberId }"
-            @click="openGroupChat"
+            :aria-current="!activeMemberId ? 'true' : undefined"
+            @click="openGroupChat()"
           >
             <span class="team-group-mark">
               <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2">
@@ -1650,7 +2760,7 @@ onUnmounted(() => {
               <strong>{{ t('team.groupChat') }}</strong>
               <small>{{ t('team.groupChatMeta', { n: members.length }) }}</small>
             </span>
-            <span v-if="runningTeamMembers.length" class="group-live-count">
+            <span v-if="runningTeamMembers.length" class="group-live-count" aria-live="polite">
               {{ runningTeamMembers.length }}
             </span>
           </button>
@@ -1662,7 +2772,12 @@ onUnmounted(() => {
             </button>
           </div>
 
-          <div v-else class="team-member-list" role="list">
+          <div
+            v-else
+            class="team-member-list"
+            role="listbox"
+            :aria-label="t('team.memberListLabel', null, 'Team members')"
+          >
             <div
               v-for="m in filteredMembers"
               :key="m.agent_id"
@@ -1671,31 +2786,42 @@ onUnmounted(() => {
                 active: m.agent_id === activeMemberId,
                 [`is-${memberStatusKind(m)}`]: true,
               }"
-              role="listitem"
+              role="option"
+              :aria-selected="m.agent_id === activeMemberId"
+              :aria-current="m.agent_id === activeMemberId ? 'true' : undefined"
               tabindex="0"
               @click="openMember(m.agent_id)"
               @keydown.enter.self.prevent="openMember(m.agent_id)"
               @keydown.space.self.prevent="openMember(m.agent_id)"
             >
-              <div
-                class="member-avatar"
-                :class="`is-${memberStatusKind(m)}`"
-                :title="t('team.avatarMenuHint')"
+              <button
+                type="button"
+                class="member-avatar member-avatar-btn"
+                :class="[`is-${memberStatusKind(m)}`, avatarToneClass(m.role)]"
+                :title="`${m.role} · ${memberStatusLabel(m)}`"
+                :aria-label="`${m.role} — ${t('team.avatarMenuHint')}`"
+                aria-haspopup="menu"
                 @click.stop
                 @contextmenu.prevent.stop="openAvatarMenu($event, m)"
+                @keydown="onAvatarTriggerKeydown($event, m)"
               >
                 <span>{{ monogram(m.role) }}</span>
                 <i class="member-avatar-dot" :class="memberStatusKind(m)" aria-hidden="true"></i>
-              </div>
+              </button>
               <div class="member-copy">
                 <div class="member-top-line">
                   <strong :title="m.role">{{ m.role }}</strong>
-                  <span class="pill member-mini-pill" :class="memberPillClass(m)">{{ memberStatusLabel(m) }}</span>
+                  <span v-if="m.backend === 'acp'" class="member-backend-tag mono" :title="m.runtime_id || 'ACP'">ACP</span>
+                  <span
+                    v-if="['running', 'closing', 'attention', 'failed', 'paused', 'standby'].includes(memberStatusKind(m))"
+                    class="pill member-mini-pill"
+                    :class="memberPillClass(m)"
+                  >{{ memberStatusLabel(m) }}</span>
                 </div>
                 <div class="member-sub-line" :title="memberActivityLine(m)">
                   {{ memberActivityLine(m) || t('team.noMessages') }}
                 </div>
-                <div v-if="memberStatusKind(m) === 'running'" class="roster-progress-bar" aria-hidden="true">
+                <div v-if="['running', 'closing'].includes(memberStatusKind(m))" class="roster-progress-bar" aria-hidden="true">
                   <i></i>
                 </div>
               </div>
@@ -1727,14 +2853,11 @@ onUnmounted(() => {
                       :title="t('team.stopAllHint')"
                       @click="stopAllMembers"
                     >{{ t('team.stopAll') }}</button>
-                    <span v-if="runningTeamMembers.length" class="pill run">
+                    <span v-if="runningTeamMembers.length" class="pill run" aria-live="polite">
                       <span class="pill-live-dot" aria-hidden="true"></span>
                       {{ t('team.activeCount', { n: runningTeamMembers.length }) }}
                     </span>
                   </div>
-                  <p class="team-chat-objective">
-                    {{ t('team.groupChatHint') }}
-                  </p>
                 </div>
               </div>
 
@@ -1745,57 +2868,105 @@ onUnmounted(() => {
                 </div>
                 <div class="team-chat-title-copy">
                   <div class="team-chat-title-row">
-                    <strong>{{ activeFilterMember.role }}</strong>
+                    <strong :title="activeFilterMember.role">{{ activeFilterMember.role }}</strong>
                     <span class="pill" :class="memberPillClass(activeFilterMember)">
                       {{ memberStatusLabel(activeFilterMember) }}
                     </span>
+                    <span v-if="activeFilterMember.backend === 'acp'" class="pill mono" :title="activeFilterMember.runtime_id || 'ACP'">
+                      ACP{{ activeFilterMember.runtime_id ? ` · ${activeFilterMember.runtime_id}` : '' }}
+                    </span>
                     <span class="pill mono">{{ activeFilterMember.permission || 'readonly' }}</span>
                   </div>
-                  <p class="team-chat-objective">
-                    {{ t('team.privateChatHint', { role: activeFilterMember.role }) }}
-                  </p>
                 </div>
               </div>
 
-              <div v-if="(memberDetail || activeFilterMember) && activeMemberId" class="team-chat-actions">
-                <button
-                  type="button"
-                  class="ghost danger sm"
-                  :disabled="stoppingTeam || !runningTeamMembers.length"
-                  :title="t('team.stopAllHint')"
-                  @click="stopAllMembers"
-                >{{ t('team.stopAll') }}</button>
+              <div class="team-chat-actions">
                 <button
                   type="button"
                   class="ghost sm"
-                  @click="openEditMemberModal(memberDetail || activeFilterMember)"
-                >{{ t('common.edit') }}</button>
-                <button
-                  v-if="['running', 'queued'].includes((memberDetail || activeFilterMember).status)"
-                  type="button"
-                  class="ghost sm"
-                  @click="pauseMember(memberDetail || activeFilterMember)"
-                >{{ t('team.pauseMember') }}</button>
-                <button
-                  v-if="['paused', 'completed', 'failed'].includes((memberDetail || activeFilterMember).status)"
-                  type="button"
-                  class="ghost sm"
-                  @click="resumeMember(memberDetail || activeFilterMember)"
-                >{{ t('team.resumeMember') }}</button>
-                <button
-                  v-if="['running', 'queued', 'paused'].includes((memberDetail || activeFilterMember).status)"
-                  type="button"
-                  class="ghost danger sm"
-                  @click="stopMember(memberDetail || activeFilterMember)"
-                >{{ t('team.stopMember') }}</button>
-                <button
-                  v-if="!['running', 'queued', 'closing'].includes((memberDetail || activeFilterMember).status)"
-                  type="button"
-                  class="ghost danger sm"
-                  @click="removeMember(memberDetail || activeFilterMember)"
-                >{{ t('common.delete') }}</button>
+                  :class="{ active: chatSearchOpen || chatSearchQuery }"
+                  :aria-pressed="chatSearchOpen"
+                  :title="t('team.searchChat', null, 'Search messages')"
+                  @click="chatSearchOpen = !chatSearchOpen"
+                >{{ t('team.searchChatShort', null, 'Find') }}</button>
+                <div class="export-menu-wrap" @pointerdown.stop>
+                  <button
+                    type="button"
+                    class="ghost sm"
+                    :aria-expanded="exportMenuOpen"
+                    aria-haspopup="menu"
+                    :disabled="!visibleTeamChat.length"
+                    @click="exportMenuOpen = !exportMenuOpen"
+                  >{{ t('team.exportChat', null, 'Export') }}</button>
+                  <div v-if="exportMenuOpen" class="export-menu" role="menu">
+                    <button type="button" role="menuitem" @click="exportChat('md')">Markdown (.md)</button>
+                    <button type="button" role="menuitem" @click="exportChat('json')">JSON (.json)</button>
+                  </div>
+                </div>
+                <template v-if="(memberDetail || activeFilterMember) && activeMemberId">
+                  <button
+                    type="button"
+                    class="ghost sm"
+                    :aria-pressed="showInspector"
+                    @click="toggleInspector"
+                  >{{ t('team.inspector', null, 'Inspector') }}</button>
+                  <button
+                    type="button"
+                    class="ghost sm"
+                    @click="openEditMemberModal(memberDetail || activeFilterMember)"
+                  >{{ t('common.edit') }}</button>
+                  <button
+                    v-if="['running', 'queued'].includes((memberDetail || activeFilterMember).status)"
+                    type="button"
+                    class="ghost sm"
+                    @click="pauseMember(memberDetail || activeFilterMember)"
+                  >{{ t('team.pauseMember') }}</button>
+                  <button
+                    v-if="['paused', 'completed', 'failed'].includes((memberDetail || activeFilterMember).status)"
+                    type="button"
+                    class="ghost sm"
+                    @click="resumeMember(memberDetail || activeFilterMember)"
+                  >{{ t('team.resumeMember') }}</button>
+                  <button
+                    v-if="['running', 'queued'].includes((memberDetail || activeFilterMember).status)"
+                    type="button"
+                    class="ghost danger sm"
+                    :disabled="Boolean(haltingMembers[(memberDetail || activeFilterMember).agent_id])"
+                    :title="t('team.stopMemberHint', null, 'Halt this member current turn without archiving or removing it.')"
+                    @click="haltMember(memberDetail || activeFilterMember)"
+                  >{{ t('team.stopMember') }}</button>
+                  <button
+                    v-if="(memberDetail || activeFilterMember).status !== 'closed'"
+                    type="button"
+                    class="ghost danger sm"
+                    :disabled="Boolean(closingMembers[(memberDetail || activeFilterMember).agent_id])"
+                    :title="t('team.closeMemberHint', null, 'Archive and shut down this member (keeps conversation history).')"
+                    @click="closeMember(memberDetail || activeFilterMember)"
+                  >{{ t('team.closeMember', null, 'Archive') }}</button>
+                  <button
+                    v-if="!['running', 'queued', 'closing'].includes((memberDetail || activeFilterMember).status)"
+                    type="button"
+                    class="ghost danger sm"
+                    @click="removeMember(memberDetail || activeFilterMember)"
+                  >{{ t('common.delete') }}</button>
+                </template>
               </div>
             </header>
+
+            <div v-if="chatSearchOpen" class="team-chat-search-bar">
+              <input
+                v-model="chatSearchQuery"
+                type="search"
+                :placeholder="t('team.searchChatPlaceholder', null, 'Filter messages, roles, or tools…')"
+              />
+              <span v-if="chatSearchQuery.trim()" class="team-chat-search-count" aria-live="polite">
+                {{ t('team.searchMatches', { n: visibleTeamChat.length }, `${visibleTeamChat.length} matches`) }}
+              </span>
+              <button v-if="chatSearchQuery" type="button" class="ghost sm" @click="chatSearchQuery = ''">
+                {{ t('team.clearSelected') }}
+              </button>
+              <button type="button" class="ghost sm" :aria-label="t('common.close')" @click="chatSearchOpen = false">×</button>
+            </div>
 
             <!-- Merged chronological stream across every member -->
             <div ref="chatBodyEl" class="team-chat-body" @scroll="onTeamChatScroll">
@@ -1822,22 +2993,33 @@ onUnmounted(() => {
                 </div>
                 <div v-if="item.type === 'activity'" class="group-activity-row">
                   <span class="group-activity-avatar">{{ monogram(item.role_name) }}</span>
-                  <span class="group-activity-copy">
+                  <span class="group-activity-copy" :title="(item.tool_names || []).join(', ')">
                     <strong>{{ item.role_name }}</strong>
                     {{ t('team.usedTools') }}
                     <code>{{ (item.tool_names || []).join(', ') }}</code>
+                  </span>
+                  <span v-if="Number(item.activity_count || 1) > 1" class="group-activity-count mono">
+                    ×{{ item.activity_count }}
                   </span>
                   <time :title="formatFullTime(item.timestamp)">{{ formatTime(item.timestamp) }}</time>
                 </div>
 
                 <div v-else class="msg" :class="[item.role, { 'is-summary': item.type === 'summary' }]">
-                  <div
-                    class="msg-avatar"
-                    :class="{ actionable: item.role !== 'user' }"
-                    :title="item.role === 'user' ? '' : t('team.avatarMenuHint')"
-                    @contextmenu.prevent.stop="item.role !== 'user' && openAvatarMenu($event, item)"
+                  <button
+                    v-if="item.role !== 'user'"
+                    type="button"
+                    class="msg-avatar actionable"
+                    :title="t('team.avatarMenuHint')"
+                    :aria-label="`${item.role_name || 'member'} — ${t('team.avatarMenuHint')}`"
+                    aria-haspopup="menu"
+                    @contextmenu.prevent.stop="openAvatarMenu($event, item)"
+                    @click.stop="openAvatarMenu($event, item)"
+                    @keydown="onAvatarTriggerKeydown($event, item)"
                   >
-                    {{ item.role === 'user' ? 'LD' : monogram(item.role_name) }}
+                    {{ monogram(item.role_name) }}
+                  </button>
+                  <div v-else class="msg-avatar">
+                    LD
                   </div>
                   <div class="msg-content">
                     <div class="msg-label">
@@ -1847,6 +3029,19 @@ onUnmounted(() => {
                           ? t('team.targetEveryone')
                           : (item.target_roles || []).map(role => `@${role}`).join(', ') }}
                       </span>
+                      <span
+                        v-if="item.truncated || item.content_truncated"
+                        class="msg-truncated-tag"
+                        :title="t('team.messageTruncatedHint', null, 'Full content exceeded the inline preview limit.')"
+                      >{{ t('team.messageTruncated', null, 'Truncated') }}</span>
+                      <button
+                        v-if="String(item.content || '').trim()"
+                        type="button"
+                        class="msg-copy-btn"
+                        :title="t('team.copyMessage', null, 'Copy message')"
+                        :aria-label="t('team.copyMessage', null, 'Copy message')"
+                        @click="copyMessage(item)"
+                      >{{ t('team.copy', null, 'Copy') }}</button>
                     </div>
                     <div v-if="String(item.content || '').trim()" class="msg-text">
                       <MarkdownText :text="String(item.content || '')" />
@@ -1898,16 +3093,37 @@ onUnmounted(() => {
                 </div>
               </template>
 
-              <div v-if="runningTeamMembers.length" class="group-typing-row">
+              <div
+                v-for="stream in visibleStreamingMembers"
+                :key="`stream-${stream.agent_id}`"
+                class="msg assistant is-streaming-preview"
+                aria-live="polite"
+              >
+                <div class="msg-avatar">{{ monogram(stream.role) }}</div>
+                <div class="msg-content">
+                  <div class="msg-label">
+                    <span>@{{ stream.role }}</span>
+                    <span class="team-stream-live-badge">
+                      <span class="team-stream-live-dot" aria-hidden="true"></span>
+                      <span>{{ stream.status || t('team.streamingLive', null, 'Streaming') }}</span>
+                    </span>
+                  </div>
+                  <div class="msg-text team-stream-text">{{ stream.body }}</div>
+                </div>
+              </div>
+
+              <div v-if="visibleTypingMembers.length" class="group-typing-row" aria-live="polite">
                 <span class="group-typing-avatars">
                   <span
-                    v-for="m in runningTeamMembers.slice(0, 3)"
+                    v-for="m in visibleTypingMembers.slice(0, 3)"
                     :key="m.agent_id"
                     class="group-typing-avatar"
                   >{{ monogram(m.role) }}</span>
                 </span>
                 <span class="group-typing-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-                <span>{{ t('team.membersWorking', { n: runningTeamMembers.length }) }}</span>
+                <span>{{ visibleTypingMembers.length === 1
+                  ? t('team.memberWorking', { role: visibleTypingMembers[0].role }, `${visibleTypingMembers[0].role} is working`)
+                  : t('team.membersWorking', { n: visibleTypingMembers.length }) }}</span>
               </div>
               </div>
             </div>
@@ -1915,33 +3131,136 @@ onUnmounted(() => {
               v-if="!chatFollowScroll && visibleTeamChat.length"
               type="button"
               class="team-jump-bottom"
+              :style="{ bottom: `${jumpBottomOffset + 12}px` }"
               @click="jumpTeamChatToBottom"
             >{{ t('team.jumpToBottom') }}</button>
 
-            <!-- Pending confirmation only when filtering that member -->
-            <div v-if="activeMemberId && pendingTools.length" class="team-pending-bar">
-              <div class="team-pending-copy">
-                <span class="pill warn">{{ t('team.statusAttention') }}</span>
-                <strong>{{ pendingTools[0].name }}</strong>
-                <span v-if="pendingTools.length > 1" class="pill warn">+{{ pendingTools.length - 1 }}</span>
-                <span class="mono team-pending-args">
-                  {{ JSON.stringify(pendingTools[0].arguments || {}) }}
-                </span>
+            <div ref="bottomChromeEl" class="team-chat-bottom-zone">
+              <!-- Actionable Group Chat pending-confirmation banner -->
+              <div
+                v-if="!activeMemberId && membersNeedingConfirmation.length"
+                class="team-pending-bar team-pending-banner"
+                role="region"
+                aria-live="polite"
+                :aria-label="t('team.pendingBannerTitle', { n: membersNeedingConfirmation.length }, `${membersNeedingConfirmation.length} member(s) waiting for confirmation`)"
+              >
+                <div class="team-pending-banner-head">
+                  <span class="pill warn">{{ t('team.statusAttention') }}</span>
+                  <strong>{{ t('team.pendingBannerTitle', { n: membersNeedingConfirmation.length }, `${membersNeedingConfirmation.length} member(s) waiting for confirmation`) }}</strong>
+                </div>
+                <div class="team-pending-banner-list">
+                  <div
+                    v-for="wm in membersNeedingConfirmation"
+                    :key="wm.agent_id"
+                    class="team-pending-banner-row"
+                  >
+                    <span class="group-activity-avatar">{{ monogram(wm.role) }}</span>
+                    <div class="team-pending-banner-copy">
+                      <strong>@{{ wm.role }}</strong>
+                      <code :title="(wm.pending_confirmation?.pending_tools || []).map(x => x.name).join(', ')">
+                        {{ (wm.pending_confirmation?.pending_tools || []).map(x => x.name).join(', ') }}
+                      </code>
+                    </div>
+                    <div class="row-actions">
+                      <button type="button" class="ghost sm" @click="openMember(wm.agent_id)">
+                        {{ t('team.jumpToMember', null, 'Jump') }}
+                      </button>
+                      <button
+                        type="button"
+                        class="ghost danger sm"
+                        :disabled="Boolean(decisionBusyByMember[wm.agent_id])"
+                        @click="decideMemberQuick(wm, 'deny')"
+                      >{{ t('team.deny') }}</button>
+                      <button
+                        type="button"
+                        class="primary sm"
+                        :disabled="Boolean(decisionBusyByMember[wm.agent_id])"
+                        @click="decideMemberQuick(wm, 'allow')"
+                      >{{ t('team.allow') }}</button>
+                    </div>
+                  </div>
+                </div>
               </div>
-              <div class="row-actions">
-                <button type="button" class="ghost danger sm" :disabled="decisionBusy" @click="decideMember('deny')">
-                  {{ t('team.deny') }}
-                </button>
-                <button type="button" class="primary sm" :disabled="decisionBusy" @click="decideMember('allow')">
-                  {{ t('team.allow') }}
-                </button>
-              </div>
-            </div>
 
-            <!-- Group composer with explicit recipients -->
-            <footer class="team-composer">
+              <!-- Upgraded Private Chat approval bar: ALL pending tools + expandable JSON + risk + per-tool Allow/Allow-Session/Deny -->
+              <div
+                v-if="activeMemberId && pendingTools.length"
+                class="team-pending-bar team-pending-multi"
+                role="region"
+                aria-live="polite"
+                :aria-label="t('team.pendingBannerTitle', { n: pendingTools.length }, `${pendingTools.length} tool(s) pending confirmation`)"
+              >
+                <div class="team-pending-banner-head">
+                  <span class="pill warn">{{ t('team.statusAttention') }}</span>
+                  <strong>{{ t('team.pendingToolsCount', { n: pendingTools.length }, `${pendingTools.length} tool request(s)`) }}</strong>
+                  <span class="tool-picker-spacer"></span>
+                  <div class="row-actions">
+                    <button type="button" class="ghost danger sm" :disabled="decisionBusy" @click="decideMember('deny')">
+                      {{ pendingTools.length > 1 ? t('team.denyAll', null, 'Deny all') : t('team.deny') }}
+                    </button>
+                    <button
+                      v-if="pendingTools.length > 1"
+                      type="button"
+                      class="ghost sm"
+                      :disabled="decisionBusy"
+                      @click="decideMember('allow')"
+                    >{{ t('team.allowAll', null, 'Allow all') }}</button>
+                    <button
+                      v-if="pendingTools.length > 1"
+                      type="button"
+                      class="primary sm"
+                      :disabled="decisionBusy || !allToolsDecided"
+                      @click="submitStagedDecisions"
+                    >{{ t('team.submitDecisions', { done: decidedToolsCount, total: pendingTools.length }, `Submit (${decidedToolsCount}/${pendingTools.length})`) }}</button>
+                  </div>
+                </div>
+                <div class="team-pending-tool-list">
+                  <div v-for="tl in pendingTools" :key="tl.id || tl.name" class="team-pending-tool-item">
+                    <div class="team-pending-tool-top">
+                      <code class="team-pending-tool-name">{{ tl.name }}</code>
+                      <span class="tool-pick-risk" :class="riskClass(toolRiskFor(tl))">{{ riskLabel(toolRiskFor(tl)) }}</span>
+                      <span class="tool-picker-spacer"></span>
+                      <div class="team-pending-tool-btns">
+                        <button
+                          type="button"
+                          class="ghost danger sm"
+                          :class="{ 'is-selected': pendingTools.length > 1 && stagedVerdict(tl) === 'deny' }"
+                          :aria-pressed="pendingTools.length > 1 ? stagedVerdict(tl) === 'deny' : undefined"
+                          :disabled="decisionBusy"
+                          @click="onToolVerdict(tl, 'deny')"
+                        >{{ t('team.deny') }}</button>
+                        <button
+                          v-if="canAllowSession(tl)"
+                          type="button"
+                          class="ghost sm"
+                          :class="{ 'is-selected': pendingTools.length > 1 && stagedVerdict(tl) === 'allow_session' }"
+                          :aria-pressed="pendingTools.length > 1 ? stagedVerdict(tl) === 'allow_session' : undefined"
+                          :disabled="decisionBusy"
+                          :title="t('team.allowSessionHint', null, 'Allow this tool for the rest of the team session (high-risk tools remain single-call).')"
+                          @click="onToolVerdict(tl, 'allow_session')"
+                        >{{ t('team.allowSession', null, 'Allow session') }}</button>
+                        <button
+                          type="button"
+                          class="primary sm"
+                          :class="{ 'is-selected': pendingTools.length > 1 && stagedVerdict(tl) === 'allow' }"
+                          :aria-pressed="pendingTools.length > 1 ? stagedVerdict(tl) === 'allow' : undefined"
+                          :disabled="decisionBusy"
+                          @click="onToolVerdict(tl, 'allow')"
+                        >{{ t('team.allow') }}</button>
+                      </div>
+                    </div>
+                    <details class="team-pending-args-details">
+                      <summary class="mono team-pending-args-summary">{{ formatCompactArgs(tl.arguments) }}</summary>
+                      <pre class="mono team-pending-args-json">{{ formatPrettyJson(tl.arguments) }}</pre>
+                    </details>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Group composer with explicit recipients -->
+              <footer class="team-composer">
               <div class="team-input-wrap">
-                <div v-if="mentionOpen" class="mention-menu">
+                <div v-if="mentionOpen" class="mention-menu" role="listbox" :aria-label="t('team.mentionMembers')">
                   <div class="mention-menu-head">
                     <strong>{{ t('team.mentionMembers') }}</strong>
                     <span>{{ t('team.fuzzyMatchHint') }}</span>
@@ -1950,6 +3269,8 @@ onUnmounted(() => {
                     v-for="(candidate, index) in mentionCandidates"
                     :key="candidate.agent_id"
                     type="button"
+                    role="option"
+                    :aria-selected="index === mentionIndex"
                     class="mention-option"
                     :class="{ active: index === mentionIndex }"
                     @mousedown.prevent="pickMention(candidate)"
@@ -2006,13 +3327,6 @@ onUnmounted(() => {
                     <span v-else class="private-target-pill">
                       @{{ activeFilterMember?.role || 'member' }} · {{ t('team.private') }}
                     </span>
-                    <small>
-                      {{ activeMemberId
-                        ? t('team.privateOnlyHint')
-                        : chatTargetId === 'all'
-                        ? t('team.broadcastHint')
-                        : t('team.directHint', { role: chatTargetMember?.role || 'member' }) }}
-                    </small>
                   </div>
                   <div class="team-composer-controls">
                     <button
@@ -2029,6 +3343,7 @@ onUnmounted(() => {
                       type="button"
                       class="composer-mini"
                       :class="{ active: teamGreenlight }"
+                      :aria-pressed="teamGreenlight"
                       :disabled="greenlightBusy"
                       :title="teamGreenlight ? t('team.greenlightDisableTitle') : t('team.greenlightEnableTitle')"
                       @click="toggleTeamGreenlight"
@@ -2038,10 +3353,12 @@ onUnmounted(() => {
                     <button
                       type="button"
                       class="composer-mini"
-                      :class="{ active: teamWebSearch }"
-                      @click="teamWebSearch = !teamWebSearch"
+                      :class="{ active: webToggleActive }"
+                      :aria-pressed="webToggleActive"
+                      :title="webToggleTitle"
+                      @click="cycleWebOverride"
                     >
-                      {{ t('team.webSearch') }}
+                      {{ webToggleLabel }}
                     </button>
                     <button type="button" class="composer-mini" @click="openTokenStats">
                       {{ t('team.tokens') }}
@@ -2055,7 +3372,134 @@ onUnmounted(() => {
                   >{{ t('team.send') }}</button>
                 </div>
               </div>
-            </footer>
+              </footer>
+            </div>
+
+            <!-- Member Inspector & Worktree Diff Drawer -->
+            <aside
+              v-if="showInspector && activeMemberId && inspectedMember"
+              class="team-inspector-drawer"
+              :aria-label="t('team.inspector', null, 'Member inspector')"
+            >
+              <header class="inspector-head">
+                <div>
+                  <strong :title="inspectedMember.role">@{{ inspectedMember.role }}</strong>
+                  <small>{{ t('team.inspector', null, 'Inspector') }}</small>
+                </div>
+                <button type="button" class="ghost sm" :aria-label="t('common.close')" @click="showInspector = false">×</button>
+              </header>
+              <div class="inspector-body">
+                <section class="inspector-section">
+                  <h4>{{ t('team.inspectorRuntime', null, 'Runtime') }}</h4>
+                  <dl class="inspector-kv">
+                    <dt>{{ t('team.inspectorStatus', null, 'Status') }}</dt>
+                    <dd><span class="pill" :class="memberPillClass(inspectedMember)">{{ memberStatusLabel(inspectedMember) }}</span></dd>
+                    <dt>{{ t('team.inspectorBackend', null, 'Backend') }}</dt>
+                    <dd class="mono">{{ inspectedMember.backend || 'native' }}</dd>
+                    <template v-if="inspectedMember.runtime_id">
+                      <dt>{{ t('team.inspectorRuntimeId', null, 'Runtime ID') }}</dt>
+                      <dd class="mono" :title="inspectedMember.runtime_id">{{ inspectedMember.runtime_id }}</dd>
+                    </template>
+                    <dt>{{ t('team.memberModel') }}</dt>
+                    <dd class="mono" :title="inspectedMember.model || ''">{{ inspectedMember.model || t('team.modelDefault') }}</dd>
+                    <dt>{{ t('team.permission') }}</dt>
+                    <dd class="mono">{{ inspectedMember.permission || 'readonly' }}</dd>
+                    <template v-if="inspectedMember.stopped_reason">
+                      <dt>{{ t('team.inspectorStoppedReason', null, 'Stopped reason') }}</dt>
+                      <dd>{{ inspectedMember.stopped_reason }}</dd>
+                    </template>
+                    <template v-if="inspectedMember.waiting_for_slot">
+                      <dt>{{ t('team.inspectorWaitingSlot', null, 'Queue state') }}</dt>
+                      <dd><span class="pill warn">{{ t('team.waitingForSlot', null, 'Waiting for slot') }}</span></dd>
+                    </template>
+                    <dt>{{ t('team.inspectorPendingInputs', null, 'Pending inputs') }}</dt>
+                    <dd class="mono">{{ Number(inspectedMember.pending_input_count || 0) }}</dd>
+                    <template v-if="inspectedMember.worktree_branch">
+                      <dt>{{ t('team.inspectorWorktreeBranch', null, 'Worktree') }}</dt>
+                      <dd class="mono" :title="inspectedMember.worktree_branch">{{ inspectedMember.worktree_branch }}</dd>
+                    </template>
+                  </dl>
+                </section>
+
+                <section class="inspector-section">
+                  <h4>{{ t('team.inspectorUsage', null, 'Token usage') }}</h4>
+                  <div class="inspector-usage-grid">
+                    <div><span>{{ t('team.inputTokens') }}</span><strong class="mono">{{ formatTokens(inspectedMember.token_usage?.input_tokens || 0) }}</strong></div>
+                    <div><span>{{ t('team.outputTokens') }}</span><strong class="mono">{{ formatTokens(inspectedMember.token_usage?.output_tokens || 0) }}</strong></div>
+                    <div><span>{{ t('team.cacheHit') }}</span><strong class="mono">{{ inspectedMember.cache_hit_rate == null ? '—' : `${inspectedMember.cache_hit_rate}%` }}</strong></div>
+                  </div>
+                </section>
+
+                <section v-if="inspectedMember.context || inspectedMember.expected_output" class="inspector-section">
+                  <h4>{{ t('team.inspectorAssignment', null, 'Assignment') }}</h4>
+                  <template v-if="inspectedMember.context">
+                    <span class="inspector-sublabel">{{ t('team.inspectorContext', null, 'Context') }}</span>
+                    <p class="inspector-text">{{ inspectedMember.context }}</p>
+                  </template>
+                  <template v-if="inspectedMember.expected_output">
+                    <span class="inspector-sublabel">{{ t('team.inspectorExpectedOutput', null, 'Expected output') }}</span>
+                    <p class="inspector-text">{{ inspectedMember.expected_output }}</p>
+                  </template>
+                </section>
+
+                <section v-if="(inspectedMember.requested_tools || []).length" class="inspector-section">
+                  <h4>{{ t('team.requestedTools') }}</h4>
+                  <div class="inspector-chips">
+                    <code v-for="tl in inspectedMember.requested_tools" :key="tl" class="inspector-chip">{{ tl }}</code>
+                  </div>
+                </section>
+
+                <section v-if="inspectedMember.worktree_branch" class="inspector-section">
+                  <div class="inspector-section-head">
+                    <h4>{{ t('team.worktreeDiffTitle', null, 'Worktree diff') }}</h4>
+                    <div class="row-actions">
+                      <button type="button" class="ghost sm" :disabled="diffLoading" @click="loadMemberDiff">
+                        {{ diffLoading ? t('common.loading') : t('team.loadDiff', null, 'Load diff') }}
+                      </button>
+                      <button type="button" class="primary sm" :disabled="diffBusy" @click="mergeMemberWorktree">
+                        {{ t('team.mergeWorktree', null, 'Merge') }}
+                      </button>
+                      <button type="button" class="ghost danger sm" :disabled="diffBusy" @click="cleanupMemberWorktree">
+                        {{ t('team.cleanupWorktree', null, 'Cleanup') }}
+                      </button>
+                    </div>
+                  </div>
+                  <p v-if="memberDiffError" class="inspector-error">{{ memberDiffError }}</p>
+                  <div v-else-if="memberDiff" class="inspector-diff-wrap">
+                    <div v-if="memberDiff.files && memberDiff.files.length" class="inspector-diff-files mono">
+                      <span v-for="f in memberDiff.files" :key="typeof f === 'string' ? f : f.path">
+                        {{ typeof f === 'string' ? f : f.path }}
+                      </span>
+                    </div>
+                    <pre v-if="String(memberDiff.diff || '').trim()" class="inspector-diff mono"><span
+                      v-for="(line, li) in String(memberDiff.diff || '').split('\n')"
+                      :key="li"
+                      :class="diffLineClass(line)"
+                    >{{ line }}
+</span></pre>
+                    <p v-else class="inspector-muted">{{ t('team.noWorktreeChanges', null, 'No changes in worktree.') }}</p>
+                  </div>
+                </section>
+
+                <section class="inspector-section">
+                  <h4>{{ t('team.inspectorEvents', null, 'Events') }}</h4>
+                  <p v-if="!(inspectedMember.events || []).length" class="inspector-muted">
+                    {{ t('team.noEvents', null, 'No lifecycle events recorded yet.') }}
+                  </p>
+                  <ul v-else class="inspector-events">
+                    <li v-for="(ev, ei) in [...(inspectedMember.events || [])].slice(-40).reverse()" :key="`${ev.timestamp || ei}-${ei}`">
+                      <div class="inspector-event-top">
+                        <code class="inspector-event-type">{{ ev.type || ev.event_type || 'event' }}</code>
+                        <time :title="formatFullTime(ev.timestamp)">{{ formatTime(ev.timestamp) }}</time>
+                      </div>
+                      <p v-if="ev.message || ev.status_message || ev.reason || ev.detail" class="inspector-event-msg">
+                        {{ ev.message || ev.status_message || ev.reason || (typeof ev.detail === 'string' ? ev.detail : JSON.stringify(ev.detail)) }}
+                      </p>
+                    </li>
+                  </ul>
+                </section>
+              </div>
+            </aside>
           </template>
 
           <PageEmpty
@@ -2073,7 +3517,6 @@ onUnmounted(() => {
     <WorkbenchModal
       :open="showTokenStats"
       :title="t('team.tokenStats')"
-      :description="t('team.tokenStatsDesc')"
       size="md"
       @close="showTokenStats = false"
     >
@@ -2087,10 +3530,10 @@ onUnmounted(() => {
         </div>
         <div class="team-token-list">
           <div v-for="row in tokenStats.members || []" :key="row.agent_id" class="team-token-row">
-            <span class="member-avatar"><span>{{ monogram(row.role) }}</span></span>
+            <span class="member-avatar" :class="avatarToneClass(row.role)"><span>{{ monogram(row.role) }}</span></span>
             <span class="team-token-copy">
-              <strong>{{ row.role }}</strong>
-              <small>{{ row.model || t('team.modelDefault') }}</small>
+              <strong :title="row.role">{{ row.role }}</strong>
+              <small :title="row.model || ''">{{ row.model || t('team.modelDefault') }}</small>
             </span>
             <span><small>{{ t('team.inputTokens') }}</small><b>{{ formatTokens(row.usage?.input_tokens || 0) }}</b></span>
             <span><small>{{ t('team.outputTokens') }}</small><b>{{ formatTokens(row.usage?.output_tokens || 0) }}</b></span>
@@ -2104,30 +3547,60 @@ onUnmounted(() => {
     <WorkbenchModal
       :open="showTeamSandboxes"
       :title="t('team.teamSandbox')"
-      :description="t('team.teamSandboxDesc')"
       size="md"
       @close="showTeamSandboxes = false"
     >
       <div v-if="teamSandboxesLoading" class="team-sandbox-state">{{ t('common.loading') }}</div>
       <div v-else-if="!teamSandboxes.length" class="team-sandbox-state">{{ t('team.noSandboxes') }}</div>
-      <div v-else class="team-sandbox-list">
-        <div v-for="(row, idx) in teamSandboxes" :key="row.agent_id || row.session_id || `${row.kind}-${idx}`" class="team-sandbox-row">
-          <span class="member-avatar">
-            <span>{{ monogram(row.role) }}</span>
-          </span>
-          <span class="team-sandbox-copy">
-            <strong>{{ row.kind === 'team' ? t('team.sharedSandbox') : row.role }}</strong>
-            <small v-if="row.exists">
-              {{ t('team.sandboxStats', { files: row.file_count || 0, size: formatBytes(row.total_size || row.size || 0) }) }}
-            </small>
-            <small v-else>{{ t('team.sandboxEmpty') }}</small>
-          </span>
-          <span class="mono team-sandbox-id">{{ row.session_id }}</span>
-          <button type="button" class="ghost sm" @click="browseMemberSandbox(row)">
-            {{ t('team.browseSandbox') }}
-          </button>
+      <template v-else>
+        <div class="team-sandbox-summary">
+          <span class="pill">{{ teamSandboxSummary.count }}</span>
+          <span>{{ t('team.sandboxStats', { files: teamSandboxSummary.files, size: formatBytes(teamSandboxSummary.size) }) }}</span>
         </div>
-      </div>
+        <div class="team-sandbox-list">
+          <div
+            v-for="(row, idx) in teamSandboxes"
+            :key="row.agent_id || row.session_id || `${row.kind}-${idx}`"
+            class="team-sandbox-row"
+            :class="{
+              'is-shared': row.kind === 'team',
+              'is-empty': !row.exists || !(row.file_count > 0),
+            }"
+          >
+            <span
+              class="member-avatar"
+              :class="row.kind === 'team' ? 'is-shared-mark' : avatarToneClass(row.role)"
+            >
+              <svg v-if="row.kind === 'team'" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <circle cx="9" cy="8" r="3"/>
+                <circle cx="17" cy="9.5" r="2.3"/>
+                <path d="M3.5 19a5.5 5.5 0 0 1 11 0"/>
+                <path d="M15 19a4 4 0 0 1 6 0"/>
+              </svg>
+              <span v-else>{{ monogram(row.role) }}</span>
+            </span>
+            <div class="team-sandbox-copy">
+              <div class="team-sandbox-title-row">
+                <strong :title="row.kind === 'team' ? t('team.sharedSandbox') : row.role">
+                  {{ row.kind === 'team' ? t('team.sharedSandbox') : row.role }}
+                </strong>
+              </div>
+              <small class="team-sandbox-meta">
+                <template v-if="row.exists">
+                  {{ t('team.sandboxStats', { files: row.file_count || 0, size: formatBytes(row.total_size || row.size || 0) }) }}
+                </template>
+                <template v-else>{{ t('team.sandboxEmpty') }}</template>
+                <span v-if="row.session_id" class="mono team-sandbox-short-id" :title="row.session_id">
+                  · #{{ String(row.session_id).replace(/^agent-/, '').slice(0, 8) }}
+                </span>
+              </small>
+            </div>
+            <button type="button" class="ghost sm team-sandbox-browse" @click="browseMemberSandbox(row)">
+              {{ t('team.browseSandbox') }}
+            </button>
+          </div>
+        </div>
+      </template>
     </WorkbenchModal>
 
     <!-- ===================== Create Team Modal ===================== -->
@@ -2186,6 +3659,45 @@ onUnmounted(() => {
       </template>
     </WorkbenchModal>
 
+    <!-- ===================== Edit Team Modal ===================== -->
+    <WorkbenchModal
+      :open="showEditTeam"
+      :title="t('team.editTeam', null, 'Edit team')"
+      :description="t('team.editTeamModalDesc', null, 'Update the team name and shared objective.')"
+      size="md"
+      :busy="savingTeam"
+      @close="showEditTeam = false"
+    >
+      <div class="form">
+        <div class="field">
+          <label>{{ t('team.name') }}</label>
+          <input
+            v-model="editTeamName"
+            type="text"
+            autofocus
+            :placeholder="t('team.namePlaceholder')"
+            @keydown="onEditTeamNameKeydown"
+          />
+        </div>
+        <div class="field">
+          <label>{{ t('team.objective') }}</label>
+          <textarea
+            v-model="editTeamObjective"
+            rows="3"
+            :placeholder="t('team.objectivePlaceholder')"
+          ></textarea>
+        </div>
+      </div>
+      <template #footer>
+        <button type="button" class="ghost" :disabled="savingTeam" @click="showEditTeam = false">
+          {{ t('common.cancel') }}
+        </button>
+        <button type="button" class="primary" :disabled="savingTeam || !editTeamName.trim()" @click="saveTeamEdit">
+          {{ t('common.save') }}
+        </button>
+      </template>
+    </WorkbenchModal>
+
     <!-- ===================== Add Member Modal ===================== -->
     <WorkbenchModal
       :open="showAddMember"
@@ -2196,6 +3708,79 @@ onUnmounted(() => {
       @close="showAddMember = false"
     >
       <div class="form">
+        <div class="field">
+          <label>{{ t('team.memberBackend', null, 'Backend') }}</label>
+          <div class="perm-seg">
+            <button
+              type="button"
+              class="perm-card"
+              :class="{ active: memberBackend === 'native' }"
+              :disabled="Boolean(editingMemberId)"
+              :aria-pressed="memberBackend === 'native'"
+              @click="memberBackend = 'native'"
+            >
+              <span class="perm-card-top">
+                <span class="perm-dot readonly" aria-hidden="true"></span>
+                <strong>{{ t('team.backendNative', null, 'ArgusAI Native') }}</strong>
+              </span>
+              <small>{{ t('team.backendNativeDesc', null, 'Built-in multi-tool agent running on configured model endpoints.') }}</small>
+            </button>
+            <button
+              type="button"
+              class="perm-card"
+              :class="{ active: memberBackend === 'acp' }"
+              :disabled="Boolean(editingMemberId)"
+              :aria-pressed="memberBackend === 'acp'"
+              @click="memberBackend = 'acp'; loadAcpRuntimes()"
+            >
+              <span class="perm-card-top">
+                <span class="perm-dot scoped" aria-hidden="true"></span>
+                <strong>{{ t('team.backendAcp', null, 'Local Agent (ACP)') }}</strong>
+              </span>
+              <small>{{ t('team.backendAcpDesc', null, 'External local CLI agent connected via Agent Client Protocol.') }}</small>
+            </button>
+          </div>
+        </div>
+        <div v-if="memberBackend === 'acp'" class="field">
+          <label>{{ t('team.acpRuntimeLabel', null, 'Local ACP runtime') }}</label>
+          <div v-if="runtimesLoading" class="hint">{{ t('common.loading') }}</div>
+          <div v-else-if="!acpRuntimes.length" class="hint">{{ t('team.noAcpRuntimes', null, 'No ACP runtimes configured. Add one in Local Agents first.') }}</div>
+          <div v-else class="runtime-pick-list" role="listbox" :aria-label="t('team.acpRuntimeLabel', null, 'Local ACP runtime')">
+            <button
+              v-for="rt in acpRuntimes"
+              :key="rt.id"
+              type="button"
+              role="option"
+              :aria-selected="memberRuntimeId === rt.id"
+              class="runtime-pick-row"
+              :class="{ active: memberRuntimeId === rt.id }"
+              :disabled="Boolean(editingMemberId) || rt.enabled === false"
+              @click="memberRuntimeId = rt.id"
+            >
+              <span class="runtime-pick-copy">
+                <strong :title="rt.name || rt.id">{{ rt.name || rt.id }}</strong>
+                <small class="mono" :title="rt.probe?.resolved_command || rt.command || ''">
+                  {{ rt.probe?.resolved_command || rt.command || rt.id }}
+                </small>
+              </span>
+              <span class="runtime-pick-badges">
+                <span v-if="warmRuntimeIds.has(rt.id)" class="pill info">{{ t('team.runtimeWarm', null, 'Warm') }}</span>
+                <span class="pill" :class="rt.enabled === false ? '' : (rt.probe?.available ? 'run' : 'err')">
+                  {{ rt.enabled === false
+                    ? t('team.runtimeDisabled', null, 'Disabled')
+                    : (rt.probe?.available ? t('localAgents.detected') : t('localAgents.notDetected')) }}
+                </span>
+              </span>
+            </button>
+          </div>
+          <label v-if="!editingMemberId" class="worktree-checkbox">
+            <input v-model="memberUseWorktree" type="checkbox" />
+            <span>{{ t('team.useWorktree', null, 'Use isolated Git worktree') }}</span>
+          </label>
+          <div v-if="selectedAcpRuntime && !selectedAcpRuntime.probe?.available" class="hint warn-hint">
+            {{ t('team.acpRuntimeMissingHint', null, 'Selected runtime executable was not detected on PATH; it may fail when started.') }}
+          </div>
+        </div>
         <div class="field">
           <label>{{ t('team.memberRole') }}</label>
           <input
@@ -2210,7 +3795,7 @@ onUnmounted(() => {
               :key="r"
               type="button"
               class="chip"
-              :class="{ on: memberRole === r }"
+              :class="{ on: memberRole.trim().toLowerCase() === r }"
               @click="memberRole = r"
             >{{ r }}</button>
           </div>
@@ -2223,7 +3808,7 @@ onUnmounted(() => {
             :placeholder="t('team.memberObjectivePlaceholder')"
           ></textarea>
         </div>
-        <div class="field">
+        <div v-if="memberBackend === 'native'" class="field">
           <label>{{ t('team.memberModel') }}</label>
           <button type="button" class="model-picker-trigger" @click="openMemberModelPicker">
             <span>
@@ -2270,6 +3855,7 @@ onUnmounted(() => {
               type="button"
               class="perm-card"
               :class="{ active: memberPermission === 'readonly' }"
+              :aria-pressed="memberPermission === 'readonly'"
               @click="memberPermission = 'readonly'"
             >
               <span class="perm-card-top">
@@ -2282,6 +3868,7 @@ onUnmounted(() => {
               type="button"
               class="perm-card"
               :class="{ active: memberPermission === 'scoped' }"
+              :aria-pressed="memberPermission === 'scoped'"
               @click="memberPermission = 'scoped'"
             >
               <span class="perm-card-top">
@@ -2309,7 +3896,7 @@ onUnmounted(() => {
             <button
               type="button"
               class="ghost sm"
-              :disabled="!(ROLE_TOOL_SUGGESTIONS[memberRole.trim()] || []).length"
+              :disabled="!roleSuggestionsFor(memberRole).length"
               :title="t('team.suggestByRoleHint')"
               @click="applyRoleSuggestion"
             >{{ t('team.suggestByRole') }}</button>
@@ -2321,6 +3908,7 @@ onUnmounted(() => {
               type="button"
               class="tool-risk-chip"
               :class="{ on: toolRiskFilter === opt.value, [opt.value]: true }"
+              :aria-pressed="toolRiskFilter === opt.value"
               @click="toolRiskFilter = opt.value"
             >{{ opt.label }}</button>
             <span class="tool-picker-spacer"></span>
@@ -2340,6 +3928,7 @@ onUnmounted(() => {
               type="button"
               class="tool-pick-row"
               :class="{ on: isToolSelected(tl.name) }"
+              :aria-pressed="isToolSelected(tl.name)"
               @click="toggleTool(tl.name)"
             >
               <span class="tool-pick-check" :class="{ on: isToolSelected(tl.name) }" aria-hidden="true">
@@ -2363,7 +3952,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="primary"
-          :disabled="addingMember || !memberRole.trim() || !memberObjective.trim()"
+          :disabled="!canSubmitMember"
           @click="addMember"
         >{{ editingMemberId ? t('common.save') : t('team.addMember') }}</button>
       </template>
@@ -2382,6 +3971,7 @@ onUnmounted(() => {
     <Teleport to="body">
       <div
         v-if="avatarMenu"
+        ref="avatarMenuEl"
         class="avatar-menu"
         role="menu"
         :style="{ left: `${avatarMenu.x}px`, top: `${avatarMenu.y}px` }"
@@ -2557,7 +4147,7 @@ onUnmounted(() => {
   flex-wrap: wrap;
   gap: 4px;
   margin-top: 2px;
-  color: var(--muted-2);
+  color: var(--muted);
   font-size: 11px;
 }
 
@@ -2598,11 +4188,12 @@ onUnmounted(() => {
   min-height: 36px;
 }
 .team-card-objective.muted {
-  color: var(--muted-2);
+  color: var(--muted);
 }
 
 /* Live roster box inside each card */
 .team-roster-box {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -2621,23 +4212,28 @@ onUnmounted(() => {
   border-radius: 6px;
   font-size: 11.5px;
 }
-.team-roster-row.is-running {
+.team-roster-row.is-running,
+.team-roster-row.is-closing {
   background: color-mix(in srgb, var(--accent) 7%, transparent);
 }
 .roster-dot {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--muted-2);
+  background: var(--muted);
 }
 .roster-dot.running {
   background: var(--accent);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
   animation: team-pulse 1.1s ease-in-out infinite;
 }
+.roster-dot.closing,
 .roster-dot.attention,
 .roster-dot.paused {
   background: var(--warn);
+}
+.roster-dot.closing {
+  animation: team-pulse 1.1s ease-in-out infinite;
 }
 .roster-dot.done {
   background: var(--ok);
@@ -2645,10 +4241,17 @@ onUnmounted(() => {
 .roster-dot.failed {
   background: var(--err);
 }
+.roster-dot.closed,
+.roster-dot.standby {
+  background: var(--muted-2);
+}
 .roster-role {
   color: var(--fg-strong);
   font-weight: 600;
   white-space: nowrap;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .roster-activity {
   color: var(--muted);
@@ -2657,8 +4260,9 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 .roster-tools {
-  color: var(--muted-2);
+  color: var(--muted);
   font-size: 10px;
+  white-space: nowrap;
 }
 .roster-state {
   font-size: 10.5px;
@@ -2667,9 +4271,21 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 .roster-state.running { color: var(--accent); }
-.roster-state.attention, .roster-state.paused { color: var(--warn); }
+.roster-state.closing, .roster-state.attention, .roster-state.paused { color: var(--warn); }
 .roster-state.done { color: var(--ok); }
 .roster-state.failed { color: var(--err); }
+@container (max-width: 320px) {
+  .team-roster-row {
+    grid-template-columns: 8px minmax(0, 1fr) auto;
+  }
+  .roster-activity {
+    grid-column: 2 / -1;
+    order: 4;
+  }
+  .roster-tools {
+    display: none;
+  }
+}
 
 .roster-progress-bar {
   grid-column: 1 / -1;
@@ -2689,7 +4305,7 @@ onUnmounted(() => {
 
 .team-roster-more {
   padding: 2px 6px 0;
-  color: var(--muted-2);
+  color: var(--muted);
   font-size: 10.5px;
 }
 .team-roster-empty {
@@ -2698,7 +4314,7 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 8px;
   padding: 2px 4px;
-  color: var(--muted-2);
+  color: var(--muted);
   font-size: 11.5px;
 }
 .team-roster-empty button.sm {
@@ -2712,7 +4328,7 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 8px;
   padding-top: 2px;
-  color: var(--muted-2);
+  color: var(--muted);
   font-size: 11px;
 }
 .team-enter-link {
@@ -2725,27 +4341,133 @@ onUnmounted(() => {
 }
 
 /* ── Team Detail Workbench (Split Rail + Chat) ───────────────────── */
-.team-detail-head-left {
+.team-detail-head {
+  flex: 0 0 auto;
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 4px;
   min-width: 0;
 }
-.team-detail-title-block {
+.team-detail-head-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   min-width: 0;
+  flex: 1 1 auto;
+}
+.team-back-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 .team-detail-title-row {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
+  min-width: 0;
+}
+.team-detail-title-row h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.team-detail-title-row .pill,
+.team-count-pill {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.team-detail-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: nowrap;
+}
+.team-detail-actions button {
+  white-space: nowrap;
+}
+.objective-info-wrap {
+  position: relative;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+}
+.objective-info-btn {
+  width: 26px;
+  min-width: 26px;
+  height: 26px;
+  min-height: 26px;
+  padding: 0 !important;
+  flex: 0 0 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--fg);
+}
+.objective-info-btn svg {
+  width: 15px;
+  height: 15px;
+  flex: 0 0 auto;
+  display: block;
+}
+.objective-info-btn:hover,
+.objective-info-btn.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.objective-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 60;
+  width: min(520px, 72vw);
+  max-height: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.36);
+}
+.objective-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.objective-popover-head strong {
+  color: var(--fg-strong);
+  font-size: 12.5px;
+}
+.objective-popover-actions {
+  display: flex;
+  gap: 6px;
+}
+.objective-popover-body {
+  margin: 0;
+  overflow-y: auto;
+  color: var(--fg);
+  font-size: 12.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .team-workbench-shell {
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(250px, 300px) minmax(0, 1fr);
+  grid-template-columns: minmax(248px, 286px) minmax(0, 1fr);
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--card-bg);
@@ -2755,18 +4477,23 @@ onUnmounted(() => {
 .team-member-rail {
   min-width: 0;
   min-height: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   border-right: 1px solid var(--border);
   background: color-mix(in srgb, var(--card-bg) 94%, var(--page-bg));
 }
 .team-rail-search {
-  padding: 10px;
+  flex: 0 0 auto;
+  padding: 10px 10px 8px;
   border-bottom: 1px solid var(--border);
 }
 .team-rail-search input {
-  height: 30px;
+  width: 100%;
+  height: 32px;
+  line-height: 32px;
   padding: 0 10px;
+  box-sizing: border-box;
   font-size: 12px;
 }
 .team-group-entry {
@@ -2787,9 +4514,8 @@ onUnmounted(() => {
   background: var(--panel-hover);
 }
 .team-group-entry.active {
-  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
-  background: color-mix(in srgb, var(--accent) 9%, var(--card-bg));
-  box-shadow: inset 3px 0 0 var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
+  background: color-mix(in srgb, var(--accent) 10%, var(--card-bg));
 }
 .team-group-mark {
   width: 34px;
@@ -2848,17 +4574,21 @@ onUnmounted(() => {
 .team-member-list {
   flex: 1 1 auto;
   min-height: 0;
+  padding: 4px 0 8px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
+  gap: 1px;
 }
 .team-member-item {
   display: grid;
-  grid-template-columns: 34px minmax(0, 1fr);
+  grid-template-columns: 32px minmax(0, 1fr);
   align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border);
+  gap: 9px;
+  margin: 0 6px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1px solid transparent;
   cursor: pointer;
   transition: background 120ms ease;
 }
@@ -2866,15 +4596,15 @@ onUnmounted(() => {
   background: var(--panel-hover);
 }
 .team-member-item.active {
-  background: color-mix(in srgb, var(--accent) 9%, var(--card-bg));
-  box-shadow: inset 3px 0 0 var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
+  background: color-mix(in srgb, var(--accent) 11%, var(--card-bg));
 }
 
 .member-avatar {
   position: relative;
-  width: 34px;
-  height: 34px;
-  flex: 0 0 34px;
+  width: 32px;
+  height: 32px;
+  flex: 0 0 32px;
   display: grid;
   place-items: center;
   border-radius: 9px;
@@ -2883,12 +4613,33 @@ onUnmounted(() => {
   color: var(--fg-strong);
   font: 700 11px/1 var(--mono);
 }
+.member-avatar.tone-blue { background: color-mix(in srgb, #3b82f6 14%, var(--panel-2)); color: #60a5fa; border-color: color-mix(in srgb, #3b82f6 28%, var(--border)); }
+.member-avatar.tone-violet { background: color-mix(in srgb, #8b5cf6 14%, var(--panel-2)); color: #a78bfa; border-color: color-mix(in srgb, #8b5cf6 28%, var(--border)); }
+.member-avatar.tone-teal { background: color-mix(in srgb, #14b8a6 14%, var(--panel-2)); color: #2dd4bf; border-color: color-mix(in srgb, #14b8a6 28%, var(--border)); }
+.member-avatar.tone-amber { background: color-mix(in srgb, #f59e0b 14%, var(--panel-2)); color: #fbbf24; border-color: color-mix(in srgb, #f59e0b 28%, var(--border)); }
+.member-avatar.tone-rose { background: color-mix(in srgb, #f43f5e 14%, var(--panel-2)); color: #fb7185; border-color: color-mix(in srgb, #f43f5e 28%, var(--border)); }
+.member-avatar.tone-emerald { background: color-mix(in srgb, #10b981 14%, var(--panel-2)); color: #34d399; border-color: color-mix(in srgb, #10b981 28%, var(--border)); }
+:root[data-theme="light"] .member-avatar.tone-blue { color: #2563eb; }
+:root[data-theme="light"] .member-avatar.tone-violet { color: #7c3aed; }
+:root[data-theme="light"] .member-avatar.tone-teal { color: #0d9488; }
+:root[data-theme="light"] .member-avatar.tone-amber { color: #b45309; }
+:root[data-theme="light"] .member-avatar.tone-rose { color: #e11d48; }
+:root[data-theme="light"] .member-avatar.tone-emerald { color: #059669; }
 .member-avatar.is-running {
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
   background: var(--accent-soft);
 }
-.member-avatar.is-attention {
+.member-avatar-btn {
+  padding: 0;
+}
+.member-avatar-btn:focus-visible,
+.msg-avatar.actionable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.member-avatar.is-attention,
+.member-avatar.is-closing {
   color: var(--warn);
   border-color: color-mix(in srgb, var(--warn) 40%, var(--border));
 }
@@ -2900,21 +4651,39 @@ onUnmounted(() => {
   height: 9px;
   border-radius: 50%;
   border: 2px solid var(--card-bg);
-  background: var(--muted-2);
+  background: var(--muted);
 }
 .member-avatar-dot.running {
   background: var(--accent);
   animation: team-pulse 1.1s ease-in-out infinite;
 }
+.member-avatar-dot.closing,
 .member-avatar-dot.attention,
 .member-avatar-dot.paused {
   background: var(--warn);
+}
+.member-avatar-dot.closing {
+  animation: team-pulse 1.1s ease-in-out infinite;
 }
 .member-avatar-dot.done {
   background: var(--ok);
 }
 .member-avatar-dot.failed {
   background: var(--err);
+}
+.member-avatar-dot.closed,
+.member-avatar-dot.standby {
+  background: var(--muted-2);
+}
+.member-backend-tag {
+  flex: 0 0 auto;
+  padding: 1px 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 9.5px;
+  font-weight: 600;
 }
 .msg-avatar.actionable,
 .member-avatar {
@@ -2952,8 +4721,10 @@ onUnmounted(() => {
   border-radius: 7px;
   cursor: pointer;
 }
-.avatar-menu button:hover {
+.avatar-menu button:hover,
+.avatar-menu button:focus-visible {
   background: var(--panel-hover);
+  outline: none;
 }
 
 .member-copy {
@@ -3058,15 +4829,66 @@ onUnmounted(() => {
 .team-chat-time {
   align-self: stretch;
   text-align: center;
-  color: var(--muted-2);
+  color: var(--muted);
   font-size: 10px;
   font-variant-numeric: tabular-nums;
   line-height: 1.5;
 }
+.team-chat-search-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+}
+.team-chat-search-bar input {
+  flex: 1 1 auto;
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+.team-chat-search-count {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.export-menu-wrap {
+  position: relative;
+}
+.export-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: var(--z-dropdown);
+  min-width: 140px;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 9px;
+  background: var(--popover-bg);
+  box-shadow: var(--shadow-md);
+}
+.export-menu button {
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  text-align: left;
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.export-menu button:hover {
+  background: var(--panel-hover);
+}
 .team-jump-bottom {
   position: absolute;
   left: 50%;
-  bottom: 108px;
+  bottom: 124px;
   transform: translateX(-50%);
   z-index: 4;
   border: 1px solid var(--border-strong);
@@ -3076,7 +4898,7 @@ onUnmounted(() => {
   font-size: 12px;
   padding: 6px 12px;
   cursor: pointer;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+  box-shadow: var(--shadow-sm);
 }
 .team-jump-bottom:hover {
   border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
@@ -3127,6 +4949,8 @@ onUnmounted(() => {
   width: 30px;
   height: 30px;
   flex: 0 0 30px;
+  padding: 0;
+  border: 0;
   display: grid;
   place-items: center;
   border-radius: 9px;
@@ -3157,7 +4981,7 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
   font-size: 10px;
-  color: var(--muted-2);
+  color: var(--muted);
   text-transform: uppercase;
   letter-spacing: 0.05em;
 }
@@ -3165,6 +4989,36 @@ onUnmounted(() => {
   color: var(--accent);
   text-transform: none;
   letter-spacing: 0;
+}
+.msg-truncated-tag {
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  color: var(--warn);
+  font-size: 9.5px;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.msg-copy-btn {
+  margin-left: auto;
+  padding: 1px 6px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  text-transform: none;
+  letter-spacing: 0;
+  opacity: 0.65;
+  cursor: pointer;
+}
+.msg:hover .msg-copy-btn,
+.msg-copy-btn:focus-visible {
+  opacity: 1;
+  border-color: var(--border);
+  background: var(--panel-2);
+  color: var(--fg);
 }
 .msg-text {
   min-width: 0;
@@ -3268,7 +5122,7 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 .msg-attachment-row small {
-  color: var(--muted-2);
+  color: var(--muted);
 }
 
 .msg-tool-line {
@@ -3276,7 +5130,7 @@ onUnmounted(() => {
   max-width: 100%;
   align-items: center;
   gap: 6px;
-  color: var(--muted-2);
+  color: var(--muted);
   font-size: 10.5px;
 }
 .msg-tool-line code {
@@ -3325,11 +5179,47 @@ onUnmounted(() => {
   color: var(--accent);
   font-size: 10.5px;
 }
+.group-activity-count {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 700;
+}
 .group-activity-row time {
   margin-left: auto;
   flex: 0 0 auto;
-  color: var(--muted-2);
+  color: var(--muted);
   font-size: 10.5px;
+}
+
+.msg.is-streaming-preview .team-stream-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 10px;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.team-stream-live-dot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: team-stream-pulse 1.5s ease-in-out infinite;
+}
+.team-stream-text {
+  max-height: 220px;
+  overflow-y: auto;
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  white-space: pre-wrap;
+  font-size: 12.5px;
 }
 
 .group-typing-row {
@@ -3348,17 +5238,20 @@ onUnmounted(() => {
   padding-left: 5px;
 }
 .group-typing-avatar {
-  width: 22px;
+  min-width: 24px;
+  width: auto;
   height: 22px;
+  padding: 0 5px;
   margin-left: -5px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border: 2px solid var(--panel-2);
-  border-radius: 50%;
+  border-radius: 999px;
   background: var(--accent-2);
   color: #fff;
-  font: 700 8px/1 var(--mono);
+  font: 700 8.5px/1 var(--mono);
+  white-space: nowrap;
 }
 .group-typing-dots {
   display: inline-flex;
@@ -3374,30 +5267,116 @@ onUnmounted(() => {
 .group-typing-dots i:nth-child(2) { animation-delay: .15s; }
 .group-typing-dots i:nth-child(3) { animation-delay: .3s; }
 
+.team-chat-bottom-zone {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+}
 .team-pending-bar {
   flex: 0 0 auto;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
+  flex-direction: column;
+  gap: 8px;
   padding: 10px 16px;
   border-top: 1px solid color-mix(in srgb, var(--warn) 32%, var(--border));
   background: color-mix(in srgb, var(--warn) 10%, var(--panel-2));
 }
-.team-pending-copy {
+.team-pending-banner-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--fg-strong);
+}
+.team-pending-banner-list,
+.team-pending-tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.team-pending-banner-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--warn) 26%, var(--border));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--card-bg) 82%, transparent);
+}
+.team-pending-banner-copy {
+  flex: 1 1 160px;
   min-width: 0;
   display: flex;
   align-items: center;
   gap: 8px;
   font-size: 12px;
 }
-.team-pending-args {
+.team-pending-banner-copy code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 11px;
+}
+.team-pending-tool-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border: 1px solid color-mix(in srgb, var(--warn) 28%, var(--border));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--card-bg) 86%, transparent);
+}
+.team-pending-tool-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.team-pending-tool-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+.team-pending-tool-btns {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.team-pending-tool-btns button.is-selected {
+  box-shadow: 0 0 0 2px var(--accent-soft);
+  border-color: var(--accent);
+}
+.team-pending-args-details {
+  min-width: 0;
+}
+.team-pending-args-summary {
+  cursor: pointer;
   color: var(--muted);
   font-size: 11px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.team-pending-args-json {
+  margin: 5px 0 0;
+  padding: 8px 10px;
+  max-height: 160px;
+  overflow: auto;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-sunken);
+  color: var(--fg);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .team-composer {
@@ -3429,7 +5408,8 @@ onUnmounted(() => {
   outline: none !important;
   padding: 2px 4px;
   min-height: 38px;
-  max-height: 110px;
+  max-height: 160px;
+  overflow-y: auto;
   resize: none;
   background: transparent !important;
   box-shadow: none !important;
@@ -3466,7 +5446,7 @@ onUnmounted(() => {
 }
 .team-attachment-chip small {
   flex: 0 0 auto;
-  color: var(--muted-2);
+  color: var(--muted);
   font-size: 10.5px;
 }
 .team-attachment-chip button {
@@ -3627,7 +5607,7 @@ onUnmounted(() => {
 .team-composer-target small {
   min-width: 0;
   overflow: hidden;
-  color: var(--muted-2);
+  color: var(--muted);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -3650,41 +5630,84 @@ button.sm {
   font-size: 12px;
   text-align: center;
 }
+.team-sandbox-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 .team-sandbox-list {
   display: flex;
   flex-direction: column;
   border: 1px solid var(--border);
   border-radius: 10px;
   overflow: hidden;
+  background: var(--card-bg);
 }
 .team-sandbox-row {
-  display: grid;
-  grid-template-columns: 34px minmax(120px, 1fr) minmax(120px, auto) auto;
+  display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 12px;
+  gap: 11px;
+  padding: 10px 13px;
   border-top: 1px solid var(--border);
+  transition: background 120ms ease;
 }
 .team-sandbox-row:first-child { border-top: 0; }
+.team-sandbox-row:hover {
+  background: var(--panel-hover);
+}
+.team-sandbox-row.is-empty {
+  opacity: 0.62;
+}
+.team-sandbox-row.is-empty:hover {
+  opacity: 1;
+}
+.member-avatar.is-shared-mark {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--border));
+}
 .team-sandbox-copy {
+  flex: 1 1 auto;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
+}
+.team-sandbox-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 .team-sandbox-copy strong {
   color: var(--fg-strong);
   font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
-.team-sandbox-copy small {
+.team-sandbox-meta {
+  display: flex;
+  align-items: center;
+  gap: 4px;
   color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.team-sandbox-short-id {
+  color: var(--muted);
+  opacity: 0.78;
   font-size: 10.5px;
 }
-.team-sandbox-id {
-  overflow: hidden;
-  color: var(--muted-2);
-  font-size: 10px;
-  text-overflow: ellipsis;
+.team-sandbox-browse {
+  flex: 0 0 auto;
   white-space: nowrap;
 }
 .team-token-total {
@@ -3721,11 +5744,15 @@ button.sm {
 }
 .team-token-row {
   display: grid;
-  grid-template-columns: 34px minmax(120px, 1fr) repeat(3, minmax(70px, auto));
+  grid-template-columns: 32px minmax(110px, 1fr) repeat(3, minmax(58px, auto));
   align-items: center;
   gap: 10px;
-  padding: 9px 11px;
+  padding: 9px 12px;
   border-top: 1px solid var(--border);
+}
+.team-token-row > span:nth-child(n + 3) {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 .team-token-row:first-child { border-top: 0; }
 .team-token-copy {
@@ -3733,7 +5760,13 @@ button.sm {
   display: flex;
   flex-direction: column;
 }
-.team-token-copy strong { color: var(--fg-strong); font-size: 12px; }
+.team-token-copy strong {
+  color: var(--fg-strong);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .team-token-row b { display: block; margin-top: 2px; font-size: 11px; }
 
 /* Modal presets */
@@ -3799,7 +5832,7 @@ button.sm {
   font-size: 12px;
 }
 .model-picker-trigger small {
-  color: var(--muted-2);
+  color: var(--muted);
   font: 10px/1.3 var(--mono);
 }
 .model-picker-chevron {
@@ -4012,35 +6045,345 @@ button.sm {
   overflow: hidden;
 }
 
+/* Member Inspector & Worktree Diff Drawer */
+.team-inspector-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 6;
+  width: min(390px, 100%);
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border);
+  background: var(--card-bg);
+  box-shadow: var(--shadow-md);
+}
+.inspector-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel-2);
+}
+.inspector-head strong {
+  display: block;
+  color: var(--fg-strong);
+  font-size: 13.5px;
+}
+.inspector-head small {
+  color: var(--muted);
+  font-size: 11px;
+}
+.inspector-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px;
+}
+.inspector-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-bottom: 11px;
+  border-bottom: 1px solid var(--border);
+}
+.inspector-section:last-child {
+  border-bottom: 0;
+}
+.inspector-section h4 {
+  margin: 0;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.inspector-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.inspector-kv {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 10px;
+  font-size: 11.5px;
+  align-items: center;
+}
+.inspector-kv dt {
+  color: var(--muted);
+  white-space: nowrap;
+}
+.inspector-kv dd {
+  margin: 0;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.inspector-usage-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+.inspector-usage-grid > div {
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-sunken);
+}
+.inspector-usage-grid span {
+  display: block;
+  color: var(--muted);
+  font-size: 10px;
+}
+.inspector-usage-grid strong {
+  display: block;
+  margin-top: 2px;
+  color: var(--fg-strong);
+  font-size: 12.5px;
+}
+.inspector-sublabel {
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.inspector-text {
+  margin: 0;
+  color: var(--fg);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.inspector-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.inspector-chip {
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-sunken);
+  color: var(--fg);
+  font-size: 11px;
+}
+.inspector-error {
+  margin: 0;
+  color: var(--err);
+  font-size: 11.5px;
+}
+.inspector-muted {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+.inspector-diff-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.inspector-diff-files {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.inspector-diff-files span {
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+}
+.inspector-diff {
+  margin: 0;
+  padding: 8px;
+  max-height: 280px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-sunken);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.inspector-diff span {
+  display: block;
+  padding: 0 4px;
+  white-space: pre;
+  min-width: max-content;
+}
+.inspector-diff .diff-add {
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+}
+.inspector-diff .diff-del {
+  background: color-mix(in srgb, var(--err) 14%, transparent);
+  color: var(--err);
+}
+.inspector-diff .diff-hunk {
+  color: var(--accent);
+}
+.inspector-diff .diff-meta {
+  color: var(--muted);
+  font-weight: 600;
+}
+.inspector-events {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.inspector-events li {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-sunken);
+}
+.inspector-event-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.inspector-event-type {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+}
+.inspector-event-top time {
+  color: var(--muted);
+  font-size: 10px;
+}
+.inspector-event-msg {
+  margin: 3px 0 0;
+  color: var(--fg);
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+/* ACP Runtime Picker */
+.runtime-pick-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.runtime-pick-row {
+  width: 100%;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel-2);
+  text-align: left;
+  cursor: pointer;
+}
+.runtime-pick-row:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+}
+.runtime-pick-row.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.runtime-pick-row:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.runtime-pick-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.runtime-pick-copy strong {
+  color: var(--fg-strong);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.runtime-pick-copy small {
+  color: var(--muted);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.runtime-pick-badges {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.worktree-checkbox {
+  margin-top: 10px;
+  display: flex !important;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  color: var(--fg);
+  font-size: 12.5px;
+  font-weight: 400;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.worktree-checkbox input[type="checkbox"] {
+  width: 15px !important;
+  height: 15px;
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--accent);
+}
+.worktree-checkbox span {
+  white-space: nowrap;
+}
+.warn-hint {
+  color: var(--warn);
+}
+
 @container (max-width: 820px) {
   .team-workbench-shell {
     grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 220px) minmax(0, 1fr);
+    min-height: 0;
+    overflow: hidden;
   }
   .team-member-rail {
+    min-height: 0;
     max-height: 220px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
     border-right: 0;
     border-bottom: 1px solid var(--border);
   }
-  .team-token-total {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .team-token-total > div:nth-child(3) {
-    border-left: 0;
-  }
-  .team-token-total > div:nth-child(n + 3) {
-    border-top: 1px solid var(--border);
-  }
-  .team-sandbox-row {
-    grid-template-columns: 34px minmax(0, 1fr) auto;
-  }
-  .team-sandbox-id {
-    grid-column: 2 / -1;
-  }
-  .team-token-row {
-    grid-template-columns: 34px minmax(0, 1fr);
-  }
-  .team-token-row > span:nth-child(n + 3) {
-    grid-column: 2;
+  .team-member-rail .team-member-list {
+    min-height: 0;
+    flex: 1;
+    overflow-y: auto;
   }
 }
 
@@ -4066,5 +6409,31 @@ button.sm {
 @keyframes team-typing {
   0%, 60%, 100% { opacity: .3; transform: translateY(0); }
   30% { opacity: 1; transform: translateY(-2px); }
+}
+@keyframes team-stream-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: .35; transform: scale(.82); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .inline-live-dot,
+  .team-badge-ring,
+  .pill-live-dot,
+  .roster-dot.running,
+  .roster-dot.closing,
+  .roster-progress-bar > i,
+  .member-avatar-dot.running,
+  .member-avatar-dot.closing,
+  .team-stream-live-dot,
+  .group-typing-dots i {
+    animation: none !important;
+  }
+  .team-card,
+  .team-enter-link,
+  .team-member-item,
+  .team-input-wrap,
+  .switch-mini i {
+    transition: none !important;
+  }
 }
 </style>

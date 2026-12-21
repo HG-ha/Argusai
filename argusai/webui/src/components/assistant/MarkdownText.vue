@@ -315,8 +315,8 @@ function inlineMd(s) {
 
   const withCode = withMedia.replace(/`([^`]+)`/g, (_m, inner) => {
     const transformed = transformPaths(inner, true)
-    if (transformed !== inner) return transformed
-    return `<code>${inner}</code>`
+    if (transformed !== inner) return pushStash(transformed)
+    return pushStash(`<code>${inner}</code>`)
   })
   // Emphasis BEFORE bare autolink so `**https://github.com**` becomes
   // <strong>…</strong> first; then the URL inside is linkified cleanly.

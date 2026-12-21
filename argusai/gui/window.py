@@ -282,6 +282,76 @@ class WindowMixin:
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
+    def restart_application(self) -> dict[str, Any]:
+        """Relaunch ArgusAI cleanly after the current process exits (e.g. macOS TCC restart)."""
+        import os
+        import shlex
+        import subprocess
+        import sys
+        import threading
+
+        if not self._window:
+            return {"ok": False, "error": "no window"}
+        try:
+            from argusai.core.infra.runtime_exec import frozen_self_executable, self_relaunch_env
+
+            pid = os.getpid()
+            env = self_relaunch_env()
+            options: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "env": env,
+            }
+            if sys.platform == "darwin":
+                bundle = None
+                try:
+                    from .macos_permission_card import running_app_bundle
+
+                    bundle = running_app_bundle()
+                except Exception:
+                    bundle = None
+                if bundle is not None:
+                    launch = f"/usr/bin/open {shlex.quote(str(bundle))}"
+                else:
+                    launch = f"{shlex.quote(sys.executable)} -m argusai --gui"
+                script = (
+                    f"i=0; while kill -0 {pid} 2>/dev/null && [ $i -lt 600 ]; do "
+                    f"i=$((i+1)); sleep 0.1; done; {launch} >/dev/null 2>&1 &"
+                )
+                options["start_new_session"] = True
+                subprocess.Popen(["/bin/sh", "-c", script], **options)
+            elif sys.platform == "win32":
+                exe = frozen_self_executable()
+                ps_exe = "'" + str(exe).replace("'", "''") + "'"
+                ps_cmd = (
+                    f"for ($i=0; $i -lt 600; $i++) {{ "
+                    f"if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}; "
+                    f"Start-Sleep -Milliseconds 100 }}; "
+                    f"Start-Process -FilePath {ps_exe} -ArgumentList '--gui'"
+                )
+                options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+                subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd], **options)
+            else:
+                exe = frozen_self_executable()
+                launch = f"{shlex.quote(str(exe))} --gui"
+                script = (
+                    f"i=0; while kill -0 {pid} 2>/dev/null && [ $i -lt 600 ]; do "
+                    f"i=$((i+1)); sleep 0.1; done; {launch} >/dev/null 2>&1 &"
+                )
+                options["start_new_session"] = True
+                subprocess.Popen(["/bin/sh", "-c", script], **options)
+
+            def _quit() -> None:
+                self.quit_application()
+
+            timer = threading.Timer(0.15, _quit)
+            timer.daemon = True
+            timer.start()
+            return {"ok": True, "restarting": True}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
     def set_desktop_pet_scale(self, scale: float = 1.0) -> dict[str, Any]:
         from argusai.core.settings import normalise_pet_scale
 

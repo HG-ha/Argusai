@@ -1,21 +1,45 @@
 <script setup>
-import { computed, h, onMounted } from 'vue'
+import { computed, h, onMounted, ref } from 'vue'
 import { api } from '../api.js'
 import { t } from '../i18n.js'
 import { state } from '../state.js'
-import { useConfirm } from '../composables/useConfirm.js'
 import { useUpdates } from '../composables/useUpdates.js'
 
 const { updateState: update, progress, checkForUpdates, downloadUpdate, cancelUpdateDownload,
   installUpdate, refreshUpdateStatus, setAutoCheck } = useUpdates()
-const confirm = useConfirm()
+const stoppingProxy = ref(false)
 const busy = computed(() => ['checking', 'downloading', 'installing'].includes(update.status))
 const hasUpdate = computed(() => ['available', 'downloading', 'downloaded', 'installing'].includes(update.status))
 const canRetryDownload = computed(() => update.status === 'error' && update.install_mode !== 'source'
   && !!update.version && Number(update.total_bytes) > 0)
-const statusText = computed(() => t(`updates.status.${update.status}`, { version: update.version }))
-const errorText = computed(() => ['app_busy', 'busy', 'active_tasks'].includes(update.error_code)
-  ? t('updates.busyError') : update.error)
+const statusText = computed(() => {
+  if (update.status === 'installing' && update.install_stage) {
+    return t(`updates.installStages.${update.install_stage}`)
+  }
+  return t(`updates.status.${update.status}`, { version: update.version })
+})
+const busyReasons = computed(() => Array.isArray(update.busy_reasons) ? update.busy_reasons : [])
+const onlyProxyBusy = computed(() => busyReasons.value.length === 1 && busyReasons.value[0] === 'proxy')
+const errorText = computed(() => {
+  if (['app_busy', 'busy', 'active_tasks'].includes(update.error_code)) {
+    if (busyReasons.value.length) {
+      const items = busyReasons.value.map(reason => t(`updates.busyNames.${reason}`)).join('、')
+      return t('updates.busyDetail', { items })
+    }
+    return t('updates.busyError')
+  }
+  return update.error
+})
+const speedLabel = computed(() => {
+  const speed = Number(update.download_speed) || 0
+  if (speed <= 0) return ''
+  return `${bytes(speed)}/s`
+})
+const etaLabel = computed(() => {
+  const eta = Number(update.eta_seconds) || 0
+  if (eta <= 0 || eta > 3600) return ''
+  return t('updates.etaSeconds', { seconds: eta })
+})
 const noteBlocks = computed(() => {
   const blocks = []
   let paragraph = null
@@ -76,16 +100,21 @@ async function openRelease() {
     try { await api.openExternalUrl(url) } catch (_) {}
   }
 }
-async function confirmInstall() {
+async function runInstall() {
   if (update.status !== 'downloaded' || update.install_mode !== 'automatic') return
-  const accepted = await confirm({
-    title: t('updates.confirmTitle', { version: update.version }),
-    content: t('updates.confirmBody'),
-    positiveText: t('updates.installRestart'),
-    negativeText: t('updates.later'),
-    type: 'info',
-  })
-  if (accepted) await installUpdate()
+  await installUpdate()
+}
+async function stopProxyAndInstall() {
+  if (stoppingProxy.value) return
+  stoppingProxy.value = true
+  try {
+    await api.stopProxy()
+    await installUpdate()
+  } catch (error) {
+    update.error = error?.message || t('updates.installFailed')
+  } finally {
+    stoppingProxy.value = false
+  }
 }
 async function openFolder() {
   try {
@@ -112,12 +141,26 @@ onMounted(() => refreshUpdateStatus())
         {{ update.status === 'checking' ? t('updates.checking') : t('updates.check') }}
       </button>
     </div>
-    <p class="update-status" role="status" aria-live="polite">{{ statusText }}</p>
+    <p class="update-status" role="status" aria-live="polite">
+      <span v-if="update.status === 'downloaded'" class="update-dot ready" aria-hidden="true"></span>
+      <span v-else-if="update.status === 'available'" class="update-dot available" aria-hidden="true"></span>
+      <span v-else-if="update.status === 'downloading' || update.status === 'installing'" class="update-dot active" aria-hidden="true"></span>
+      {{ statusText }}
+    </p>
     <p v-if="hasUpdate && update.install_mode === 'source'" class="update-hint">{{ t('updates.sourceHint') }}</p>
     <p v-else-if="hasUpdate && update.install_mode === 'manual'" class="update-hint">{{ t('updates.manualHint') }}</p>
     <div v-if="update.status === 'downloading'" class="update-progress">
-      <progress :value="progress" max="100" :aria-label="t('updates.downloadProgress')"></progress>
-      <span>{{ bytes(update.downloaded_bytes) }} / {{ bytes(update.total_bytes) }} · {{ Math.floor(progress) }}%</span>
+      <div class="update-progress-track" role="progressbar" :aria-valuenow="Math.floor(progress)" aria-valuemin="0" aria-valuemax="100" :aria-label="t('updates.downloadProgress')">
+        <div class="update-progress-fill" :style="{ width: `${progress.toFixed(1)}%` }"></div>
+      </div>
+      <div class="update-progress-meta">
+        <span>{{ bytes(update.downloaded_bytes) }} / {{ bytes(update.total_bytes) }}</span>
+        <span class="update-progress-stats">
+          <template v-if="speedLabel">{{ speedLabel }} · </template>
+          <template v-if="etaLabel">{{ etaLabel }} · </template>
+          {{ Math.floor(progress) }}%
+        </span>
+      </div>
     </div>
     <p v-if="errorText" class="update-error" role="alert">{{ errorText }}</p>
     <div v-if="hasUpdate || canRetryDownload || update.release_url" class="update-actions">
@@ -126,7 +169,8 @@ onMounted(() => refreshUpdateStatus())
       </button>
       <button v-if="canRetryDownload" class="primary" type="button" @click="retryDownload">{{ t('updates.retryDownload') }}</button>
       <button v-if="update.status === 'downloading'" class="ghost" type="button" @click="cancelUpdateDownload">{{ t('updates.cancelDownload') }}</button>
-      <button v-if="update.status === 'downloaded' && update.install_mode === 'automatic'" class="primary" type="button" @click="confirmInstall">{{ t('updates.installRestart') }}</button>
+      <button v-if="update.status === 'downloaded' && update.install_mode === 'automatic' && onlyProxyBusy" class="primary" type="button" :disabled="stoppingProxy" @click="stopProxyAndInstall">{{ t('updates.stopProxyAndUpdate') }}</button>
+      <button v-else-if="update.status === 'downloaded' && update.install_mode === 'automatic'" class="primary" type="button" @click="runInstall">{{ t('updates.installRestart') }}</button>
       <button v-if="update.status === 'downloaded'" class="ghost" type="button" @click="openFolder">{{ t('updates.openFolder') }}</button>
       <button v-if="update.release_url" class="ghost" type="button" @click="openRelease">{{ t('updates.releasePage') }}</button>
     </div>
@@ -155,7 +199,12 @@ onMounted(() => refreshUpdateStatus())
 .update-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .update-heading h2 { margin: 0 0 5px; color: var(--fg-strong); font-size: 20px; }
 .update-heading p, .update-hint { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.65; }
-.update-status { margin: 16px 0 8px; font-size: 14px; color: var(--fg-strong); }
+.update-status { display: flex; align-items: center; gap: 8px; margin: 16px 0 8px; font-size: 14px; color: var(--fg-strong); }
+.update-dot { width: 8px; height: 8px; border-radius: 999px; flex-shrink: 0; }
+.update-dot.ready { background: var(--ok); }
+.update-dot.available, .update-dot.active { background: var(--accent); }
+.update-dot.active { animation: updateDotPulse 1.4s ease-in-out infinite; }
+@keyframes updateDotPulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .update-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .update-error { margin: 10px 0; color: var(--err); font-size: 13px; overflow-wrap: anywhere; }
 .update-notes { margin: 16px 0; border-top: 1px solid var(--border); padding-top: 14px; }
@@ -166,11 +215,11 @@ onMounted(() => refreshUpdateStatus())
 .update-note-body ul, .update-note-body ol { margin: 0 0 10px; padding-left: 22px; }
 .update-note-body li { padding-left: 2px; margin: 3px 0; }
 .update-note-body :deep(a) { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
-.update-progress { display: grid; gap: 6px; margin: 14px 0; }
-.update-progress progress { appearance: none; width: 100%; height: 7px; border: 0; border-radius: 5px; overflow: hidden; background: var(--panel-2); accent-color: var(--accent); }
-.update-progress progress::-webkit-progress-bar { background: var(--panel-2); }
-.update-progress progress::-webkit-progress-value { background: var(--accent); border-radius: 5px; }
-.update-progress span { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.update-progress { display: grid; gap: 7px; margin: 14px 0; }
+.update-progress-track { width: 100%; height: 6px; border-radius: 999px; overflow: hidden; background: var(--panel-2); }
+.update-progress-fill { height: 100%; border-radius: 999px; background: var(--accent); transition: width 220ms linear; }
+.update-progress-meta { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.update-progress-stats { color: var(--fg); }
 .update-preference { display: flex; align-items: center; gap: 8px; margin: 18px 0 5px; font-size: 13px; color: var(--fg); }
 .update-preference input { accent-color: var(--accent); }
 @container workbench-main (max-width: 620px) { .update-panel { padding: 18px; } .update-heading { flex-wrap: wrap; align-items: flex-start; } }

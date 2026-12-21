@@ -635,7 +635,6 @@ onUnmounted(() => {
     <header class="channel-head">
       <div>
         <h1>{{ t('channels.title') }}</h1>
-        <p>{{ t('channels.hint') }}</p>
       </div>
       <div class="channel-head-actions">
         <span class="inventory-chip">{{ connectedCount }} / {{ channels.length }} {{ t('channels.connected') }}</span>

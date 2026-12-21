@@ -1215,3 +1215,261 @@ def test_failed_send_rollback_does_not_rewind_a_concurrent_room_read(tmp_path, m
     # A rollback that still owns the exact provisional cursor remains valid.
     api._set_team_room_cursor(tid, "agent-0", 1, expected_sequence=advanced[0])
     assert api._team_meta(tid)["member_cursors"]["agent-0"] == 1
+
+
+def test_long_private_reply_over_24kb_does_not_duplicate_or_leak(tmp_path) -> None:
+    api = _TeamApi(tmp_path)
+    tid = api.create_team({"name": "Audit", "objective": "obj"})["team"]["team_id"]
+    api.add_team_member(tid, {"role": "recon", "objective": "map"})
+    secret = "PRIVATE_PREFIX_" + ("x" * 24_500) + "_UNIQUE_TAIL"
+    api.publish_team_member_output(
+        f"team-{tid}",
+        "agent-0",
+        "recon",
+        secret,
+        visibility="private",
+        turn_id="turn-long-1",
+    )
+    mgr = api._team_manager(tid)
+    mgr.agents[0]["history"] = [
+        {"role": "assistant", "content": secret, "turn_id": "turn-long-1", "timestamp": 50},
+    ]
+    chat = api.get_team_chat(tid)
+    matching = [row for row in chat["messages"] if "PRIVATE_PREFIX_" in str(row.get("content") or "")]
+    assert len(matching) == 1
+    assert matching[0]["visibility"] == "private"
+    assert matching[0]["participant_agent_ids"] == ["agent-0"]
+
+
+def test_activity_rows_inherit_private_and_group_visibility(tmp_path) -> None:
+    api = _TeamApi(tmp_path)
+    tid = api.create_team({"name": "Audit", "objective": "obj"})["team"]["team_id"]
+    api.add_team_member(tid, {"role": "recon", "objective": "map"})
+    mgr = api._team_manager(tid)
+    mgr.agents[0]["history"] = [
+        {
+            "role": "user",
+            "content": "[Private message addressed only to you. Reply.]\nsecret task",
+            "ui_hidden": True,
+            "timestamp": 1,
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "timestamp": 2,
+            "tool_calls": [{"function": {"name": "secret_probe"}}],
+        },
+        {
+            "role": "user",
+            "content": "[Team Room message. Reply only if needed.]\npublic task",
+            "ui_hidden": True,
+            "timestamp": 3,
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "timestamp": 4,
+            "tool_calls": [{"function": {"name": "public_probe"}}],
+        },
+    ]
+    chat = api.get_team_chat(tid)
+    activities = {row["tool_names"][0]: row for row in chat["messages"] if row["type"] == "activity"}
+    assert activities["secret_probe"]["visibility"] == "private"
+    assert activities["secret_probe"]["participant_agent_ids"] == ["agent-0"]
+    assert activities["public_probe"]["visibility"] == "group"
+    assert activities["public_probe"]["participant_agent_ids"] == []
+
+
+def test_members_preview_includes_pending_confirmation_and_deferred_start(tmp_path) -> None:
+    api = _TeamApi(tmp_path)
+    tid = api.create_team({"name": "Audit", "objective": "obj"})["team"]["team_id"]
+    api.add_team_member(tid, {"role": "recon", "objective": "map"})
+    mgr = api._team_manager(tid)
+    pending = {"pending_tools": [{"name": "write_probe", "pending_id": "p-1"}]}
+    mgr.agents[0]["pending_confirmation"] = pending
+    mgr.agents[0]["deferred_start"] = True
+    listed = api.list_teams()["teams"]
+    preview = listed[0]["members_preview"][0]
+    assert preview["pending_confirmation"] == pending
+    assert preview["deferred_start"] is True
+
+
+def test_send_team_message_empty_approval_mode_preserves_manual(tmp_path) -> None:
+    api = _TeamApi(tmp_path)
+    tid = api.create_team({"name": "Audit", "objective": "obj"})["team"]["team_id"]
+    api.add_team_member(tid, {"role": "recon", "objective": "map", "approval_mode": "manual"})
+    mgr = api._team_manager(tid)
+    mgr.agents[0]["approval_mode"] = "manual"
+    res = api.send_team_message(tid, "check status", ["agent-0"], options={"approval_mode": ""})
+    assert res["ok"] is True
+    assert mgr.agents[0]["approval_mode"] == "manual"
+    res2 = api.send_team_message(tid, "switch mode", ["agent-0"], options={"approval_mode": "leader_auto"})
+    assert res2["ok"] is True
+    assert mgr.agents[0]["approval_mode"] == "leader_auto"
+
+
+def test_publish_honors_reply_scope_queue_and_skips_closed_or_deleted(tmp_path) -> None:
+    api = _TeamApi(tmp_path)
+    tid = api.create_team({"name": "Audit", "objective": "obj"})["team"]["team_id"]
+    api.add_team_member(tid, {"role": "recon", "objective": "map"})
+    api.add_team_member(tid, {"role": "analyst", "objective": "verify"})
+    mgr = api._team_manager(tid)
+    api.send_team_message(tid, "secret op", ["agent-0"], visibility="private")
+    # Untagged completion pops the queued private scope instead of leaking as group.
+    api.publish_team_member_output(f"team-{tid}", "agent-0", "recon", "untagged private reply")
+    assert "inputs" not in mgr.agents[1]
+    stored = api._team_meta(tid)["messages"][-1]
+    assert stored["visibility"] == "private"
+    assert stored["participant_agent_ids"] == ["agent-0"]
+    # Closed or removed senders must be ignored completely.
+    mgr.agents[0]["status"] = "closed"
+    before_count = len(api._team_meta(tid)["messages"])
+    api.publish_team_member_output(f"team-{tid}", "agent-0", "recon", "late reply after close")
+    api.publish_team_member_output(f"team-{tid}", "deleted-agent", "ghost", "late reply after delete")
+    assert len(api._team_meta(tid)["messages"]) == before_count
+
+
+def test_team_room_loop_circuit_breaker_and_closed_recipient_skip(tmp_path) -> None:
+    api = _TeamApi(tmp_path)
+    tid = api.create_team({"name": "Audit", "objective": "obj"})["team"]["team_id"]
+    api.add_team_member(tid, {"role": "recon", "objective": "map"})
+    api.add_team_member(tid, {"role": "analyst", "objective": "verify"})
+    mgr = api._team_manager(tid)
+    # 4 hops succeed (0 -> 1 -> 2 -> 3), then hop 4 is capped.
+    senders = [("agent-0", "recon"), ("agent-1", "analyst")] * 2
+    for idx, (sender_id, role) in enumerate(senders):
+        target_role = "analyst" if sender_id == "agent-0" else "recon"
+        api.publish_team_member_output(
+            f"team-{tid}", sender_id, role, f"@{target_role} bounce {idx}", visibility="group",
+        )
+    assert len(mgr.agents[1]["inputs"]) == 2
+    assert len(mgr.agents[0]["inputs"]) == 2
+    api.publish_team_member_output(
+        f"team-{tid}", "agent-0", "recon", "@analyst bounce 4", visibility="group",
+    )
+    assert len(mgr.agents[1]["inputs"]) == 2
+    meta = api._team_meta(tid)
+    assert any(evt.get("type") == "team_loop_capped" for evt in meta.get("events", []))
+    assert any(msg.get("event") == "team_loop_capped" for msg in meta.get("messages", []))
+    # Loop notice must not re-enter unread room context.
+    assert "capped" not in api.team_member_room_context(f"team-{tid}", "agent-1")
+    # Closed/removed target is skipped without error or spurious loop event.
+    events_before = len(meta.get("events", []))
+    mgr.agents[1]["status"] = "closed"
+    api._route_team_room_message(
+        tid,
+        {"id": "manual-1", "sender_agent_id": "agent-0", "sender_role": "recon", "content": "@analyst hi", "room_hop_count": 0},
+        mgr,
+        ["agent-1", "missing-agent"],
+    )
+    assert len(mgr.agents[1]["inputs"]) == 2
+    assert len(api._team_meta(tid).get("events", [])) == events_before
+    # A new leader message resets hop count for the recipient.
+    mgr.agents[1]["status"] = "paused"
+    api.send_team_message(tid, "leader resume", ["agent-0"])
+    api.publish_team_member_output(
+        f"team-{tid}", "agent-0", "recon", "@analyst fresh turn", visibility="group",
+    )
+    assert len(mgr.agents[1]["inputs"]) == 3
+
+
+def test_add_team_member_supports_acp_backend_with_signature_filtering(tmp_path) -> None:
+    api = _TeamApi(tmp_path)
+    tid = api.create_team({"name": "Audit", "objective": "obj"})["team"]["team_id"]
+    mgr = api._team_manager(tid)
+    calls: list[dict] = []
+
+    def spawn_external(
+        *,
+        runtime_id: str,
+        role: str,
+        objective: str,
+        context: str = "",
+        expected_output: str = "",
+        permission: str = "readonly",
+        scope_ref: str = "",
+        requested_tools=(),
+    ):
+        # Intentionally omits team/start_immediately/approval_mode/allow_web_search/use_worktree
+        # to verify signature filtering prevents TypeError during parallel rollout.
+        calls.append({"runtime_id": runtime_id, "role": role, "objective": objective})
+        agent = {"agent_id": "acp-0", "role": role, "backend": "acp", "runtime_id": runtime_id, "status": "paused"}
+        mgr.agents.append(agent)
+        return {"ok": True, "agent": agent}
+
+    mgr.spawn_external = spawn_external
+    assert api.add_team_member(tid, {"role": "ext", "objective": "scan", "backend": "acp"})["ok"] is False
+    res = api.add_team_member(
+        tid,
+        {
+            "role": "ext",
+            "objective": "scan",
+            "backend": "acp",
+            "runtime_id": "codex-acp",
+            "use_worktree": True,
+        },
+    )
+    assert res["ok"] is True
+    assert calls == [{"runtime_id": "codex-acp", "role": "ext", "objective": "scan"}]
+
+    # Also verify full kwargs are forwarded when spawn_external accepts them.
+    full_calls: list[dict] = []
+
+    def spawn_external_full(**kwargs):
+        full_calls.append(kwargs)
+        agent = {"agent_id": "acp-1", "role": kwargs["role"], "backend": "acp", "status": "paused"}
+        mgr.agents.append(agent)
+        return {"ok": True, "agent": agent}
+
+    mgr.spawn_external = spawn_external_full
+    res2 = api.add_team_member(
+        tid,
+        {
+            "role": "ext2",
+            "objective": "patch",
+            "backend": "acp",
+            "runtime_id": "claude-acp",
+            "use_worktree": True,
+            "approval_mode": "manual",
+            "allow_web_search": False,
+        },
+    )
+    assert res2["ok"] is True
+    assert full_calls[0]["runtime_id"] == "claude-acp"
+    assert full_calls[0]["team"] == "Audit"
+    assert full_calls[0]["start_immediately"] is False
+    assert full_calls[0]["use_worktree"] is True
+    assert full_calls[0]["approval_mode"] == "manual"
+    assert full_calls[0]["allow_web_search"] is False
+
+
+def test_get_team_chat_incremental_and_greenlight_errors_and_warm_runtimes(tmp_path, monkeypatch) -> None:
+    api = _TeamApi(tmp_path)
+    tid = api.create_team({"name": "Audit", "objective": "obj"})["team"]["team_id"]
+    api.add_team_member(tid, {"role": "recon", "objective": "map"})
+    mgr = api._team_manager(tid)
+    mgr.agents[0]["history"] = [
+        {"role": "assistant", "content": "m1", "timestamp": 10},
+        {"role": "assistant", "content": "m2", "timestamp": 20},
+        {"role": "assistant", "content": "m3", "timestamp": 30},
+    ]
+    assert [r["content"] for r in api.get_team_chat(tid, since_ts=15)["messages"]] == ["m2", "m3"]
+    assert [r["content"] for r in api.get_team_chat(tid, limit=1)["messages"]] == ["m3"]
+
+    monkeypatch.setattr(mgr, "set_greenlight", lambda _aid, _en: {"ok": False, "error": "busy"})
+    gl = api.set_team_greenlight(tid, True)
+    assert gl["ok"] is True
+    assert gl["applied"] == []
+    assert gl["errors"] == [{"agent_id": "agent-0", "error": "busy"}]
+
+    warm = api.list_acp_warm_runtimes()
+    assert warm["ok"] is True
+    assert warm["available"] is True
+    assert isinstance(warm["runtimes"], list)
+
+    api.add_team_member(tid, {"role": "verify", "objective": "check"})
+    halted: list[str] = []
+    monkeypatch.setattr(mgr, "halt", lambda aid: (halted.append(aid) or {"ok": True, "stopped": True}))
+    single_stop = api.stop_team_members(tid, ["agent-0"])
+    assert single_stop["ok"] is True
+    assert halted == ["agent-0"]

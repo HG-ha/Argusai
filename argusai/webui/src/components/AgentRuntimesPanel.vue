@@ -188,7 +188,6 @@ onMounted(loadRuntimes)
     <header class="integration-head">
       <div>
         <h1>{{ t('localAgents.title') }}</h1>
-        <p>{{ t('localAgents.hint') }}</p>
       </div>
       <div class="integration-head-actions">
         <span class="inventory-chip">{{ availableCount }} / {{ runtimes.length }} {{ t('localAgents.available') }}</span>
@@ -249,7 +248,7 @@ onMounted(loadRuntimes)
             </span>
             <div>
               <h2>{{ selected.name }}</h2>
-              <p>{{ selected.notes || t('localAgents.noNotes') }}</p>
+              <p v-if="selected.notes">{{ selected.notes }}</p>
             </div>
           </div>
           <div class="detail-actions">
@@ -265,7 +264,7 @@ onMounted(loadRuntimes)
         <div class="route-line" aria-label="Agent connection route">
           <span class="route-node">{{ t('localAgents.argusClient') }}</span>
           <span class="route-arrow">→</span>
-          <span class="route-node accent">ACP</span>
+          <span class="route-node accent">{{ selected.backend === 'native' ? 'Native' : 'ACP' }}</span>
           <span class="route-arrow">→</span>
           <span class="route-node">{{ selected.command || t('localAgents.inProcess') }}</span>
         </div>
@@ -274,7 +273,6 @@ onMounted(loadRuntimes)
           <div class="detail-section-head">
             <div>
               <h3>{{ t('localAgents.connection') }}</h3>
-              <p>{{ t('localAgents.connectionHint') }}</p>
             </div>
             <button
               v-if="selected.backend !== 'native'"
@@ -299,7 +297,6 @@ onMounted(loadRuntimes)
           <div class="detail-section-head">
             <div>
               <h3>{{ t('localAgents.capabilities') }}</h3>
-              <p>{{ t('localAgents.capabilitiesHint') }}</p>
             </div>
           </div>
           <div class="capability-grid">

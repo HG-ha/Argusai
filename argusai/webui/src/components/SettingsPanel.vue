@@ -2962,7 +2962,12 @@ function formatEndpointLatency(latencyMs) {
 }
 
 const settingsSearch = ref('')
-const activeSettingsSection = ref(['updates', 'macos_permissions', 'network'].includes(route.params.section) ? route.params.section : 'ai')
+const activeSettingsSection = ref(
+  ['updates', 'network'].includes(route.params.section)
+    || (route.params.section === 'macos_permissions' && state.platform === 'darwin')
+    ? route.params.section
+    : 'ai',
+)
 const settingsContentEl = ref(null)
 
 function parseProxyBypassList(text) {
@@ -3254,7 +3259,6 @@ watch(() => route.params.section, (section) => {
     <header class="settings-control-head">
       <div class="settings-control-title">
         <h1>{{ t('settings.title') }}</h1>
-        <p>{{ t('settings.subtitle') }}</p>
       </div>
       <div class="settings-search-wrap">
         <label class="sr-only" for="settings-control-search">{{ t('settings.control.searchLabel') }}</label>

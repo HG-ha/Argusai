@@ -14,7 +14,9 @@ const emit = defineEmits(['close', 'select', 'refresh'])
 
 const search = ref('')
 const searchInput = ref(null)
+const pickerRoot = ref(null)
 const collapsed = ref(new Set())
+const activeIndex = ref(0)
 
 const groups = computed(() => {
   const rows = []
@@ -47,6 +49,48 @@ const visibleGroups = computed(() => groups.value
   }))
   .filter(group => group.models.length))
 
+const flatOptions = computed(() => {
+  const rows = [{ value: '', key: '__default__', label: t('team.modelDefault') }]
+  for (const group of visibleGroups.value) {
+    if (isCollapsed(group.key)) continue
+    for (const model of group.models) {
+      const value = String(model.value || '')
+      rows.push({ value, key: value, label: model.label || model.model || value })
+    }
+  }
+  return rows
+})
+
+function optionIndexFor(value) {
+  const target = String(value || '')
+  return flatOptions.value.findIndex(item => item.value === target)
+}
+
+function activeOptionId() {
+  const opt = flatOptions.value[activeIndex.value]
+  return opt ? `team-model-opt-${activeIndex.value}` : undefined
+}
+
+async function scrollActiveIntoView() {
+  await nextTick()
+  const el = pickerRoot.value?.querySelector?.(`[data-opt-index="${activeIndex.value}"]`)
+  el?.scrollIntoView?.({ block: 'nearest' })
+}
+
+function resetActiveIndex({ preferFirstMatch = false } = {}) {
+  const options = flatOptions.value
+  if (!options.length) {
+    activeIndex.value = -1
+    return
+  }
+  if (preferFirstMatch && query.value && options.length > 1) {
+    activeIndex.value = 1
+    return
+  }
+  const currentIdx = options.findIndex(item => item.value === String(props.current || ''))
+  activeIndex.value = currentIdx >= 0 ? currentIdx : 0
+}
+
 function resetCollapse() {
   const next = new Set()
   if (groups.value.length > 2) {
@@ -66,6 +110,9 @@ function toggle(key) {
   if (next.has(key)) next.delete(key)
   else next.add(key)
   collapsed.value = next
+  if (activeIndex.value >= flatOptions.value.length) {
+    activeIndex.value = Math.max(0, flatOptions.value.length - 1)
+  }
 }
 
 function pick(value) {
@@ -73,24 +120,73 @@ function pick(value) {
   emit('close')
 }
 
+async function clearSearch() {
+  search.value = ''
+  await nextTick()
+  searchInput.value?.focus?.()
+}
+
+function moveActive(delta) {
+  const len = flatOptions.value.length
+  if (!len) return
+  if (activeIndex.value < 0 || activeIndex.value >= len) {
+    activeIndex.value = delta > 0 ? 0 : len - 1
+  } else {
+    activeIndex.value = (activeIndex.value + delta + len) % len
+  }
+  scrollActiveIntoView()
+}
+
 function onPickerKeydown(event) {
   if (isImeKeydown(event)) return
   if (event.key === 'Escape' && search.value) {
     event.preventDefault()
     event.stopPropagation()
-    search.value = ''
-    searchInput.value?.focus?.()
+    clearSearch()
+    return
+  }
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    moveActive(1)
+    return
+  }
+  if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    moveActive(-1)
+    return
+  }
+  if (event.key === 'Enter') {
+    const tag = event.target?.tagName
+    if (tag === 'BUTTON') return
+    const opt = flatOptions.value[activeIndex.value]
+    if (!opt || props.loading) return
+    event.preventDefault()
+    pick(opt.value)
   }
 }
 
 function onSearchKeydown(event) {
   if (isImeKeydown(event)) return
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    // Handled by capture handler on picker root
+    return
+  }
   if (event.key !== 'Enter') return
+  const opt = flatOptions.value[activeIndex.value]
+  if (opt && !props.loading) {
+    event.preventDefault()
+    pick(opt.value)
+    return
+  }
   const first = visibleGroups.value[0]?.models?.[0]
-  if (!first) return
+  if (!first || props.loading) return
   event.preventDefault()
   pick(String(first.value || ''))
 }
+
+watch(query, () => {
+  resetActiveIndex({ preferFirstMatch: true })
+})
 
 watch(
   () => props.open,
@@ -98,8 +194,10 @@ watch(
     if (!open) return
     search.value = ''
     resetCollapse()
+    resetActiveIndex()
     await nextTick()
     searchInput.value?.focus?.()
+    scrollActiveIntoView()
   },
 )
 </script>
@@ -113,7 +211,7 @@ watch(
     :close-on-esc="!search"
     @close="emit('close')"
   >
-    <div class="team-model-picker" @keydown.capture="onPickerKeydown">
+    <div ref="pickerRoot" class="team-model-picker" @keydown.capture="onPickerKeydown">
       <label v-if="models.length" class="team-model-search">
         <svg viewBox="0 0 16 16" aria-hidden="true">
           <circle cx="7" cy="7" r="4.2"/>
@@ -123,17 +221,32 @@ watch(
           ref="searchInput"
           v-model="search"
           type="search"
+          role="combobox"
+          aria-expanded="true"
+          :aria-activedescendant="activeOptionId()"
+          aria-controls="team-model-listbox"
           autocomplete="off"
           spellcheck="false"
           :placeholder="t('assistant.acpModelSearchPlaceholder')"
           @keydown="onSearchKeydown"
         />
-        <button v-if="search" type="button" class="search-clear" :aria-label="t('assistant.acpModelSearchClear')" @click="search = ''">×</button>
+        <button v-if="search" type="button" class="search-clear" :aria-label="t('assistant.acpModelSearchClear')" @click="clearSearch">×</button>
       </label>
 
       <p class="model-hint">{{ t('team.memberModelPickerHint') }}</p>
 
-      <button type="button" class="default-model" :class="{ active: !current }" @click="pick('')">
+      <div id="team-model-listbox" class="model-listbox" role="listbox" :aria-label="t('assistant.acpModelTitle')">
+      <button
+        id="team-model-opt-0"
+        data-opt-index="0"
+        type="button"
+        role="option"
+        :aria-selected="activeIndex === 0"
+        class="default-model"
+        :class="{ active: !current, 'is-highlighted': activeIndex === 0 }"
+        @mouseenter="activeIndex = 0"
+        @click="pick('')"
+      >
         <strong>{{ t('team.modelDefault') }}</strong>
         <span v-if="!current" class="current-label">{{ t('assistant.acpModelCurrent') }}</span>
       </button>
@@ -155,9 +268,17 @@ watch(
           <ul v-show="!isCollapsed(group.key)" class="model-list">
             <li v-for="model in group.models" :key="model.value">
               <button
+                :id="optionIndexFor(model.value) >= 0 ? `team-model-opt-${optionIndexFor(model.value)}` : undefined"
+                :data-opt-index="optionIndexFor(model.value)"
                 type="button"
-                :class="{ active: String(model.value || '') === current }"
+                role="option"
+                :aria-selected="optionIndexFor(model.value) === activeIndex"
+                :class="{
+                  active: String(model.value || '') === current,
+                  'is-highlighted': optionIndexFor(model.value) === activeIndex && activeIndex >= 0,
+                }"
                 :disabled="loading"
+                @mouseenter="optionIndexFor(model.value) >= 0 && (activeIndex = optionIndexFor(model.value))"
                 @click="pick(String(model.value || ''))"
               >
                 <strong>{{ model.label || model.model || model.value }}</strong>
@@ -172,6 +293,7 @@ watch(
       <p v-else class="model-empty">
         {{ query ? t('assistant.acpModelNoMatch') : t('assistant.modelNoneNative') }}
       </p>
+      </div>
     </div>
     <template #footer>
       <button type="button" class="ghost" :disabled="loading" @click="emit('refresh')">
@@ -199,7 +321,9 @@ watch(
   border: 1px solid var(--border); border-radius: 9px; background: var(--card-bg); text-align: left;
 }
 .default-model strong { min-width: 0; flex: 1; color: var(--fg-strong); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.model-listbox { display: flex; flex-direction: column; gap: 10px; }
 .default-model.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.default-model.is-highlighted { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: var(--accent-soft); }
 .model-groups { display: flex; max-height: min(420px, calc(100dvh - var(--titlebar-h, 0px) - 310px)); flex-direction: column; gap: 8px; overflow-y: auto; }
 .model-group { border: 1px solid var(--border); border-radius: 10px; background: var(--bg-sunken); }
 .model-group.current { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
@@ -224,6 +348,7 @@ watch(
 }
 .model-list button:hover:not(:disabled) { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
 .model-list button.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.model-list button.is-highlighted { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: var(--accent-soft); }
 .model-list strong { min-width: 0; flex: 1; font-size: 12px; overflow-wrap: anywhere; }
 .model-empty { padding: 22px 12px; color: var(--muted); font-size: 12px; text-align: center; }
 </style>

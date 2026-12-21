@@ -951,9 +951,10 @@ onUnmounted(() => {
   padding: 0 30px 0 8px;
   border-radius: 7px;
   border: 1px solid var(--border);
-  background: var(--panel-2);
+  background-color: var(--panel-2);
   color: var(--fg-strong);
   font-size: 11.5px;
+  text-overflow: ellipsis;
 }
 .tm-close {
   display: inline-flex;

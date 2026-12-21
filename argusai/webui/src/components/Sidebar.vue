@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { route, navigate } from '../router.js'
 import { t, i18n } from '../i18n.js'
 import { formatShortcut, state } from '../state.js'
@@ -26,9 +26,17 @@ const isTeam = computed(() => activeName.value === 'team')
 // Aggregate team status for the animated nav indicator (real backend state).
 const teamStatus = ref('')
 const teamActiveCount = ref(0)
+let teamStatusSeq = 0
+let teamStatusDirtyWhileHidden = false
 async function loadTeamStatus() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    teamStatusDirtyWhileHidden = true
+    return
+  }
+  const seq = ++teamStatusSeq
   try {
     const res = await api.call('list_teams')
+    if (seq !== teamStatusSeq) return
     const teams = (res && res.teams) || []
     let active = 0
     let attn = 0
@@ -41,12 +49,25 @@ async function loadTeamStatus() {
     else if (active > 0) teamStatus.value = 'running'
     else teamStatus.value = ''
   } catch (_) {
+    if (seq !== teamStatusSeq) return
     teamStatus.value = ''
     teamActiveCount.value = 0
   }
 }
+function onVisibilityChange() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'visible' && teamStatusDirtyWhileHidden) {
+    teamStatusDirtyWhileHidden = false
+    loadTeamStatus()
+  }
+}
 useLiveChannel('teams', () => { loadTeamStatus() }, { debounceMs: 300 })
-onMounted(loadTeamStatus)
+onMounted(() => {
+  loadTeamStatus()
+  document.addEventListener('visibilitychange', onVisibilityChange)
+})
+onUnmounted(() => {
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+})
 const isMcp = computed(() => activeName.value === 'mcp')
 const isLocalAgents = computed(() => activeName.value === 'local_agents')
 const isChannels = computed(() => activeName.value === 'channels')

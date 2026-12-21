@@ -463,7 +463,10 @@ const gridStyle = computed(() => ({
             <button type="button" class="primary" :disabled="busy.start" @click="wb.start()">{{ t('proxy.start') }}</button>
           </li>
         </ol>
-        <button type="button" class="ghost proxy-guide-more" @click="emit('open-settings')">{{ t('proxy.guideMoreSettings') }}</button>
+        <button type="button" class="ghost proxy-guide-more" @click="emit('open-settings')">
+          <span>{{ t('proxy.guideMoreSettings') }}</span>
+          <span class="proxy-guide-more-arrow" aria-hidden="true">→</span>
+        </button>
       </div>
 
       <div v-else-if="!hasHistory" class="proxy-waiting">
@@ -968,7 +971,28 @@ const gridStyle = computed(() => ({
   color: var(--ok);
   font-size: 12px;
 }
-.proxy-guide-more { margin-top: 12px; font-size: 12px; }
+.proxy-guide-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: auto;
+  margin: 12px 0 0 -10px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+}
+.proxy-guide-more:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent-2, var(--accent));
+}
+.proxy-guide-more-arrow {
+  transition: transform 0.14s ease;
+}
+.proxy-guide-more:hover:not(:disabled) .proxy-guide-more-arrow {
+  transform: translateX(2px);
+}
 .proxy-check {
   display: flex;
   align-items: center;

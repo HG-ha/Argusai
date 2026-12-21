@@ -179,6 +179,80 @@ def _persist_session_row_cache(sessions_dir: Path, row_cache: dict[str, dict[str
         pass
 
 
+def _read_child_agents_from_disk(
+    sessions_dir: Path,
+    session_id: str,
+    *,
+    include_closed: bool = False,
+) -> list[dict[str, Any]]:
+    """Read persisted child-Agent projections without loading the parent session."""
+    try:
+        agents_root = (sessions_dir / "_agents").resolve()
+        agents_dir = (agents_root / session_id).resolve()
+        if agents_dir.parent != agents_root or not agents_dir.is_dir():
+            return []
+    except OSError:
+        return []
+    from argusai.core.assistant.agent_threads import AgentThreadManager
+
+    rows: list[dict[str, Any]] = []
+    for path in agents_dir.glob("*.json"):
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                continue
+            raw.setdefault("agent_id", path.stem)
+            if not include_closed and str(raw.get("status") or "") == "closed":
+                continue
+            rows.append(AgentThreadManager._projection(raw, include_detail=False))
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+    rows.sort(key=lambda item: float(item.get("updated_at") or 0), reverse=True)
+    return rows
+
+
+def _count_child_agents(
+    sessions_dir: Path,
+    session_id: str,
+    runtime: Any = None,
+) -> tuple[int, int]:
+    """Return ``(running_agent_count, pending_agent_count)`` cheaply."""
+    active_states = {"queued", "running", "closing"}
+    agents: list[dict[str, Any]] = []
+    manager = getattr(runtime, "_agent_thread_manager", None) if runtime is not None else None
+    if manager is not None:
+        try:
+            listed = manager.list(include_closed=False)
+            if isinstance(listed, dict) and isinstance(listed.get("agents"), list):
+                agents = [item for item in listed["agents"] if isinstance(item, dict)]
+        except Exception:
+            agents = []
+    else:
+        try:
+            agents_root = (sessions_dir / "_agents").resolve()
+            agents_dir = (agents_root / session_id).resolve()
+            if agents_dir.parent != agents_root or not agents_dir.is_dir():
+                return 0, 0
+        except OSError:
+            return 0, 0
+        for path in agents_dir.glob("*.json"):
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and str(raw.get("status") or "") != "closed":
+                    agents.append(raw)
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+    running_count = 0
+    pending_count = 0
+    for item in agents:
+        if str(item.get("status") or "") in active_states:
+            running_count += 1
+        pending = item.get("pending_confirmation")
+        if isinstance(pending, dict) and (pending.get("pending_tools") or pending.get("pending_tool")):
+            pending_count += 1
+    return running_count, pending_count
+
+
 def _serialize_session_json(data: dict[str, Any]) -> str:
     history = data.get("history")
     if isinstance(history, list) and len(history) >= _COMPACT_JSON_HISTORY_THRESHOLD:
@@ -417,11 +491,21 @@ class AssistantSessionsMixin:
         """List durable child-Agent threads owned by one assistant session."""
         try:
             safe_id = self._validate_session_id(session_id)
-            from argusai.core.assistant.agent_threads import get_agent_thread_manager
+            live = self._assistant_sessions.get(safe_id)
+            if live is not None:
+                from argusai.core.assistant.agent_threads import get_agent_thread_manager
 
-            return get_agent_thread_manager(self._ensure_session(safe_id)).list(
-                include_closed=bool(include_closed),
-            )
+                return get_agent_thread_manager(live).list(
+                    include_closed=bool(include_closed),
+                )
+            return {
+                "ok": True,
+                "agents": _read_child_agents_from_disk(
+                    self._sessions_dir,
+                    safe_id,
+                    include_closed=bool(include_closed),
+                ),
+            }
         except (OSError, ValueError) as exc:
             return {"ok": False, "error": str(exc), "agents": []}
 
@@ -494,7 +578,7 @@ class AssistantSessionsMixin:
 
             return get_agent_thread_manager(self._ensure_session(safe_id)).send_input(
                 str(agent_id or ""),
-                str(message or "继续"),
+                str(message or "Continue"),
                 resume=True,
             )
         except (OSError, ValueError) as exc:
@@ -739,10 +823,17 @@ class AssistantSessionsMixin:
                         )
                     except Exception:
                         pass
+                running_agent_count, pending_agent_count = _count_child_agents(
+                    sessions_dir,
+                    session_id,
+                    runtime,
+                )
                 sessions.append({
                     **base_row,
                     "is_running": bool(is_running),
                     "pending_count": pending_count,
+                    "running_agent_count": running_agent_count,
+                    "pending_agent_count": pending_agent_count,
                     "has_sandbox": (sessions_dir / f"{session_id}.sandbox").is_dir(),
                 })
 

@@ -7,18 +7,54 @@ function readAutoCheck() {
   try { return localStorage.getItem(AUTO_CHECK_KEY) !== 'false' } catch (_) { return true }
 }
 
-// One shared state and one poller for Settings and the application notice.
+// One shared state and one poller for Settings and the floating update card.
 export const updateState = reactive({
   status: 'idle', current_version: '', version: '', notes: '', release_url: '',
   platform: '', downloaded_bytes: 0, total_bytes: 0, error: '', error_code: '',
+  install_stage: '', busy_reasons: [], just_updated: null,
+  download_speed: 0, eta_seconds: 0,
   install_mode: 'source', autoCheck: readAutoCheck(), dismissedVersion: '',
 })
 let monitorActive = false
 let startupTimer = null
 let pollTimer = null
 let pendingAction = null
+let lastSampleBytes = 0
+let lastSampleAt = 0
 const AUTO_CHECK_INTERVAL = 6 * 60 * 60 * 1000
 let autoCheckTimer = null
+
+function resetSpeedSample() {
+  lastSampleBytes = 0
+  lastSampleAt = 0
+  updateState.download_speed = 0
+  updateState.eta_seconds = 0
+}
+
+function updateSpeedSample(downloaded, total) {
+  const now = Date.now()
+  if (downloaded <= 0 || downloaded < lastSampleBytes) {
+    lastSampleBytes = downloaded
+    lastSampleAt = now
+    return
+  }
+  if (lastSampleAt > 0 && now - lastSampleAt >= 200) {
+    const dt = (now - lastSampleAt) / 1000
+    const instant = Math.max(0, (downloaded - lastSampleBytes) / dt)
+    updateState.download_speed = updateState.download_speed > 0
+      ? updateState.download_speed * 0.65 + instant * 0.35
+      : instant
+    const remaining = Math.max(0, total - downloaded)
+    updateState.eta_seconds = updateState.download_speed > 0
+      ? Math.ceil(remaining / updateState.download_speed)
+      : 0
+    lastSampleBytes = downloaded
+    lastSampleAt = now
+  } else if (lastSampleAt === 0) {
+    lastSampleBytes = downloaded
+    lastSampleAt = now
+  }
+}
 
 function scheduleAutoCheck() {
   if (autoCheckTimer) window.clearTimeout(autoCheckTimer)
@@ -39,7 +75,21 @@ function scheduleAutoCheck() {
 }
 
 function mergeStatus(result) {
-  if (result && typeof result === 'object') Object.assign(updateState, result)
+  if (result && typeof result === 'object') {
+    const nextStatus = result.status ?? updateState.status
+    const nextDownloaded = Number(result.downloaded_bytes ?? updateState.downloaded_bytes) || 0
+    const nextTotal = Number(result.total_bytes ?? updateState.total_bytes) || 0
+    Object.assign(updateState, result)
+    if (!Array.isArray(result.busy_reasons)) updateState.busy_reasons = []
+    if (nextStatus === 'downloading') {
+      updateSpeedSample(nextDownloaded, nextTotal)
+    } else {
+      resetSpeedSample()
+    }
+    if (nextStatus !== 'installing' && !result.install_stage) {
+      updateState.install_stage = ''
+    }
+  }
   schedulePoll()
   return result
 }
@@ -48,16 +98,18 @@ function schedulePoll() {
   if (pollTimer) window.clearTimeout(pollTimer)
   pollTimer = null
   if (!monitorActive || !['checking', 'downloading', 'installing'].includes(updateState.status)) return
+  const delay = updateState.status === 'installing' ? 250 : updateState.status === 'downloading' ? 400 : 700
   pollTimer = window.setTimeout(() => {
     pollTimer = null
     refreshUpdateStatus().catch(() => {})
-  }, 700)
+  }, delay)
 }
 
 async function runAction(action, fallbackKey) {
   if (pendingAction) return pendingAction
   updateState.error = ''
   updateState.error_code = ''
+  updateState.busy_reasons = []
   pendingAction = (async () => {
     try { return mergeStatus(await action()) } catch (error) {
       updateState.error = error?.message || t(fallbackKey)
@@ -92,13 +144,45 @@ export function checkForUpdates(force = true) {
   return runAction(() => api.checkForUpdates(force), 'updates.checkFailed')
 }
 export function downloadUpdate() {
+  resetSpeedSample()
+  updateState.dismissedVersion = ''
   return runAction(() => api.downloadUpdate(), 'updates.downloadFailed')
 }
 export function cancelUpdateDownload() {
+  resetSpeedSample()
   return runAction(() => api.cancelUpdateDownload(), 'updates.cancelFailed')
 }
 export function installUpdate() {
-  return runAction(() => api.installUpdate(), 'updates.installFailed')
+  // Show immediate feedback while the backend verifies, mounts, and stages the bundle.
+  if (pendingAction) return pendingAction
+  const previousStatus = updateState.status
+  updateState.error = ''
+  updateState.error_code = ''
+  updateState.busy_reasons = []
+  updateState.status = 'installing'
+  updateState.install_stage = 'verifying'
+  schedulePoll()
+  pendingAction = (async () => {
+    try {
+      const result = await api.installUpdate()
+      if (result && result.ok === false && result.status !== 'installing') {
+        updateState.install_stage = ''
+      }
+      return mergeStatus(result)
+    } catch (error) {
+      updateState.status = previousStatus === 'downloaded' ? 'downloaded' : 'error'
+      updateState.install_stage = ''
+      updateState.error = error?.message || t('updates.installFailed')
+      return { error: updateState.error }
+    } finally {
+      pendingAction = null
+      schedulePoll()
+    }
+  })()
+  return pendingAction
+}
+export function acknowledgeUpdatedNotice() {
+  updateState.just_updated = null
 }
 export function setAutoCheck(enabled) {
   updateState.autoCheck = !!enabled
@@ -140,10 +224,11 @@ export function useUpdates() {
     return total > 0 ? Math.min(100, Math.max(0, (Number(updateState.downloaded_bytes) || 0) / total * 100)) : 0
   })
   const noticeVisible = computed(() =>
-    ['available', 'downloaded'].includes(updateState.status)
+    ['available', 'downloading', 'downloaded'].includes(updateState.status)
       && updateState.install_mode !== 'source'
-      && updateState.version && updateState.dismissedVersion !== updateState.version,
+      && updateState.version
+      && (updateState.status === 'downloading' || updateState.dismissedVersion !== updateState.version),
   )
   return { updateState, progress, noticeVisible, checkForUpdates, downloadUpdate, cancelUpdateDownload,
-    installUpdate, refreshUpdateStatus, setAutoCheck, dismissUpdateNotice }
+    installUpdate, refreshUpdateStatus, acknowledgeUpdatedNotice, setAutoCheck, dismissUpdateNotice }
 }

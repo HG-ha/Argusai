@@ -278,6 +278,12 @@ class AssistantRunMixin:
                     manager.cancel_active()
                 except Exception as exc:
                     debug_log(f"assistant_cancel_children_failed session_id={session_id} error={exc}")
+            bg_jobs = getattr(session, "_background_jobs", None)
+            if bg_jobs is not None:
+                try:
+                    bg_jobs.shutdown()
+                except Exception as exc:
+                    debug_log(f"assistant_cancel_bg_jobs_failed session_id={session_id} error={exc}")
         with self._assistant_run_lock:
             native_turn = getattr(self, "_active_assistant_async_turns", {}).get(session_id)
         if native_turn:

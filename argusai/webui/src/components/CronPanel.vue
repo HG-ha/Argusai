@@ -664,16 +664,11 @@ onUnmounted(() => {
     <div class="page-head">
       <div>
         <h1>{{ t('cron.title') }}</h1>
-        <p>{{ t('cron.hint') }}</p>
       </div>
       <div class="row-gap-sm">
         <button type="button" class="ghost" :disabled="loading" @click="reload(false)">{{ t('settings.cronRefresh') }}</button>
         <button type="button" class="primary" @click="openNewForm">{{ t('cron.newJob') }}</button>
       </div>
-    </div>
-
-    <div class="cron-advice">
-      <span>{{ t('cron.runtimeAdvice') }}</span>
     </div>
 
     <ListToolbar v-model="cronQuery" :placeholder="t('common.search')">
@@ -1041,17 +1036,6 @@ onUnmounted(() => {
 
 <style scoped>
 .cron-page { width: 100%; max-width: none; }
-.cron-advice {
-  margin: -6px 0 10px;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  box-shadow: none;
-  color: var(--muted-2);
-  font-size: 11.5px;
-  line-height: 1.45;
-}
 .cron-job-list { gap: 6px; }
 .cron-job-card { align-items: center; padding: 10px 12px; border-radius: 9px; }
 .cron-job-main { min-width: 0; display: flex; flex-direction: column; gap: 3px; }

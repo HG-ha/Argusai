@@ -10,6 +10,8 @@ const ROUTES = [
   { name: "proxy", re: /^#\/proxy\/?$/ },
   { name: "browser", re: /^#\/browser\/?$/ },
   { name: "team", re: /^#\/team\/?$/ },
+  { name: "team", re: /^#\/team\/([^/]+)\/([^/]+)\/?$/, params: ["teamId", "memberId"] },
+  { name: "team", re: /^#\/team\/([^/]+)\/?$/, params: ["teamId"] },
   { name: "mcp", re: /^#\/mcp\/?$/ },
   { name: "local_agents", re: /^#\/local-agents\/?$/ },
   { name: "channels", re: /^#\/channels\/?$/ },

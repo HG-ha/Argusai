@@ -4,7 +4,7 @@ import { NSelect } from 'naive-ui'
 import { navigate } from '../router.js'
 import { api } from '../api.js'
 import { ASSISTANT_DOCKED_KEY, ASSISTANT_DOCK_WIDTH_KEY, showToast, state } from '../state.js'
-import { t } from '../i18n.js'
+import { i18n, t } from '../i18n.js'
 import { isImeKeydown } from '../ime.js'
 import { useConfirm } from '../composables/useConfirm.js'
 import { useAssistantTabs } from '../composables/useAssistantTabs.js'
@@ -353,11 +353,23 @@ const agentDetails = reactive({})
 const agentDecisionBusy = reactive({})
 const focusedAgentId = ref('')
 const selectedAgentIds = ref([])
+const agentIncludeClosed = ref(false)
+const agentStatusFilter = ref('all')
+const agentSearchQuery = ref('')
+const agentDetailLoading = ref(false)
+const agentDetailError = ref('')
+const agentShowAllEvents = ref(false)
+const agentHistoryExpanded = ref(false)
+const agentSteeringDraft = ref('')
+const agentSteeringBusy = ref(false)
+const agentListSeqBySession = new Map()
+let agentDetailReqSeq = 0
+const AGENT_TERMINAL_STATES = new Set(['completed', 'failed', 'closed'])
 const agentPendingCount = computed(() => (
   agentThreads.value.reduce((total, agent) => total + agentPendingRequestCount(agent), 0)
 ))
-const removableAgentCount = computed(() => (
-  agentThreads.value.filter(agent => !agentIsActive(agent)).length
+const finishedAgentCount = computed(() => (
+  agentThreads.value.filter(agentCanBulkClear).length
 ))
 const activeAgentThreads = computed(() => agentThreads.value.filter(agentIsActive))
 // The docked live strip only exists to surface *current* activity — threads
@@ -388,10 +400,134 @@ watch(agentPendingCount, (count, prev) => {
 watch(liveAgentThreads, (list) => {
   if (!list.length) subagentStreamExpanded.value = false
 })
+watch([subagentStreamOpen, () => liveAgentThreads.value.length], () => {
+  if (autoFollowScroll.value) scrollBottom({ force: true })
+}, { flush: 'post' })
+watch(focusedAgentId, () => {
+  agentSteeringDraft.value = ''
+  agentShowAllEvents.value = false
+  agentHistoryExpanded.value = false
+  agentDetailError.value = ''
+})
 const focusedAgentDetail = computed(() => {
   const id = focusedAgentId.value
   if (!id) return null
   return agentDetails[id] || agentThreads.value.find(agent => agent.agent_id === id) || null
+})
+watch([agentPanelOpen, () => focusedAgentDetail.value?.status], ([open]) => {
+  if (open && focusedAgentDetail.value && agentIsActive(focusedAgentDetail.value)) {
+    startElapsedTicker()
+  } else if (!hasAnyActiveStatusMessage()) {
+    stopElapsedTicker()
+  }
+})
+const agentStatusFilterCounts = computed(() => {
+  const counts = { all: 0, active: 0, waiting: 0, paused: 0, completed: 0, failed: 0, closed: 0 }
+  for (const agent of agentThreads.value) {
+    counts.all += 1
+    const kind = agentRowStatusKind(agent)
+    if (kind in counts) counts[kind] += 1
+  }
+  return counts
+})
+const agentStatusFilterOptions = computed(() => [
+  { key: 'all', label: tt('assistant.agentFilterAll', '全部', 'All') },
+  { key: 'active', label: tt('assistant.agentFilterActive', '运行中', 'Active') },
+  { key: 'waiting', label: tt('assistant.agentFilterWaiting', '待确认', 'Waiting') },
+  { key: 'paused', label: t('assistant.agentStatusPaused') },
+  { key: 'completed', label: t('assistant.agentStatusCompleted') },
+  { key: 'failed', label: t('assistant.agentStatusFailed') },
+  { key: 'closed', label: t('assistant.agentStatusClosed') },
+])
+const filteredAgentThreads = computed(() => {
+  const filter = agentStatusFilter.value
+  const q = agentSearchQuery.value.trim().toLowerCase()
+  return agentThreads.value.filter(agent => {
+    if (filter !== 'all' && agentRowStatusKind(agent) !== filter) return false
+    if (!q) return true
+    return [
+      agent.role,
+      agent.objective,
+      agent.team,
+      agent.agent_id,
+      agent.runtime_id,
+      agent.model,
+      agent.stopped_reason,
+    ].filter(Boolean).some(val => String(val).toLowerCase().includes(q))
+  })
+})
+const focusedAgentStoppedBanner = computed(() => {
+  const detail = focusedAgentDetail.value
+  if (!detail) return null
+  const status = String(detail.status || '')
+  if (!['failed', 'paused', 'closed'].includes(status)) return null
+  const reason = String(detail.stopped_reason || '').trim()
+  const message = String(detail.status_message || '').trim()
+  if (!reason && (!message || status === 'closed')) return null
+  return {
+    tone: status === 'failed' ? 'error' : (status === 'paused' ? 'warn' : 'muted'),
+    title: reason || agentStatusLabel(status),
+    message: message && message !== reason ? message : '',
+  }
+})
+const focusedAgentLiveStream = computed(() => {
+  const detail = focusedAgentDetail.value
+  if (!detail || !agentIsActive(detail)) return null
+  const text = String(detail.streaming_text ?? '').trim()
+  const preview = String(detail.streaming_preview ?? '').trim()
+  const status = String(detail.streaming_status ?? '').trim()
+  const body = text || preview
+  if (!body && !status) return null
+  return {
+    status,
+    text: body,
+  }
+})
+const focusedAgentDurationLabel = computed(() => {
+  const detail = focusedAgentDetail.value
+  if (!detail) return ''
+  return formatAgentDuration(detail, nowMs.value)
+})
+const focusedAgentTokenSummary = computed(() => {
+  const detail = focusedAgentDetail.value
+  if (!detail) return null
+  const usage = detail.token_usage && typeof detail.token_usage === 'object' ? detail.token_usage : null
+  const cacheRate = typeof detail.cache_hit_rate === 'number' ? detail.cache_hit_rate : null
+  const inputTokens = Number(usage?.input_tokens || 0)
+  const outputTokens = Number(usage?.output_tokens || 0)
+  const reasoningTokens = Number(usage?.reasoning_tokens || 0)
+  const calls = Number(usage?.calls || 0)
+  const totalTokens = inputTokens + outputTokens
+  if (!totalTokens && !calls && cacheRate === null) return null
+  return {
+    inputTokens,
+    outputTokens,
+    reasoningTokens,
+    totalTokens,
+    calls,
+    cacheRateLabel: cacheRate !== null ? `${cacheRate.toFixed(1).replace(/\.0$/, '')}%` : '',
+  }
+})
+const focusedAgentAllEvents = computed(() => {
+  const events = focusedAgentDetail.value?.events
+  return Array.isArray(events) ? events : []
+})
+const focusedAgentVisibleEvents = computed(() => {
+  const events = focusedAgentAllEvents.value
+  const slice = agentShowAllEvents.value ? events : events.slice(-8)
+  return [...slice].reverse()
+})
+const focusedAgentHistory = computed(() => {
+  const history = focusedAgentDetail.value?.history
+  return Array.isArray(history) ? history : []
+})
+const focusedAgentArtifacts = computed(() => {
+  const list = focusedAgentDetail.value?.artifacts
+  return Array.isArray(list) ? list.filter(Boolean) : []
+})
+const focusedAgentFindings = computed(() => {
+  const list = focusedAgentDetail.value?.findings
+  return Array.isArray(list) ? list.filter(Boolean) : []
 })
 const selectedAgentThreads = computed(() => {
   const selected = new Set(selectedAgentIds.value)
@@ -431,10 +567,35 @@ const desktopControlRemainingLabel = computed(() => {
 const MACOS_PERMISSION_HINT_KEY = 'argusai.macos.desktop-permission-hint.dismissed.v1'
 const macosPermissionHintDismissed = ref(readMacosPermissionHintDismissed())
 const showMacosPermissionPanel = ref(false)
+const macosPermTriggerEl = ref(null)
+const macosPermMissingCore = ref(0)
 const macosDesktopPermissions = computed(() => state.platform === 'darwin'
   ? (desktopControl.value?.macos_permissions?.permissions || []).filter(Boolean)
   : [])
 const macosDesktopPermMissing = computed(() => macosDesktopPermissions.value.filter(p => !p.granted))
+const hasMacosDesktopPermGap = computed(() =>
+  macosPermMissingCore.value > 0 || macosDesktopPermMissing.value.length > 0,
+)
+async function refreshMacosPermBadge() {
+  if (state.platform !== 'darwin') return
+  try {
+    const result = await api.getMacosPermissions()
+    if (!result?.ok) return
+    const core = (result.permissions || []).filter(p =>
+      ['accessibility', 'screen_capture', 'listen_event'].includes(p.id),
+    )
+    macosPermMissingCore.value = core.filter(p => p.status !== 'granted').length
+  } catch (_) { /* best-effort indicator */ }
+}
+function onMacosPermStatusChange(summary) {
+  if (summary && typeof summary.missingCore === 'number') {
+    macosPermMissingCore.value = summary.missingCore
+  }
+}
+function openAllMacosPermissions() {
+  showMacosPermissionPanel.value = false
+  navigate('settings/macos_permissions')
+}
 const showMacosPermissionHint = computed(() => {
   if (!macosDesktopPermMissing.value.length || macosPermissionHintDismissed.value || showMacosPermissionPanel.value) return false
   // Restored history and background permission polling are not new requests.
@@ -467,9 +628,10 @@ function dismissMacosPermissionHint() {
 }
 
 function openMacosPermissionPanel() {
+  const next = !showMacosPermissionPanel.value
   dismissTransientPopovers()
   dismissMacosPermissionHint()
-  showMacosPermissionPanel.value = true
+  showMacosPermissionPanel.value = next
 }
 
 const engagementActive = computed(() => Boolean(engagement.value?.active))
@@ -666,6 +828,11 @@ async function refreshRunJobs(tab = activeTab.value) {
   }
 }
 
+function tt(key, zhFallback, enFallback, vars) {
+  const fb = String(i18n.locale || '').startsWith('zh') ? zhFallback : enFallback
+  return t(key, vars, fb)
+}
+
 function agentStatusLabel(status) {
   return {
     queued: t('assistant.agentStatusQueued'),
@@ -689,8 +856,16 @@ function agentIsActive(agent) {
   return ['queued', 'running', 'closing'].includes(agent?.status)
 }
 
+function agentIsTerminal(agent) {
+  return AGENT_TERMINAL_STATES.has(agent?.status)
+}
+
 function agentCanDelete(agent) {
   return Boolean(agent?.agent_id) && !agentIsActive(agent)
+}
+
+function agentCanBulkClear(agent) {
+  return Boolean(agent?.agent_id) && agentIsTerminal(agent)
 }
 
 function agentPendingTools(agent) {
@@ -711,25 +886,194 @@ function agentPendingRequestCount(agent) {
   return Math.max(tools.length, blocks.length)
 }
 
-function agentAllowsSessionApproval(agent) {
-  const blocks = agentPendingBlocks(agent)
-  return Boolean(blocks.length) && blocks.every(block =>
-    Array.isArray(block?.actions) && block.actions.some(action => action?.value === 'allow_session'),
-  )
+function agentRowStatusKind(agent) {
+  if (agentPendingRequestCount(agent) > 0) return 'waiting'
+  if (agentIsActive(agent)) return 'active'
+  const status = String(agent?.status || '')
+  if (status === 'paused' || status === 'completed' || status === 'failed' || status === 'closed') return status
+  return 'unknown'
 }
 
-function agentToolArgs(tool) {
+function agentRowStatusLabel(agent) {
+  if (agentPendingRequestCount(agent) > 0) return t('subAgentGroup.statusWaiting')
+  return agentStatusLabel(agent?.status)
+}
+
+function agentRowStatusDotClass(agent) {
+  if (agentPendingRequestCount(agent) > 0) return 'is-waiting'
+  return `is-${agent?.status || 'unknown'}`
+}
+
+function mergeAgentSnapshot(prev, next) {
+  if (!next || typeof next !== 'object') return prev || null
+  if (!prev || typeof prev !== 'object') return next
+  return { ...prev, ...next }
+}
+
+function applyAgentThreadPatch(tab, next) {
+  const id = String(next?.agent_id || '')
+  if (!id || !tab) return
+  const list = Array.isArray(tab.agentThreads) ? [...tab.agentThreads] : []
+  const index = list.findIndex(item => item?.agent_id === id)
+  if (index >= 0) list[index] = { ...list[index], ...next }
+  else list.unshift(next)
+  tab.agentThreads = list
+  if (activeTabId.value === tab.sessionId && agentDetails[id]) {
+    agentDetails[id] = mergeAgentSnapshot(agentDetails[id], next)
+  }
+}
+
+function normalizeAgentEpochMs(value) {
+  if (value == null || value === '') return 0
+  const numeric = Number(value)
+  if (Number.isFinite(numeric) && numeric > 0) {
+    return numeric < 1e12 ? numeric * 1000 : numeric
+  }
+  const parsed = Date.parse(String(value))
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
+}
+
+function formatAgentEventTime(value) {
+  const ms = normalizeAgentEpochMs(value)
+  if (!ms) return ''
   try {
-    return JSON.stringify(tool?.arguments || {})
+    return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
   } catch (_) {
-    return '{}'
+    return ''
+  }
+}
+
+function formatAgentDuration(agent, now = Date.now()) {
+  const startMs = normalizeAgentEpochMs(agent?.started_at || agent?.created_at)
+  if (!startMs) return ''
+  const endMs = agentIsTerminal(agent)
+    ? normalizeAgentEpochMs(agent?.completed_at || agent?.updated_at) || now
+    : (agentIsActive(agent) ? now : (normalizeAgentEpochMs(agent?.updated_at || agent?.completed_at) || now))
+  const sec = Math.max(0, Math.floor((endMs - startMs) / 1000))
+  if (sec < 60) return `${sec}s`
+  const mins = Math.floor(sec / 60)
+  const remSec = sec % 60
+  if (mins < 60) return remSec ? `${mins}m ${remSec}s` : `${mins}m`
+  const hours = Math.floor(mins / 60)
+  const remMins = mins % 60
+  return remMins ? `${hours}h ${remMins}m` : `${hours}h`
+}
+
+function formatAgentEventDetail(event) {
+  if (!event || typeof event !== 'object') return t('assistant.unknown')
+  const payload = event.payload && typeof event.payload === 'object' ? event.payload : null
+  if (event.type === 'status_changed' && payload) {
+    const transition = [payload.from, payload.to].filter(Boolean).join(' -> ')
+    return [transition, payload.message].filter(Boolean).join(' · ') || t('assistant.unknown')
+  }
+  if (payload?.message) return String(payload.message)
+  if (event.status) return String(event.status)
+  if (event.message) return String(event.message)
+  if (payload && Object.keys(payload).length) {
+    try { return JSON.stringify(payload) } catch (_) { /* ignore */ }
+  }
+  return formatAgentEventTime(event.timestamp) || t('assistant.unknown')
+}
+
+function formatAgentTokenCount(value) {
+  const n = Number(value || 0)
+  if (!Number.isFinite(n) || n <= 0) return '0'
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}K`
+  return Math.round(n).toLocaleString()
+}
+
+function formatAgentArtifactLabel(item) {
+  if (typeof item === 'string') return item
+  if (item && typeof item === 'object') return String(item.path || item.name || item.title || item.id || JSON.stringify(item))
+  return String(item || '')
+}
+
+function formatAgentFindingLabel(item) {
+  if (typeof item === 'string') return { severity: '', title: item, detail: '' }
+  if (item && typeof item === 'object') {
+    return {
+      severity: String(item.severity || item.level || '').trim(),
+      title: String(item.title || item.name || item.summary || item.message || JSON.stringify(item)),
+      detail: String(item.evidence || item.location || item.url || '').trim(),
+    }
+  }
+  return { severity: '', title: String(item || ''), detail: '' }
+}
+
+function formatHistoryMessageText(message) {
+  if (!message || typeof message !== 'object') return ''
+  const raw = message.content ?? message.text ?? ''
+  if (typeof raw === 'string' && raw.trim()) return raw.trim()
+  if (Array.isArray(raw)) {
+    const joined = raw.map(part => (typeof part === 'string' ? part : (part?.text || ''))).filter(Boolean).join('\n').trim()
+    if (joined) return joined
+  }
+  if (Array.isArray(message.blocks) && message.blocks.length) {
+    return message.blocks
+      .map(block => block?.text || block?.summary || block?.question || block?.name || block?.type || '')
+      .filter(Boolean)
+      .join(' · ')
+  }
+  return ''
+}
+
+function removeDeletedAgentsLocally(tab, sid, deletedIds) {
+  if (!deletedIds.length || activeTabId.value !== sid || tab.sessionId !== sid) return
+  const deletedSet = new Set(deletedIds)
+  for (const id of deletedIds) {
+    delete agentDetails[id]
+    if (focusedAgentId.value === id) focusedAgentId.value = ''
+  }
+  selectedAgentIds.value = selectedAgentIds.value.filter(id => !deletedSet.has(id))
+}
+
+async function fetchAgentDetail(id, sid = activeTab.value?.sessionId, { silent = false } = {}) {
+  if (!id || !sid) return null
+  const seq = ++agentDetailReqSeq
+  if (!silent) {
+    agentDetailLoading.value = true
+    agentDetailError.value = ''
+  }
+  try {
+    const result = await api.getAssistantAgent(sid, id)
+    if (seq !== agentDetailReqSeq || activeTabId.value !== sid) return null
+    if (!result?.ok || !result.agent) {
+      const msg = result?.error || tt('assistant.loadAgentDetailFailed', '加载子 Agent 详情失败', 'Failed to load sub-agent details')
+      if (!silent) {
+        agentDetailError.value = msg
+        showToast(msg, 'error')
+      }
+      return null
+    }
+    agentDetails[id] = result.agent
+    if (focusedAgentId.value === id) agentDetailError.value = ''
+    return result.agent
+  } catch (e) {
+    if (seq === agentDetailReqSeq && activeTabId.value === sid && !silent) {
+      const msg = String(e?.message || e)
+      agentDetailError.value = msg
+      showToast(msg, 'error')
+    }
+    return null
+  } finally {
+    if (seq === agentDetailReqSeq && !silent) agentDetailLoading.value = false
   }
 }
 
 async function confirmAgentTools(agent, verdict) {
+  const tab = activeTab.value
+  const sid = tab?.sessionId || ''
   const id = String(agent?.agent_id || '')
+  if (!tab || !sid || !id || agentDecisionBusy[id]) return
   const tools = agentPendingTools(agent)
-  if (!id || !tools.length || agentDecisionBusy[id]) return
+  if (!tools.length) {
+    showToast(
+      tt('assistant.agentConfirmationUnavailable', '当前没有可确认的工具请求（可能已处理或过期）。', 'No confirmable tool request is pending (it may have already been handled or expired).'),
+      'warn',
+    )
+    return
+  }
   const binding = {
     pending_id: String(tools[0]?.pending_id || ''),
     version: Number(tools[0]?.version || 0),
@@ -764,53 +1108,208 @@ async function confirmAgentTools(agent, verdict) {
   // Optimistic clear: native confirm used to keep pending_confirmation until
   // the resume turn finished, so the Authorize buttons lingered for seconds.
   const previousPending = agent.pending_confirmation
-  const tab = activeTab.value
-  const applyAgent = (next) => {
-    if (!next || !tab) return
-    const list = Array.isArray(tab.agentThreads) ? [...tab.agentThreads] : []
-    const index = list.findIndex(item => item?.agent_id === id)
-    if (index >= 0) list[index] = { ...list[index], ...next }
-    else list.unshift(next)
-    tab.agentThreads = list
-  }
-  applyAgent({
+  applyAgentThreadPatch(tab, {
     ...agent,
     pending_confirmation: null,
     status: verdict === 'deny' ? 'paused' : 'queued',
   })
   try {
-    const result = await api.confirmAssistantAgentAction(sessionId.value, id, confirmation)
+    const result = await api.confirmAssistantAgentAction(sid, id, confirmation)
     if (!result?.ok) throw new Error(result?.error || t('assistant.agentConfirmationFailed'))
-    await refreshAgentThreads()
+    if (activeTabId.value === sid && result.agent) {
+      applyAgentThreadPatch(tab, result.agent)
+    }
+    await refreshAgentThreads(tab)
+    if (activeTabId.value === sid && (focusedAgentId.value === id || agentDetails[id])) {
+      await fetchAgentDetail(id, sid, { silent: true })
+    }
   } catch (e) {
-    applyAgent({ ...agent, pending_confirmation: previousPending })
+    if (activeTabId.value === sid) {
+      applyAgentThreadPatch(tab, { ...agent, pending_confirmation: previousPending })
+    }
     showToast(String(e?.message || e), 'error')
   } finally {
-    agentDecisionBusy[id] = false
+    if (activeTabId.value === sid) agentDecisionBusy[id] = false
   }
 }
 
-async function refreshAgentThreads(tab = activeTab.value) {
-  if (!tab?.sessionId) return []
+async function refreshAgentThreads(tab = activeTab.value, options = {}) {
+  const sid = tab?.sessionId || ''
+  if (!sid) return []
+  const seq = (agentListSeqBySession.get(sid) || 0) + 1
+  agentListSeqBySession.set(sid, seq)
+  const includeClosed = typeof options.includeClosed === 'boolean'
+    ? options.includeClosed
+    : (tab === activeTab.value && agentPanelOpen.value && agentIncludeClosed.value)
   try {
-    const result = await api.listAssistantAgents(tab.sessionId, false)
+    const result = await api.listAssistantAgents(sid, includeClosed)
+    if (agentListSeqBySession.get(sid) !== seq || tab.sessionId !== sid) return []
     if (!result?.ok) return []
-    tab.agentThreads = Array.isArray(result.agents) ? result.agents : []
-    const known = new Set(tab.agentThreads.map(agent => agent.agent_id))
-    selectedAgentIds.value = selectedAgentIds.value.filter(id => known.has(id))
-    return tab.agentThreads
+    const agents = Array.isArray(result.agents) ? result.agents : []
+    tab.agentThreads = agents
+    if (tab === activeTab.value && activeTabId.value === sid) {
+      const known = new Set(agents.map(agent => agent.agent_id))
+      selectedAgentIds.value = selectedAgentIds.value.filter(id => known.has(id))
+      for (const agent of agents) {
+        const id = String(agent?.agent_id || '')
+        if (id && agentDetails[id]) {
+          agentDetails[id] = mergeAgentSnapshot(agentDetails[id], agent)
+        }
+      }
+    }
+    return agents
   } catch (_) {
     return []
   }
 }
 
-// Live push: refresh the sub-agent dock the instant a child Agent changes
-// state, instead of waiting for the 2s/8s fallback poll above. Scoped to the
-// active session so a background session's churn doesn't reload this view.
-useLiveChannel('assistant_agents', () => {
+function toggleAgentIncludeClosed(next) {
+  agentIncludeClosed.value = Boolean(next)
   const tab = activeTab.value
-  if (tab?.sessionId) refreshAgentThreads(tab)
-}, { sessionId: () => activeTab.value?.sessionId, debounceMs: 150 })
+  if (tab?.sessionId) refreshAgentThreads(tab, { includeClosed: agentIncludeClosed.value })
+}
+
+// Live push: merge streaming fields immediately in-place so throttled token
+// updates never spam RPCs; only refresh the list/detail immediately on
+// non-stream status changes, or throttle detail refreshes at >= 400ms.
+const AGENT_LIST_DEBOUNCE_MS = 150
+const AGENT_DETAIL_STREAM_THROTTLE_MS = 450
+const AGENT_STREAM_PATCH_KEYS = [
+  'streaming_text',
+  'streaming_preview',
+  'streaming_status',
+  'streaming_updated_at',
+  'status',
+  'status_message',
+]
+let agentListRefreshTimer = null
+let agentListRefreshSid = ''
+let agentDetailRefreshTimer = null
+let agentDetailRefreshSid = ''
+let agentDetailRefreshId = ''
+let agentDetailRefreshDue = 0
+
+function scheduleAgentListRefresh(sid, delayMs = AGENT_LIST_DEBOUNCE_MS) {
+  if (!sid) return
+  if (agentListRefreshTimer && agentListRefreshSid === sid && delayMs >= AGENT_DETAIL_STREAM_THROTTLE_MS) {
+    return
+  }
+  if (agentListRefreshTimer) clearTimeout(agentListRefreshTimer)
+  agentListRefreshSid = sid
+  agentListRefreshTimer = setTimeout(() => {
+    const targetSid = agentListRefreshSid
+    agentListRefreshTimer = null
+    agentListRefreshSid = ''
+    if (activeTab.value?.sessionId === targetSid) {
+      refreshAgentThreads(activeTab.value)
+    }
+  }, delayMs)
+}
+
+function scheduleAgentDetailRefresh(sid, id, { immediate = false } = {}) {
+  if (!sid || !id) return
+  if (immediate) {
+    if (agentDetailRefreshTimer) {
+      clearTimeout(agentDetailRefreshTimer)
+      agentDetailRefreshTimer = null
+      agentDetailRefreshSid = ''
+      agentDetailRefreshId = ''
+      agentDetailRefreshDue = 0
+    }
+    fetchAgentDetail(id, sid, { silent: true })
+    return
+  }
+  const now = Date.now()
+  if (agentDetailRefreshTimer && agentDetailRefreshSid === sid && agentDetailRefreshId === id && agentDetailRefreshDue > now) {
+    return
+  }
+  if (agentDetailRefreshTimer) clearTimeout(agentDetailRefreshTimer)
+  agentDetailRefreshSid = sid
+  agentDetailRefreshId = id
+  agentDetailRefreshDue = now + AGENT_DETAIL_STREAM_THROTTLE_MS
+  agentDetailRefreshTimer = setTimeout(() => {
+    const targetSid = agentDetailRefreshSid
+    const targetId = agentDetailRefreshId
+    agentDetailRefreshTimer = null
+    agentDetailRefreshSid = ''
+    agentDetailRefreshId = ''
+    agentDetailRefreshDue = 0
+    if (activeTab.value?.sessionId === targetSid && focusedAgentId.value === targetId) {
+      fetchAgentDetail(targetId, targetSid, { silent: true })
+    }
+  }, AGENT_DETAIL_STREAM_THROTTLE_MS)
+}
+
+function patchAgentStreamInPlace(tab, id, payload) {
+  if (!tab || !id || !payload || typeof payload !== 'object') {
+    return { matchedList: false, statusChanged: false }
+  }
+  const patch = { agent_id: id }
+  let hasField = false
+  for (const key of AGENT_STREAM_PATCH_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(payload, key) && payload[key] !== undefined) {
+      patch[key] = payload[key]
+      hasField = true
+    }
+  }
+  if (!hasField) return { matchedList: false, statusChanged: false }
+  const list = Array.isArray(tab.agentThreads) ? tab.agentThreads : []
+  const index = list.findIndex(item => item?.agent_id === id)
+  const prevRow = index >= 0 ? list[index] : null
+  const statusChanged = Boolean(
+    patch.status && prevRow && String(prevRow.status || '') !== String(patch.status || ''),
+  )
+  if (index >= 0) {
+    const nextList = [...list]
+    nextList[index] = { ...prevRow, ...patch }
+    tab.agentThreads = nextList
+  }
+  if (activeTabId.value === tab.sessionId && agentDetails[id]) {
+    agentDetails[id] = mergeAgentSnapshot(agentDetails[id], patch)
+  }
+  return { matchedList: index >= 0, statusChanged }
+}
+
+useLiveChannel('assistant_agents', (payload) => {
+  const tab = activeTab.value
+  const sid = tab?.sessionId || ''
+  if (!sid) return
+  const id = payload?.agent_id ? String(payload.agent_id) : ''
+  const hasStreamFields = Boolean(
+    payload
+    && typeof payload === 'object'
+    && (
+      Object.prototype.hasOwnProperty.call(payload, 'streaming_text')
+      || Object.prototype.hasOwnProperty.call(payload, 'streaming_preview')
+      || Object.prototype.hasOwnProperty.call(payload, 'streaming_status')
+      || Object.prototype.hasOwnProperty.call(payload, 'streaming_updated_at')
+    ),
+  )
+  const isStreamOnly = Boolean(
+    payload?.event === 'streaming'
+    || payload?.kind === 'streaming'
+    || payload?.stream_only === true
+    || payload?.streaming === true
+    || hasStreamFields,
+  )
+  const { matchedList, statusChanged } = hasStreamFields
+    ? patchAgentStreamInPlace(tab, id, payload)
+    : {
+        matchedList: Boolean(id && (tab.agentThreads || []).some(item => item?.agent_id === id)),
+        statusChanged: false,
+      }
+
+  const needsFullRefresh = !isStreamOnly || statusChanged || (Boolean(id) && !matchedList)
+  if (needsFullRefresh) {
+    scheduleAgentListRefresh(sid, AGENT_LIST_DEBOUNCE_MS)
+  } else if (!hasStreamFields) {
+    scheduleAgentListRefresh(sid, AGENT_DETAIL_STREAM_THROTTLE_MS)
+  }
+
+  if (id && id === focusedAgentId.value && (needsFullRefresh || agentPanelOpen.value)) {
+    scheduleAgentDetailRefresh(sid, id, { immediate: needsFullRefresh })
+  }
+}, { sessionId: () => activeTab.value?.sessionId, debounceMs: 0 })
 
 const agentCenterEl = ref(null)
 let agentCenterPrevFocus = null
@@ -847,12 +1346,32 @@ function onAgentCenterKeydown(event) {
   trapDialogTab(event, agentCenterEl.value)
 }
 
+function onAgentListKeydown(event) {
+  const list = filteredAgentThreads.value
+  if (!list.length) return
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+  event.preventDefault()
+  const buttons = [...(event.currentTarget?.querySelectorAll?.('.assistant-agent-center-row-main') || [])]
+  const currentIdx = Math.max(0, buttons.indexOf(document.activeElement))
+  let nextIdx = currentIdx
+  if (event.key === 'ArrowDown') nextIdx = Math.min(list.length - 1, currentIdx + 1)
+  else if (event.key === 'ArrowUp') nextIdx = Math.max(0, currentIdx - 1)
+  else if (event.key === 'Home') nextIdx = 0
+  else if (event.key === 'End') nextIdx = list.length - 1
+  const nextAgent = list[nextIdx]
+  buttons[nextIdx]?.focus?.()
+  if (nextAgent) void openAgentContext(nextAgent)
+}
+
 function closeAgentCenter(restoreFocus = true) {
   const prev = agentCenterPrevFocus
   agentCenterPrevFocus = null
   agentPanelOpen.value = false
   focusedAgentId.value = ''
   selectedAgentIds.value = []
+  agentDetailLoading.value = false
+  agentDetailError.value = ''
+  agentSteeringDraft.value = ''
   if (restoreFocus !== false && prev?.isConnected) {
     nextTick(() => prev.focus?.())
   }
@@ -899,29 +1418,25 @@ async function openAgentCenter(agent = null) {
   if (!agentPanelOpen.value) agentCenterPrevFocus = document.activeElement
   agentPanelOpen.value = true
   dismissTransientPopovers()
-  nextTick(() => (agentCenterEl.value?.querySelector?.('[autofocus]') || agentCenterEl.value)?.focus?.())
+  nextTick(() => agentCenterEl.value?.focus?.())
+  const tab = activeTab.value
+  if (tab?.sessionId && agentIncludeClosed.value) {
+    void refreshAgentThreads(tab, { includeClosed: true })
+  }
   if (agent) await openAgentContext(agent)
 }
 
 async function openAgentContext(agent) {
+  const tab = activeTab.value
+  const sid = tab?.sessionId || ''
   const id = String(agent?.agent_id || '')
-  if (!id) return
-  if (!agentPanelOpen.value) {
-    agentCenterPrevFocus = document.activeElement
-    nextTick(() => (agentCenterEl.value?.querySelector?.('[autofocus]') || agentCenterEl.value)?.focus?.())
-  }
+  if (!sid || !id) return
+  const wasClosed = !agentPanelOpen.value
+  if (wasClosed) agentCenterPrevFocus = document.activeElement
   agentPanelOpen.value = true
   focusedAgentId.value = id
-  try {
-    const result = await api.getAssistantAgent(sessionId.value, id)
-    if (result?.ok && result.agent) agentDetails[id] = result.agent
-  } catch (e) {
-    showToast(String(e?.message || e), 'error')
-  }
-}
-
-function previewAgentFromActivity(agent) {
-  openAgentContext(agent)
+  if (wasClosed) nextTick(() => agentCenterEl.value?.focus?.())
+  await fetchAgentDetail(id, sid, { silent: false })
 }
 
 function toggleAgentSelection(agent) {
@@ -933,12 +1448,14 @@ function toggleAgentSelection(agent) {
 }
 
 function selectFinishedAgents() {
-  selectedAgentIds.value = agentThreads.value.filter(agentCanDelete).map(agent => agent.agent_id)
+  selectedAgentIds.value = agentThreads.value.filter(agentCanBulkClear).map(agent => agent.agent_id)
 }
 
 async function stopSelectedAgents() {
+  const tab = activeTab.value
+  const sid = tab?.sessionId || ''
   const targets = selectedActiveAgents.value.filter(agent => agent.status !== 'closing')
-  if (!targets.length) return
+  if (!tab || !sid || !targets.length) return
   const ok = await confirmDialog({
     title: t('assistant.stopSelectedAgentsTitle'),
     content: t('assistant.stopSelectedAgentsContent', { count: targets.length }),
@@ -946,97 +1463,255 @@ async function stopSelectedAgents() {
     negativeText: t('assistant.cancel'),
   })
   if (!ok) return
-  await Promise.all(targets.map(agent => api.closeAssistantAgent(sessionId.value, agent.agent_id)))
-  await refreshAgentThreads()
-}
-
-async function deleteSelectedAgents() {
-  const targets = selectedDeletableAgents.value
-  if (!targets.length) return
-  const ok = await confirmDialog({
-    title: t('assistant.deleteSelectedAgentsTitle'),
-    content: t('assistant.deleteSelectedAgentsContent', { count: targets.length }),
-    positiveText: t('assistant.delete'),
-    negativeText: t('assistant.cancel'),
-  })
-  if (!ok) return
-  const results = await Promise.all(
-    targets.map(agent => api.deleteAssistantAgent(sessionId.value, agent.agent_id)),
-  )
-  selectedAgentIds.value = []
-  await refreshAgentThreads()
-  const failed = results.filter(result => !result?.ok)
-  if (failed.length) showToast(t('assistant.agentsDeleteFailed', { count: failed.length }), 'error')
-}
-
-async function closeAgentThread(agent) {
-  const id = String(agent?.agent_id || '')
-  if (!id) return
   try {
-    const result = await api.closeAssistantAgent(sessionId.value, id)
-    if (!result?.ok) throw new Error(result?.error || t('assistant.stopAgentFailed'))
-    await refreshAgentThreads()
+    const settled = await Promise.allSettled(
+      targets.map(agent => api.closeAssistantAgent(sid, agent.agent_id)),
+    )
+    let failedCount = 0
+    settled.forEach((entry, idx) => {
+      if (entry.status !== 'fulfilled' || !entry.value?.ok) {
+        failedCount += 1
+      } else if (activeTabId.value === sid && entry.value.agent) {
+        applyAgentThreadPatch(tab, entry.value.agent)
+      } else if (activeTabId.value === sid && targets[idx]?.agent_id) {
+        applyAgentThreadPatch(tab, { agent_id: targets[idx].agent_id, status: 'closing' })
+      }
+    })
+    await refreshAgentThreads(tab)
+    if (activeTabId.value === sid && focusedAgentId.value && targets.some(t => t.agent_id === focusedAgentId.value)) {
+      await fetchAgentDetail(focusedAgentId.value, sid, { silent: true })
+    }
+    if (failedCount) {
+      showToast(
+        tt('assistant.agentsStopFailed', '{count} 个子 Agent 未能停止', 'Failed to stop {count} sub-agent(s)', { count: failedCount }),
+        'error',
+      )
+    }
   } catch (e) {
     showToast(String(e?.message || e), 'error')
   }
 }
 
-async function deleteAgentThread(agent, ask = true) {
+async function deleteSelectedAgents() {
+  const tab = activeTab.value
+  const sid = tab?.sessionId || ''
+  const targets = selectedDeletableAgents.value
+  if (!tab || !sid || !targets.length) return
+  const hasPaused = targets.some(agent => agent?.status === 'paused')
+  const ok = await confirmDialog({
+    title: t('assistant.deleteSelectedAgentsTitle'),
+    content: hasPaused
+      ? tt(
+          'assistant.deleteSelectedAgentsIncludePausedContent',
+          '将永久删除 {count} 个子 Agent 线程（含已暂停线程）、历史和运行快照。',
+          'Permanently delete {count} sub-agent thread(s) (including paused threads), history, and runtime snapshots.',
+          { count: targets.length },
+        )
+      : t('assistant.deleteSelectedAgentsContent', { count: targets.length }),
+    positiveText: t('assistant.delete'),
+    negativeText: t('assistant.cancel'),
+  })
+  if (!ok) return
+  try {
+    const settled = await Promise.allSettled(
+      targets.map(agent => api.deleteAssistantAgent(sid, agent.agent_id)),
+    )
+    const deletedIds = []
+    let failedCount = 0
+    settled.forEach((entry, idx) => {
+      if (entry.status === 'fulfilled' && entry.value?.ok) {
+        deletedIds.push(String(targets[idx].agent_id))
+      } else {
+        failedCount += 1
+      }
+    })
+    removeDeletedAgentsLocally(tab, sid, deletedIds)
+    await refreshAgentThreads(tab)
+    if (failedCount) showToast(t('assistant.agentsDeleteFailed', { count: failedCount }), 'error')
+  } catch (e) {
+    showToast(String(e?.message || e), 'error')
+  }
+}
+
+async function closeAgentThread(agent) {
+  const tab = activeTab.value
+  const sid = tab?.sessionId || ''
   const id = String(agent?.agent_id || '')
-  if (!id || !agentCanDelete(agent)) return
+  if (!tab || !sid || !id || agentDecisionBusy[id]) return
+  agentDecisionBusy[id] = true
+  try {
+    const result = await api.closeAssistantAgent(sid, id)
+    if (!result?.ok) throw new Error(result?.error || t('assistant.stopAgentFailed'))
+    if (activeTabId.value === sid && result.agent) {
+      applyAgentThreadPatch(tab, result.agent)
+    }
+    await refreshAgentThreads(tab)
+    if (activeTabId.value === sid && (focusedAgentId.value === id || agentDetails[id])) {
+      await fetchAgentDetail(id, sid, { silent: true })
+    }
+  } catch (e) {
+    showToast(String(e?.message || e), 'error')
+  } finally {
+    if (activeTabId.value === sid) agentDecisionBusy[id] = false
+  }
+}
+
+async function deleteAgentThread(agent, ask = true) {
+  const tab = activeTab.value
+  const sid = tab?.sessionId || ''
+  const id = String(agent?.agent_id || '')
+  if (!tab || !sid || !id || !agentCanDelete(agent)) return
   if (ask) {
+    const isPaused = agent?.status === 'paused'
     const ok = await confirmDialog({
-      title: t('assistant.deleteAgentTitle'),
-      content: t('assistant.deleteAgentContent', { name: agent.role || id }),
+      title: isPaused
+        ? tt('assistant.deletePausedAgentTitle', '删除已暂停的子 Agent', 'Delete paused sub-agent')
+        : t('assistant.deleteAgentTitle'),
+      content: isPaused
+        ? tt(
+            'assistant.deletePausedAgentContent',
+            '{name} 当前处于暂停状态，仍可恢复。确定永久删除它的线程、历史和运行快照吗？',
+            '{name} is paused and can still be resumed. Permanently delete its thread, history, and runtime snapshots?',
+            { name: agent.role || id },
+          )
+        : t('assistant.deleteAgentContent', { name: agent.role || id }),
       positiveText: t('assistant.delete'),
       negativeText: t('assistant.cancel'),
     })
     if (!ok) return
   }
   try {
-    const result = await api.deleteAssistantAgent(sessionId.value, id)
+    const result = await api.deleteAssistantAgent(sid, id)
     if (!result?.ok) throw new Error(result?.error || t('assistant.deleteAgentFailed'))
-    delete agentDetails[id]
-    if (focusedAgentId.value === id) focusedAgentId.value = ''
-    selectedAgentIds.value = selectedAgentIds.value.filter(item => item !== id)
-    await refreshAgentThreads()
+    removeDeletedAgentsLocally(tab, sid, [id])
+    await refreshAgentThreads(tab)
   } catch (e) {
     showToast(String(e?.message || e), 'error')
   }
 }
 
 async function clearFinishedAgents() {
-  const targets = agentThreads.value.filter(agentCanDelete)
-  if (!targets.length) return
+  const tab = activeTab.value
+  const sid = tab?.sessionId || ''
+  const targets = agentThreads.value.filter(agentCanBulkClear)
+  if (!tab || !sid || !targets.length) return
   const ok = await confirmDialog({
     title: t('assistant.clearFinishedAgentsTitle'),
-    content: t('assistant.clearFinishedAgentsContent', { count: targets.length }),
+    content: tt(
+      'assistant.clearFinishedTerminalAgentsContent',
+      '将永久删除 {count} 个已完成、失败或已关闭的子 Agent 线程及其历史（不含暂停中的线程）。',
+      'Permanently delete {count} completed, failed, or closed sub-agent thread(s) and their history (paused threads are kept).',
+      { count: targets.length },
+    ),
     positiveText: t('assistant.clearAll'),
     negativeText: t('assistant.cancel'),
   })
   if (!ok) return
   try {
-    const results = await Promise.all(
-      targets.map(agent => api.deleteAssistantAgent(sessionId.value, agent.agent_id)),
+    const settled = await Promise.allSettled(
+      targets.map(agent => api.deleteAssistantAgent(sid, agent.agent_id)),
     )
-    const failed = results.filter(result => !result?.ok)
-    await refreshAgentThreads()
-    if (failed.length) showToast(t('assistant.agentsDeleteFailed', { count: failed.length }), 'error')
+    const deletedIds = []
+    let failedCount = 0
+    settled.forEach((entry, idx) => {
+      if (entry.status === 'fulfilled' && entry.value?.ok) {
+        deletedIds.push(String(targets[idx].agent_id))
+      } else {
+        failedCount += 1
+      }
+    })
+    removeDeletedAgentsLocally(tab, sid, deletedIds)
+    await refreshAgentThreads(tab)
+    if (failedCount) showToast(t('assistant.agentsDeleteFailed', { count: failedCount }), 'error')
   } catch (e) {
     showToast(String(e?.message || e), 'error')
   }
 }
 
 async function pauseAgentThread(agent) {
+  const tab = activeTab.value
+  const sid = tab?.sessionId || ''
   const id = String(agent?.agent_id || '')
-  if (!id) return
+  if (!tab || !sid || !id || agentDecisionBusy[id]) return
+  agentDecisionBusy[id] = true
   try {
-    const result = await api.pauseAssistantAgent(sessionId.value, id)
+    const result = await api.pauseAssistantAgent(sid, id)
     if (!result?.ok) throw new Error(result?.error || t('assistant.pauseAgentFailed'))
-    await refreshAgentThreads()
+    if (activeTabId.value === sid && result.agent) {
+      applyAgentThreadPatch(tab, result.agent)
+    }
+    await refreshAgentThreads(tab)
+    if (activeTabId.value === sid && (focusedAgentId.value === id || agentDetails[id])) {
+      await fetchAgentDetail(id, sid, { silent: true })
+    }
   } catch (e) {
     showToast(String(e?.message || e), 'error')
+  } finally {
+    if (activeTabId.value === sid) agentDecisionBusy[id] = false
   }
+}
+
+async function resumeAgentThread(agent, message = '') {
+  const tab = activeTab.value
+  const sid = tab?.sessionId || ''
+  const id = String(agent?.agent_id || '')
+  if (!tab || !sid || !id || agentDecisionBusy[id]) return
+  agentDecisionBusy[id] = true
+  try {
+    const result = await api.resumeAssistantAgent(sid, id, String(message || ''))
+    if (!result?.ok) throw new Error(result?.error || tt('assistant.resumeAgentFailed', '恢复子 Agent 失败', 'Failed to resume sub-agent'))
+    if (activeTabId.value === sid && result.agent) {
+      applyAgentThreadPatch(tab, result.agent)
+    }
+    await refreshAgentThreads(tab)
+    if (activeTabId.value === sid && (focusedAgentId.value === id || agentDetails[id])) {
+      await fetchAgentDetail(id, sid, { silent: true })
+    }
+  } catch (e) {
+    showToast(String(e?.message || e), 'error')
+  } finally {
+    if (activeTabId.value === sid) agentDecisionBusy[id] = false
+  }
+}
+
+async function sendAgentInput(agent, rawMessage = undefined) {
+  const tab = activeTab.value
+  const sid = tab?.sessionId || ''
+  const id = String(agent?.agent_id || '')
+  const message = String(rawMessage !== undefined ? rawMessage : agentSteeringDraft.value).trim()
+  if (!tab || !sid || !id || !message || agentSteeringBusy.value) return
+  agentSteeringBusy.value = true
+  try {
+    const isPaused = String(agent?.status || '') === 'paused'
+    const result = isPaused
+      ? await api.resumeAssistantAgent(sid, id, message)
+      : await api.sendAssistantAgentInput(sid, id, message)
+    if (!result?.ok) throw new Error(result?.error || tt('assistant.sendAgentInputFailed', '发送引导消息失败', 'Failed to send steering message'))
+    if (activeTabId.value === sid) {
+      if (agentSteeringDraft.value.trim() === message) agentSteeringDraft.value = ''
+      if (result.agent) applyAgentThreadPatch(tab, result.agent)
+      showToast(
+        isPaused
+          ? tt('assistant.agentResumedWithInput', '已恢复并发送消息', 'Resumed with message')
+          : tt('assistant.agentInputQueued', '引导消息已排队', 'Steering message queued'),
+        'ok',
+      )
+    }
+    await refreshAgentThreads(tab)
+    if (activeTabId.value === sid && (focusedAgentId.value === id || agentDetails[id])) {
+      await fetchAgentDetail(id, sid, { silent: true })
+    }
+  } catch (e) {
+    showToast(String(e?.message || e), 'error')
+  } finally {
+    agentSteeringBusy.value = false
+  }
+}
+
+function onAgentSteeringKeydown(event, agent) {
+  if (event.key !== 'Enter' || event.shiftKey || isImeKeydown(event)) return
+  event.preventDefault()
+  void sendAgentInput(agent)
 }
 
 function expandPathRefs(text, refs = inputPathRefs.value) {
@@ -1913,6 +2588,9 @@ const nowMs = ref(Date.now())
 let elapsedTicker = null
 
 function hasAnyActiveStatusMessage() {
+  if (agentPanelOpen.value && focusedAgentDetail.value && agentIsActive(focusedAgentDetail.value)) {
+    return true
+  }
   for (const tab of tabs) {
     for (const msg of tab.messages || []) {
       if (msg?.status && msg?.startedAt) return true
@@ -7814,10 +8492,11 @@ function dismissTransientPopovers() {
   showTokenUsage.value = false
   showThinkingMenu.value = false
   showModelModal.value = false
+  showMacosPermissionPanel.value = false
 }
 
 function closeTransientPopovers(event) {
-  if (!(showToolList.value || showSessionList.value || showTokenUsage.value || showThinkingMenu.value || showModelModal.value)) return
+  if (!(showToolList.value || showSessionList.value || showTokenUsage.value || showThinkingMenu.value || showModelModal.value || showMacosPermissionPanel.value)) return
   if (event?.target?.closest?.('.n-dialog, .n-modal-container, .n-modal-mask, .workbench-overlay')) return
   dismissTransientPopovers()
 }
@@ -7838,12 +8517,15 @@ function onGlobalKey(e) {
     closeAgentCenter()
     return
   }
-  if (e.key === 'Escape' && (showToolList.value || showSessionList.value || showTokenUsage.value || showThinkingMenu.value)) {
+  if (e.key === 'Escape' && (showToolList.value || showSessionList.value || showTokenUsage.value || showThinkingMenu.value || showMacosPermissionPanel.value)) {
     e.preventDefault()
     const restoreSession = showSessionList.value
+    const restorePerm = showMacosPermissionPanel.value
     dismissTransientPopovers()
     if (restoreSession && sessionTriggerEl.value?.isConnected) {
       nextTick(() => sessionTriggerEl.value?.focus?.())
+    } else if (restorePerm && macosPermTriggerEl.value?.isConnected) {
+      nextTick(() => macosPermTriggerEl.value?.focus?.())
     }
     return
   }
@@ -8063,8 +8745,11 @@ onMounted(() => {
     bindBodyResizeObserver()
     bindLayoutResizeObserver()
   })
+  void refreshMacosPermBadge()
+  window.addEventListener('focus', refreshMacosPermBadge)
 })
 onUnmounted(() => {
+  window.removeEventListener('focus', refreshMacosPermBadge)
   invalidateModelPicker()
   showModelModal.value = false
   bodyResizeObserver?.disconnect()
@@ -8100,6 +8785,14 @@ onUnmounted(() => {
     clearInterval(agentPollTimer)
     agentPollTimer = null
   }
+  if (agentListRefreshTimer) {
+    clearTimeout(agentListRefreshTimer)
+    agentListRefreshTimer = null
+  }
+  if (agentDetailRefreshTimer) {
+    clearTimeout(agentDetailRefreshTimer)
+    agentDetailRefreshTimer = null
+  }
   if (tokenUsagePollTimer) {
     clearInterval(tokenUsagePollTimer)
     tokenUsagePollTimer = null
@@ -8124,6 +8817,7 @@ watch(() => props.visible, (v) => {
         if (activeTab.value) await hydrateIfNeeded(activeTab.value)
         refreshNativeModel()
         if (activeTab.value) refreshRunJobs(activeTab.value)
+        if (activeTab.value) refreshAgentThreads(activeTab.value)
         scrollBottomAfterRender()
       })
       .catch(async () => {
@@ -8158,6 +8852,19 @@ watch(activeTabId, async (sid) => {
   agentPanelOpen.value = false
   focusedAgentId.value = ''
   selectedAgentIds.value = []
+  subagentStreamExpanded.value = false
+  agentDetailLoading.value = false
+  agentDetailError.value = ''
+  agentIncludeClosed.value = false
+  agentStatusFilter.value = 'all'
+  agentSearchQuery.value = ''
+  agentSteeringDraft.value = ''
+  agentSteeringBusy.value = false
+  agentShowAllEvents.value = false
+  agentHistoryExpanded.value = false
+  ++agentDetailReqSeq
+  for (const key of Object.keys(agentDetails)) delete agentDetails[key]
+  for (const key of Object.keys(agentDecisionBusy)) delete agentDecisionBusy[key]
   const tab = tabs.find(t => t.sessionId === sid)
   if (tab) {
     await hydrateIfNeeded(tab)
@@ -8358,18 +9065,24 @@ watch(input, (newVal) => {
           </button>
           <button
             v-if="state.platform === 'darwin'"
-            class="icon-btn"
+            ref="macosPermTriggerEl"
+            class="icon-btn macos-perm-trigger"
+            :class="{ active: showMacosPermissionPanel }"
             type="button"
-            :title="t('assistant.macosDesktopPermissions')"
+            :title="hasMacosDesktopPermGap
+              ? `${t('assistant.macosDesktopPermissions')} · ${t('macosPermissions.coreReady', { granted: Math.max(0, 3 - macosPermMissingCore), total: 3 })}`
+              : t('assistant.macosDesktopPermissions')"
             :aria-label="t('assistant.macosDesktopPermissions')"
             aria-haspopup="dialog"
             :aria-expanded="showMacosPermissionPanel"
+            aria-controls="assistant-macos-perm-popover"
             @click.stop="openMacosPermissionPanel"
           >
             <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true">
               <rect x="2.5" y="3" width="15" height="10.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.5" />
               <path d="M7 17h6m-3-3.5V17m-3-9 2 2 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
+            <span v-if="hasMacosDesktopPermGap" class="macos-perm-dot" aria-hidden="true"></span>
           </button>
           <button
             type="button"
@@ -8537,6 +9250,22 @@ watch(input, (newVal) => {
           <span>{{ t('assistant.manageAllConversations') }}</span>
           <span aria-hidden="true">→</span>
         </button>
+      </div>
+
+      <div
+        v-if="showMacosPermissionPanel"
+        id="assistant-macos-perm-popover"
+        class="macos-perm-popover"
+        role="dialog"
+        :aria-label="t('macosPermissions.title')"
+        @click.stop
+      >
+        <MacosPermissions
+          compact
+          @status-change="onMacosPermStatusChange"
+          @open-settings="openAllMacosPermissions"
+          @close="showMacosPermissionPanel = false"
+        />
       </div>
 
       <div v-if="showMacosPermissionHint" class="macos-perm-banner" role="status">
@@ -8977,7 +9706,6 @@ watch(input, (newVal) => {
           <header class="assistant-agent-center-head">
             <div>
               <strong id="assistant-agent-center-title">{{ t('assistant.agentCenterTitle') }}</strong>
-              <span>{{ t('assistant.agentCenterSubtitle') }}</span>
             </div>
             <div class="assistant-agent-center-summary" aria-live="polite">
               <span>{{ t('assistant.agentCenterRunning', { count: activeAgentThreads.length }) }}</span>
@@ -8989,7 +9717,6 @@ watch(input, (newVal) => {
             <button
               type="button"
               class="usage-popover-close"
-              autofocus
               :title="t('assistant.close')"
               :aria-label="t('assistant.close')"
               @click="closeAgentCenter(true)"
@@ -9002,7 +9729,7 @@ watch(input, (newVal) => {
 
           <div class="assistant-agent-batchbar">
             <button
-              v-if="!selectedAgentIds.length && removableAgentCount"
+              v-if="!selectedAgentIds.length && finishedAgentCount"
               type="button"
               class="ghost tiny"
               @click="selectFinishedAgents"
@@ -9028,12 +9755,45 @@ watch(input, (newVal) => {
               class="ghost tiny"
               @click="selectedAgentIds = []"
             >{{ t('assistant.cancelSelection') }}</button>
+            <label class="assistant-agent-include-closed">
+              <input
+                type="checkbox"
+                :checked="agentIncludeClosed"
+                @change="toggleAgentIncludeClosed($event.target.checked)"
+              />
+              <span>{{ tt('assistant.includeClosedAgents', '含已关闭', 'Include closed') }}</span>
+            </label>
             <button
-              v-if="removableAgentCount"
+              v-if="finishedAgentCount"
               type="button"
               class="ghost tiny danger assistant-agent-clear-finished"
               @click="clearFinishedAgents"
             >{{ t('assistant.clearAllFinished') }}</button>
+          </div>
+
+          <div class="assistant-agent-filters">
+            <input
+              v-model="agentSearchQuery"
+              type="search"
+              class="assistant-agent-search"
+              :placeholder="tt('assistant.searchAgentsPlaceholder', '搜索角色、目标、小队或 ID…', 'Search role, objective, team, or ID…')"
+              :aria-label="tt('assistant.searchAgentsAria', '搜索子 Agent', 'Search sub-agents')"
+            />
+            <div class="assistant-agent-filter-chips" role="tablist" :aria-label="tt('assistant.agentStatusFilterAria', '按状态筛选子 Agent', 'Filter sub-agents by status')">
+              <button
+                v-for="opt in agentStatusFilterOptions"
+                :key="opt.key"
+                type="button"
+                role="tab"
+                class="assistant-agent-filter-chip"
+                :class="[`is-${opt.key}`, { active: agentStatusFilter === opt.key }]"
+                :aria-selected="agentStatusFilter === opt.key"
+                @click="agentStatusFilter = opt.key"
+              >
+                <span>{{ opt.label }}</span>
+                <small>{{ agentStatusFilterCounts[opt.key] || 0 }}</small>
+              </button>
+            </div>
           </div>
 
           <div class="assistant-agent-center-body">
@@ -9041,15 +9801,19 @@ watch(input, (newVal) => {
               class="assistant-agent-center-list"
               role="list"
               :aria-label="t('assistant.agentThreadsAria')"
+              @keydown="onAgentListKeydown"
             >
               <div v-if="!agentThreads.length" class="assistant-agent-center-empty">
                 {{ t('assistant.noAgentThreads') }}
               </div>
+              <div v-else-if="!filteredAgentThreads.length" class="assistant-agent-center-empty">
+                {{ tt('assistant.noMatchingAgentThreads', '没有匹配筛选条件的子 Agent。', 'No sub-agents match the current filter.') }}
+              </div>
               <article
-                v-for="agent in agentThreads"
+                v-for="agent in filteredAgentThreads"
                 :key="agent.agent_id"
                 class="assistant-agent-center-row"
-                :class="{ focused: focusedAgentId === agent.agent_id }"
+                :class="{ focused: focusedAgentId === agent.agent_id, waiting: agentPendingRequestCount(agent) > 0 }"
                 role="listitem"
               >
                 <input
@@ -9060,31 +9824,57 @@ watch(input, (newVal) => {
                   })"
                   @change="toggleAgentSelection(agent)"
                 />
-                <button type="button" class="assistant-agent-center-row-main" @click="openAgentContext(agent)">
+                <button
+                  type="button"
+                  class="assistant-agent-center-row-main"
+                  :aria-current="focusedAgentId === agent.agent_id ? 'true' : undefined"
+                  @click="openAgentContext(agent)"
+                >
                   <span
                     class="assistant-agent-card-status"
-                    :class="`is-${agent.status || 'unknown'}`"
+                    :class="agentRowStatusDotClass(agent)"
                     aria-hidden="true"
                   ></span>
                   <span>
-                    <strong>{{ agent.role || t('assistant.unknownRole') }}</strong>
+                    <strong class="assistant-agent-row-title">
+                      <span>{{ agent.role || t('assistant.unknownRole') }}</span>
+                      <em v-if="agent.team" class="assistant-agent-team-pill">{{ agent.team }}</em>
+                    </strong>
                     <small>{{ agent.objective || t('assistant.unknownObjective') }}</small>
                   </span>
-                  <span class="assistant-agent-card-state">{{ agentStatusLabel(agent.status) }}</span>
+                  <span
+                    class="assistant-agent-card-state"
+                    :class="{
+                      'is-waiting': agentPendingRequestCount(agent) > 0,
+                      'is-failed': agent.status === 'failed',
+                      'is-completed': agent.status === 'completed',
+                    }"
+                  >{{ agentRowStatusLabel(agent) }}</span>
                 </button>
                 <div class="assistant-agent-card-actions">
                   <button
                     v-if="agentIsActive(agent) && agent.status !== 'closing'"
                     type="button"
                     class="assistant-agent-icon-action"
+                    :disabled="Boolean(agentDecisionBusy[agent.agent_id])"
                     :title="t('assistant.pause')"
                     :aria-label="t('assistant.pauseAgent')"
                     @click="pauseAgentThread(agent)"
                   ><span class="assistant-icon icon-pause" aria-hidden="true"></span></button>
                   <button
-                    v-if="agentIsActive(agent) && agent.status !== 'closing'"
+                    v-if="agent.status === 'paused' && !agentPendingRequestCount(agent)"
+                    type="button"
+                    class="assistant-agent-icon-action is-resume"
+                    :disabled="Boolean(agentDecisionBusy[agent.agent_id])"
+                    :title="tt('subAgentGroup.resume', '恢复', 'Resume')"
+                    :aria-label="tt('subAgentGroup.resumeAgent', '恢复子 Agent', 'Resume sub-agent')"
+                    @click="resumeAgentThread(agent)"
+                  ><span class="assistant-icon icon-play" aria-hidden="true"></span></button>
+                  <button
+                    v-if="(agentIsActive(agent) && agent.status !== 'closing') || agent.status === 'paused'"
                     type="button"
                     class="assistant-agent-icon-action danger"
+                    :disabled="Boolean(agentDecisionBusy[agent.agent_id])"
                     :title="t('assistant.stop')"
                     :aria-label="t('assistant.stopAgent')"
                     @click="closeAgentThread(agent)"
@@ -9106,6 +9896,15 @@ watch(input, (newVal) => {
                 {{ t('assistant.chooseAgentThread') }}
               </div>
               <template v-else>
+                <div v-if="agentDetailLoading && !focusedAgentAllEvents.length" class="assistant-agent-detail-loading">
+                  {{ t('common.loading') }}
+                </div>
+                <div v-if="agentDetailError" class="assistant-agent-reason-banner is-error" role="alert">
+                  <span>{{ agentDetailError }}</span>
+                  <button type="button" class="ghost tiny" @click="openAgentContext(focusedAgentDetail)">
+                    {{ tt('assistantCenter.retry', '重试', 'Retry') }}
+                  </button>
+                </div>
                 <SubAgentGroupCard
                   :agents="[focusedAgentDetail]"
                   :details="agentDetails"
@@ -9113,17 +9912,78 @@ watch(input, (newVal) => {
                   compact
                   @confirm="confirmAgentTools"
                   @open-agent="openAgentContext"
-                  @open-center="openAgentCenter()"
+                  @pause-agent="pauseAgentThread"
+                  @resume-agent="resumeAgentThread"
+                  @stop-agent="closeAgentThread"
                 />
-                <!-- 目标(objective) is already shown by SubAgentGroupCard's row above;
-                     only additive delegation facts belong here to avoid showing the
-                     same field twice in different formats. Labels are kept in Chinese
-                     to match 委派上下文/当前摘要 below instead of mixing in raw snake_case
-                     keys, which previously looked bolted-on next to the card. -->
+
+                <section
+                  v-if="focusedAgentLiveStream"
+                  class="assistant-agent-live-stream"
+                  aria-live="polite"
+                >
+                  <div class="assistant-agent-live-stream-head">
+                    <span class="assistant-agent-live-dot" aria-hidden="true"></span>
+                    <strong>{{ tt('assistant.agentLiveOutput', '实时输出', 'Live output') }}</strong>
+                    <span v-if="focusedAgentLiveStream.status" class="assistant-agent-live-status">
+                      {{ focusedAgentLiveStream.status }}
+                    </span>
+                  </div>
+                  <pre v-if="focusedAgentLiveStream.text" class="assistant-agent-live-stream-body">{{ focusedAgentLiveStream.text }}</pre>
+                </section>
+
+                <div
+                  v-if="focusedAgentStoppedBanner"
+                  class="assistant-agent-reason-banner"
+                  :class="`is-${focusedAgentStoppedBanner.tone}`"
+                  role="status"
+                >
+                  <strong>{{ tt('assistant.agentStoppedReason', '停止原因', 'Stopped reason') }}: {{ focusedAgentStoppedBanner.title }}</strong>
+                  <span v-if="focusedAgentStoppedBanner.message">{{ focusedAgentStoppedBanner.message }}</span>
+                </div>
+
+                <form
+                  v-if="focusedAgentDetail.status === 'running' || focusedAgentDetail.status === 'paused'"
+                  class="assistant-agent-steering"
+                  @submit.prevent="sendAgentInput(focusedAgentDetail)"
+                >
+                  <textarea
+                    v-model="agentSteeringDraft"
+                    rows="2"
+                    class="assistant-agent-steering-input"
+                    :disabled="agentSteeringBusy"
+                    :placeholder="focusedAgentDetail.status === 'paused'
+                      ? tt('assistant.agentResumeInputPlaceholder', '输入补充说明或决策，按 Enter 恢复并继续…', 'Type a reply or instructions and press Enter to resume…')
+                      : tt('assistant.agentSteeringInputPlaceholder', '向运行中的子 Agent 发送引导消息（Enter 发送，Shift+Enter 换行）…', 'Queue a steering message for the running sub-agent (Enter to send)…')"
+                    @keydown="onAgentSteeringKeydown($event, focusedAgentDetail)"
+                  ></textarea>
+                  <div class="assistant-agent-steering-actions">
+                    <span v-if="Number(focusedAgentDetail.pending_input_count || 0) > 0" class="assistant-agent-queued-note">
+                      {{ tt('assistant.agentPendingInputCount', '已排队 {count} 条消息', '{count} queued', { count: Number(focusedAgentDetail.pending_input_count) }) }}
+                    </span>
+                    <button
+                      v-if="focusedAgentDetail.status === 'paused' && !agentPendingRequestCount(focusedAgentDetail)"
+                      type="button"
+                      class="ghost tiny"
+                      :disabled="Boolean(agentDecisionBusy[focusedAgentDetail.agent_id]) || agentSteeringBusy"
+                      @click="resumeAgentThread(focusedAgentDetail)"
+                    >{{ tt('subAgentGroup.resume', '恢复', 'Resume') }}</button>
+                    <button
+                      type="submit"
+                      class="primary tiny"
+                      :disabled="!agentSteeringDraft.trim() || agentSteeringBusy"
+                    >
+                      {{ focusedAgentDetail.status === 'paused'
+                        ? tt('assistant.agentSendAndResume', '发送并恢复', 'Send & resume')
+                        : tt('assistant.agentSendSteering', '发送引导', 'Send') }}
+                    </button>
+                  </div>
+                </form>
+
                 <dl class="assistant-agent-detail-facts">
-                  <div>
+                  <div class="is-wide">
                     <dt>{{ t('assistant.expectedOutput') }}</dt>
-                    <dd :title="focusedAgentDetail.expected_output || t('assistant.unknown')">{{ focusedAgentDetail.expected_output || t('assistant.unknown') }}</dd>
+                    <dd class="wrap">{{ focusedAgentDetail.expected_output || t('assistant.unknown') }}</dd>
                   </div>
                   <div>
                     <dt>{{ t('assistant.delegatedPermission') }}</dt>
@@ -9131,15 +9991,48 @@ watch(input, (newVal) => {
                   </div>
                   <div>
                     <dt>{{ t('assistant.delegatedScope') }}</dt>
-                    <dd :title="focusedAgentDetail.scope_ref || t('assistant.unknown')">{{ focusedAgentDetail.scope_ref || t('assistant.unknown') }}</dd>
+                    <dd class="wrap" :title="focusedAgentDetail.scope_ref || t('assistant.unknown')">{{ focusedAgentDetail.scope_ref || t('assistant.unknown') }}</dd>
                   </div>
                   <div>
                     <dt>{{ t('assistant.requestedTools') }}</dt>
-                    <dd :title="(focusedAgentDetail.requested_tools || []).join(', ') || t('assistant.unknown')">{{ (focusedAgentDetail.requested_tools || []).join(', ') || t('assistant.unknown') }}</dd>
+                    <dd class="wrap">{{ (focusedAgentDetail.requested_tools || []).join(', ') || t('assistant.unknown') }}</dd>
                   </div>
                   <div>
                     <dt>{{ t('assistant.toolCallCount') }}</dt>
-                    <dd :title="String(focusedAgentDetail.tool_calls ?? t('assistant.unknown'))">{{ focusedAgentDetail.tool_calls ?? t('assistant.unknown') }}</dd>
+                    <dd>{{ focusedAgentDetail.tool_calls ?? t('assistant.unknown') }}</dd>
+                  </div>
+                  <div v-if="focusedAgentDurationLabel">
+                    <dt>{{ tt('assistant.agentDuration', '耗时', 'Duration') }}</dt>
+                    <dd class="mono">{{ focusedAgentDurationLabel }}</dd>
+                  </div>
+                  <div v-if="focusedAgentDetail.model">
+                    <dt>{{ tt('assistant.agentModel', '模型', 'Model') }}</dt>
+                    <dd class="mono wrap">{{ focusedAgentDetail.model }}</dd>
+                  </div>
+                  <div v-if="focusedAgentDetail.backend">
+                    <dt>{{ tt('assistant.agentBackend', '后端', 'Backend') }}</dt>
+                    <dd class="mono">{{ focusedAgentDetail.backend }}</dd>
+                  </div>
+                  <div v-if="focusedAgentDetail.runtime_id">
+                    <dt>{{ tt('assistant.agentRuntime', '运行时', 'Runtime') }}</dt>
+                    <dd class="mono">{{ focusedAgentDetail.runtime_id }}</dd>
+                  </div>
+                  <div v-if="focusedAgentDetail.worktree_branch">
+                    <dt>{{ tt('assistant.agentWorktreeBranch', '工作树分支', 'Worktree branch') }}</dt>
+                    <dd class="mono wrap">{{ focusedAgentDetail.worktree_branch }}</dd>
+                  </div>
+                  <div v-if="focusedAgentDetail.worktree_path" class="is-wide">
+                    <dt>{{ tt('assistant.agentWorktreePath', '工作树路径', 'Worktree path') }}</dt>
+                    <dd class="mono wrap">{{ focusedAgentDetail.worktree_path }}</dd>
+                  </div>
+                  <div v-if="focusedAgentTokenSummary" class="is-wide">
+                    <dt>{{ tt('assistant.agentTokenUsage', 'Token 用量', 'Token usage') }}</dt>
+                    <dd class="assistant-agent-token-row">
+                      <span>{{ tt('assistant.agentTokensInOut', '输入 {in} / 输出 {out}', 'In {in} / Out {out}', { in: formatAgentTokenCount(focusedAgentTokenSummary.inputTokens), out: formatAgentTokenCount(focusedAgentTokenSummary.outputTokens) }) }}</span>
+                      <span v-if="focusedAgentTokenSummary.reasoningTokens">{{ tt('assistant.agentTokensReasoning', '思考 {n}', 'Reasoning {n}', { n: formatAgentTokenCount(focusedAgentTokenSummary.reasoningTokens) }) }}</span>
+                      <span v-if="focusedAgentTokenSummary.calls">{{ tt('assistant.agentTokensCalls', '{n} 次调用', '{n} calls', { n: focusedAgentTokenSummary.calls }) }}</span>
+                      <span v-if="focusedAgentTokenSummary.cacheRateLabel" class="cache-pill">{{ tt('assistant.agentCacheHitRate', '缓存命中 {rate}', 'Cache {rate}', { rate: focusedAgentTokenSummary.cacheRateLabel }) }}</span>
+                    </dd>
                   </div>
                   <div v-if="focusedAgentDetail.context">
                     <dt>{{ t('assistant.delegationContext') }}</dt>
@@ -9150,14 +10043,75 @@ watch(input, (newVal) => {
                     <dd><pre>{{ focusedAgentDetail.summary }}</pre></dd>
                   </div>
                 </dl>
-                <div v-if="(focusedAgentDetail.events || []).length" class="assistant-agent-events">
-                  <strong>{{ t('assistant.recentEvents') }}</strong>
+
+                <div v-if="focusedAgentArtifacts.length" class="assistant-agent-section">
+                  <strong>{{ tt('assistant.agentArtifacts', '产出物', 'Artifacts') }} ({{ focusedAgentArtifacts.length }})</strong>
+                  <ul class="assistant-agent-compact-list">
+                    <li v-for="(item, idx) in focusedAgentArtifacts" :key="`${idx}-${formatAgentArtifactLabel(item)}`">
+                      <code>{{ formatAgentArtifactLabel(item) }}</code>
+                    </li>
+                  </ul>
+                </div>
+
+                <div v-if="focusedAgentFindings.length" class="assistant-agent-section">
+                  <strong>{{ tt('assistant.agentFindings', '发现项', 'Findings') }} ({{ focusedAgentFindings.length }})</strong>
+                  <ul class="assistant-agent-compact-list">
+                    <li v-for="(item, idx) in focusedAgentFindings" :key="`finding-${idx}`">
+                      <span v-if="formatAgentFindingLabel(item).severity" class="assistant-agent-finding-sev">{{ formatAgentFindingLabel(item).severity }}</span>
+                      <span>{{ formatAgentFindingLabel(item).title }}</span>
+                      <small v-if="formatAgentFindingLabel(item).detail">{{ formatAgentFindingLabel(item).detail }}</small>
+                    </li>
+                  </ul>
+                </div>
+
+                <div v-if="focusedAgentAllEvents.length" class="assistant-agent-events">
+                  <div class="assistant-agent-section-head">
+                    <strong>{{ t('assistant.recentEvents') }} ({{ focusedAgentAllEvents.length }})</strong>
+                    <button
+                      v-if="focusedAgentAllEvents.length > 8"
+                      type="button"
+                      class="ghost tiny"
+                      @click="agentShowAllEvents = !agentShowAllEvents"
+                    >
+                      {{ agentShowAllEvents
+                        ? tt('assistant.showRecentEvents', '仅看最近 8 条', 'Show latest 8')
+                        : tt('assistant.showAllEvents', '展开全部 {count} 条', 'Show all {count}', { count: focusedAgentAllEvents.length }) }}
+                    </button>
+                  </div>
                   <div
-                    v-for="event in (focusedAgentDetail.events || []).slice(-8).reverse()"
-                    :key="event.id || event.timestamp"
+                    v-for="(event, idx) in focusedAgentVisibleEvents"
+                    :key="event.sequence ?? event.id ?? `${event.type || event.kind || 'ev'}-${event.timestamp || idx}-${idx}`"
+                    class="assistant-agent-event-row"
                   >
                     <code>{{ event.type || event.kind || t('assistant.unknownEvent') }}</code>
-                    <span>{{ event.status || event.message || event.timestamp || t('assistant.unknown') }}</span>
+                    <span class="assistant-agent-event-msg">{{ formatAgentEventDetail(event) }}</span>
+                    <time v-if="formatAgentEventTime(event.timestamp)">{{ formatAgentEventTime(event.timestamp) }}</time>
+                  </div>
+                </div>
+
+                <div v-if="focusedAgentHistory.length" class="assistant-agent-history">
+                  <button
+                    type="button"
+                    class="assistant-agent-history-toggle"
+                    :aria-expanded="agentHistoryExpanded"
+                    @click="agentHistoryExpanded = !agentHistoryExpanded"
+                  >
+                    <strong>{{ tt('assistant.agentChildHistory', '子 Agent 对话记录', 'Child transcript') }} ({{ focusedAgentHistory.length }})</strong>
+                    <span>{{ agentHistoryExpanded ? t('assistant.collapse') : t('assistant.expand') }}</span>
+                  </button>
+                  <div v-if="agentHistoryExpanded" class="assistant-agent-history-list">
+                    <div
+                      v-for="(msg, idx) in focusedAgentHistory"
+                      :key="msg.id || msg.message_id || `hist-${idx}`"
+                      class="assistant-agent-history-item"
+                      :class="`role-${msg.role || 'unknown'}`"
+                    >
+                      <div class="assistant-agent-history-meta">
+                        <code>{{ msg.role || 'unknown' }}</code>
+                        <time v-if="formatAgentEventTime(msg.timestamp || msg.ts || msg.created_at)">{{ formatAgentEventTime(msg.timestamp || msg.ts || msg.created_at) }}</time>
+                      </div>
+                      <pre v-if="formatHistoryMessageText(msg)">{{ formatHistoryMessageText(msg) }}</pre>
+                    </div>
                   </div>
                 </div>
               </template>
@@ -9206,6 +10160,9 @@ watch(input, (newVal) => {
               @confirm="confirmAgentTools"
               @open-agent="openAgentContext"
               @open-center="openAgentCenter()"
+              @pause-agent="pauseAgentThread"
+              @resume-agent="resumeAgentThread"
+              @stop-agent="closeAgentThread"
             />
           </div>
         </template>
@@ -9984,19 +10941,6 @@ watch(input, (newVal) => {
   </Transition>
 
   <WorkbenchModal
-    :open="showMacosPermissionPanel"
-    size="sm"
-    :title="t('macosPermissions.title')"
-    :close-label="t('common.close')"
-    @close="showMacosPermissionPanel = false"
-  >
-    <MacosPermissions v-if="showMacosPermissionPanel" />
-    <template #footer>
-      <button class="primary" type="button" @click="showMacosPermissionPanel = false">{{ t('common.close') }}</button>
-    </template>
-  </WorkbenchModal>
-
-  <WorkbenchModal
     :open="showNewSessionModal"
     size="sm"
     :title="t('assistant.newAgentSession')"
@@ -10691,7 +11635,11 @@ watch(input, (newVal) => {
   align-self: center;
   justify-content: flex-start;
 }
-.assistant-panel.maximized .subagent-dock,
+.assistant-panel.maximized .subagent-dock {
+  max-width: min(920px, calc(100% - 24px));
+  width: calc(100% - 24px);
+  margin-inline: auto;
+}
 .assistant-panel.maximized .pending-batch-bar {
   max-width: 920px;
   width: 100%;
@@ -11514,6 +12462,10 @@ watch(input, (newVal) => {
   -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='3' y='2' width='4' height='12' rx='1' fill='black'/%3E%3Crect x='9' y='2' width='4' height='12' rx='1' fill='black'/%3E%3C/svg%3E");
           mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='3' y='2' width='4' height='12' rx='1' fill='black'/%3E%3Crect x='9' y='2' width='4' height='12' rx='1' fill='black'/%3E%3C/svg%3E");
 }
+.icon-play {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M4 2.5l9 5.5-9 5.5V2.5z'/%3E%3C/svg%3E");
+          mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M4 2.5l9 5.5-9 5.5V2.5z'/%3E%3C/svg%3E");
+}
 .icon-stop {
   -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='2.5' y='2.5' width='11' height='11' rx='2' fill='black'/%3E%3C/svg%3E");
           mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect x='2.5' y='2.5' width='11' height='11' rx='2' fill='black'/%3E%3C/svg%3E");
@@ -11968,6 +12920,33 @@ watch(input, (newVal) => {
   border-radius: 12px;
   box-shadow: var(--shadow-md);
   overflow: hidden;
+}
+.macos-perm-trigger {
+  position: relative;
+}
+.macos-perm-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #f59e0b;
+  box-shadow: 0 0 0 1.5px var(--panel);
+}
+.macos-perm-popover {
+  position: absolute;
+  top: calc(var(--head-h, 82px) + 4px);
+  right: 12px;
+  width: min(336px, calc(100% - 24px));
+  max-height: min(420px, max(200px, calc(var(--panel-h, 640px) - var(--head-h, 82px) - 24px)));
+  z-index: 6;
+  padding: 12px;
+  background: var(--popover-bg);
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 12px;
+  box-shadow: var(--shadow-md);
+  overflow: auto;
 }
 .session-filter-wrap {
   display: flex;
@@ -13455,6 +14434,87 @@ button.composer-control:focus-visible {
 .assistant-agent-clear-finished {
   margin-left: auto;
 }
+.assistant-agent-include-closed {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 11px;
+  cursor: pointer;
+  user-select: none;
+}
+.assistant-agent-include-closed input {
+  accent-color: var(--accent);
+}
+.assistant-agent-filters {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card-bg);
+}
+.assistant-agent-search {
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--panel-2);
+  color: var(--fg);
+  font-size: 11.5px;
+}
+.assistant-agent-search:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.assistant-agent-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.assistant-agent-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.assistant-agent-filter-chip small {
+  font: 650 10px/1 var(--mono);
+  opacity: .8;
+}
+.assistant-agent-filter-chip:hover {
+  color: var(--fg-strong);
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+}
+.assistant-agent-filter-chip.active {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.assistant-agent-filter-chip.is-waiting.active {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+  background: color-mix(in srgb, var(--warn) 13%, transparent);
+}
+.assistant-agent-filter-chip.is-failed.active {
+  color: var(--err);
+  border-color: color-mix(in srgb, var(--err) 45%, var(--border));
+  background: color-mix(in srgb, var(--err) 12%, transparent);
+}
+.assistant-agent-filter-chip.is-completed.active {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+}
 .assistant-agent-center-body {
   display: flex;
   min-height: 0;
@@ -13494,6 +14554,30 @@ button.composer-control:focus-visible {
 }
 .assistant-agent-center-row.focused {
   background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.assistant-agent-center-row.waiting {
+  box-shadow: inset 2px 0 0 var(--warn);
+}
+.assistant-agent-row-title {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+}
+.assistant-agent-row-title > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.assistant-agent-team-pill {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-style: normal;
+  font-size: 9.5px;
+  font-weight: 650;
 }
 .assistant-agent-center-row-main:focus-visible {
   outline: 2px solid var(--accent);
@@ -13560,7 +14644,8 @@ button.composer-control:focus-visible {
   gap: 6px;
   align-items: start;
 }
-.assistant-agent-detail-facts div:has(pre) {
+.assistant-agent-detail-facts div:has(pre),
+.assistant-agent-detail-facts div.is-wide {
   grid-column: 1 / -1;
   grid-template-columns: 1fr;
 }
@@ -13576,6 +14661,274 @@ button.composer-control:focus-visible {
   font-size: 11px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.assistant-agent-detail-facts dd.wrap {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.assistant-agent-detail-facts dd.mono {
+  font-family: var(--mono);
+}
+.assistant-agent-detail-loading {
+  color: var(--muted);
+  font-size: 11px;
+}
+.assistant-agent-reason-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--fg) 5%, transparent);
+  font-size: 11px;
+}
+.assistant-agent-reason-banner strong {
+  color: var(--fg-strong);
+}
+.assistant-agent-reason-banner span {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.assistant-agent-reason-banner.is-error {
+  border-color: color-mix(in srgb, var(--err) 45%, var(--border));
+  background: color-mix(in srgb, var(--err) 10%, transparent);
+}
+.assistant-agent-reason-banner.is-error strong { color: var(--err); }
+.assistant-agent-reason-banner.is-warn {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+}
+.assistant-agent-reason-banner.is-warn strong { color: var(--warn); }
+.assistant-agent-live-stream {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border));
+  border-radius: 9px;
+  background: var(--card-bg);
+}
+.assistant-agent-live-stream-head {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+.assistant-agent-live-stream-head strong {
+  flex: 0 0 auto;
+  color: var(--fg-strong);
+  font-size: 11px;
+}
+.assistant-agent-live-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: assistant-agent-breathe 1.6s ease-in-out infinite;
+}
+.assistant-agent-live-status {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 10.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.assistant-agent-live-stream-body {
+  max-height: 220px;
+  overflow: auto;
+  margin: 0;
+  padding: 8px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--fg);
+  font: 11px/1.5 var(--mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+@media (prefers-reduced-motion: reduce) {
+  .assistant-agent-live-dot {
+    animation: none;
+  }
+}
+.assistant-agent-steering {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--card-bg);
+}
+.assistant-agent-steering-input {
+  width: 100%;
+  resize: vertical;
+  min-height: 46px;
+  max-height: 140px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--fg);
+  font: 11.5px/1.45 inherit;
+}
+.assistant-agent-steering-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.assistant-agent-steering-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.assistant-agent-queued-note {
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.assistant-agent-token-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+.assistant-agent-token-row .cache-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ok) 13%, transparent);
+  color: var(--ok);
+}
+.assistant-agent-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0 0;
+  border-top: 1px solid var(--border);
+}
+.assistant-agent-section strong,
+.assistant-agent-history-toggle strong {
+  color: var(--fg-strong);
+  font-size: 11px;
+}
+.assistant-agent-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.assistant-agent-compact-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 11px;
+}
+.assistant-agent-compact-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.assistant-agent-compact-list code {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--fg);
+}
+.assistant-agent-compact-list small {
+  color: var(--muted);
+  font-size: 10px;
+}
+.assistant-agent-finding-sev {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn);
+  font-size: 9.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.assistant-agent-event-row {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 10.5px;
+}
+.assistant-agent-event-msg {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.assistant-agent-event-row time {
+  flex: 0 0 auto;
+  color: var(--muted-2, var(--muted));
+  font: 10px/1.2 var(--mono);
+}
+.assistant-agent-history {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0 0;
+  border-top: 1px solid var(--border);
+}
+.assistant-agent-history-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  cursor: pointer;
+}
+.assistant-agent-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.assistant-agent-history-item {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--card-bg);
+}
+.assistant-agent-history-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 3px;
+}
+.assistant-agent-history-meta code {
+  color: var(--accent);
+  font: 650 10px/1 var(--mono);
+}
+.assistant-agent-history-meta time {
+  color: var(--muted-2, var(--muted));
+  font: 10px/1 var(--mono);
+}
+.assistant-agent-history-item pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--fg);
+  font: 10.5px/1.45 var(--mono);
 }
 .assistant-agent-detail-facts dd pre {
   max-height: 150px;
@@ -13635,7 +14988,10 @@ button.composer-control:focus-visible {
   }
   .assistant-agent-center-list {
     width: 100%;
-    max-height: 40%;
+    flex: 0 1 auto;
+    min-height: 120px;
+    max-height: 42%;
+    overflow-y: auto;
     border-right: 0;
     border-bottom: 1px solid var(--border);
   }
@@ -13677,19 +15033,38 @@ button.composer-control:focus-visible {
   background: var(--accent);
   animation: assistant-agent-breathe 1.8s ease-in-out infinite;
 }
+.assistant-agent-card-status.is-closing {
+  background: var(--warn);
+  opacity: 0.72;
+  animation: assistant-agent-breathe 1.4s ease-in-out infinite;
+}
+.assistant-agent-card-status.is-waiting {
+  background: var(--warn);
+  animation: assistant-agent-breathe 1.4s ease-in-out infinite;
+}
 .assistant-agent-card-status.is-completed {
-  background: var(--ok, #32c878);
+  background: var(--ok);
 }
 .assistant-agent-card-status.is-failed {
-  background: var(--danger, #e45b5b);
+  background: var(--err);
 }
 .assistant-agent-card-status.is-paused {
-  background: var(--warning, #d99100);
+  background: var(--warn);
 }
 .assistant-agent-card-state {
   flex: 0 0 auto;
   color: var(--muted);
   font-size: 10px;
+}
+.assistant-agent-card-state.is-waiting {
+  color: var(--warn);
+  font-weight: 650;
+}
+.assistant-agent-card-state.is-failed {
+  color: var(--err);
+}
+.assistant-agent-card-state.is-completed {
+  color: var(--ok);
 }
 .assistant-agent-card-actions {
   display: inline-flex;
@@ -13710,13 +15085,32 @@ button.composer-control:focus-visible {
   color: var(--muted);
   cursor: pointer;
 }
-.assistant-agent-icon-action:hover {
+.assistant-agent-icon-action:hover:not(:disabled) {
   background: color-mix(in srgb, var(--accent) 14%, transparent);
   color: var(--fg);
 }
-.assistant-agent-icon-action.danger:hover {
-  background: color-mix(in srgb, var(--danger, #e45b5b) 14%, transparent);
-  color: var(--danger, #e45b5b);
+.assistant-agent-icon-action.is-resume:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+}
+.assistant-agent-icon-action.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--err) 14%, transparent);
+  color: var(--err);
+}
+.assistant-agent-icon-action:disabled {
+  opacity: .45;
+  cursor: not-allowed;
+}
+@media (prefers-reduced-motion: reduce) {
+  .assistant-agent-card-status.is-running,
+  .assistant-agent-card-status.is-queued,
+  .assistant-agent-card-status.is-closing,
+  .assistant-agent-card-status.is-waiting,
+  .subagent-dock .state-dot.waiting,
+  .subagent-dock-pending-badge,
+  .agent-step-running-dot {
+    animation: none;
+  }
 }
 .assistant-agent-icon-action .assistant-icon {
   width: 12px;

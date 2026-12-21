@@ -360,11 +360,22 @@ def main() -> None:
 
     shutdown_worker: Thread | None = None
 
+    def _shutdown_acp_pool() -> None:
+        try:
+            from argusai.core.agent_runtimes.acp_pool import shutdown_acp_runtime_pool
+
+            shutdown_acp_runtime_pool()
+        except ImportError:
+            pass
+        except Exception:
+            log.debug("acp runtime pool shutdown failed", exc_info=True)
+
     def _run_shutdown_cleanup() -> None:
         try:
             api.shutdown_background_services()
         except Exception:
             log.debug("gui shutdown cleanup failed", exc_info=True)
+        _shutdown_acp_pool()
 
     def _show_from_tray() -> None:
         from argusai.gui.tray import run_on_winforms_ui
@@ -502,11 +513,13 @@ def main() -> None:
         except Exception:
             pass
         if shutdown_worker is not None:
-            shutdown_worker.join(timeout=5)
-        try:
-            api.shutdown_background_services()
-        except Exception:
-            pass
+            shutdown_worker.join(timeout=3.5)
+        else:
+            try:
+                api.shutdown_background_services()
+            except Exception:
+                pass
+            _shutdown_acp_pool()
         if httpd:
             try:
                 httpd.shutdown()

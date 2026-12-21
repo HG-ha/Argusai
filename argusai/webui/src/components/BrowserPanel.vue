@@ -481,7 +481,6 @@ onUnmounted(() => {
         <button v-if="view === 'single'" type="button" class="ghost browser-back" @click="backToGrid">← {{ t('browser.backToGrid') }}</button>
         <div>
           <h1>{{ view === 'single' ? (selectedTitle || t('browser.title')) : t('browser.title') }}</h1>
-          <p>{{ t('browser.subtitle') }}</p>
         </div>
       </div>
       <div class="actions row-gap-sm">
@@ -498,6 +497,12 @@ onUnmounted(() => {
     </div>
 
     <!-- Grid: every tab the agent is operating; click to enlarge + operate. -->
+    <div v-else-if="view === 'grid' && !thumbs.length" class="browser-grid-empty">
+      <div class="browser-empty-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="40" height="40" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg>
+      </div>
+      <span>{{ t('browser.noTabs') }}</span>
+    </div>
     <div v-else-if="view === 'grid'" class="browser-grid">
       <button
         v-for="tb in thumbs"
@@ -514,7 +519,6 @@ onUnmounted(() => {
         </div>
         <div class="browser-cell-title">{{ tb.browser ? (tb.browser + ' · ') : '' }}{{ tb.title || tb.url || 'tab' }}</div>
       </button>
-      <div v-if="!thumbs.length" class="browser-grid-empty">{{ t('browser.noTabs') }}</div>
     </div>
 
     <!-- Single: full-size mirror + control hand-off. -->
@@ -591,7 +595,19 @@ onUnmounted(() => {
 .browser-cell-blank { color: #8a90a0; font-size: 12px; }
 .browser-cell-badge { position: absolute; top: 8px; left: 8px; font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 85%, #000); color: #fff; }
 .browser-cell-title { padding: 0 10px 10px; font-size: 12px; color: var(--fg-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.browser-grid-empty { color: var(--muted); font-size: 13px; padding: 24px; }
+.browser-grid-empty {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 13px;
+  padding: 40px;
+  text-align: center;
+}
 
 /* Single mirror */
 .browser-bar {
