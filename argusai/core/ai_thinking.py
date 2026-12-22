@@ -182,6 +182,17 @@ def map_openai_reasoning_effort(model: str, effort: str) -> str | None:
             "xhigh": "high",
             "max": "high",
         }[normalized]
+    if "gemini" in name:
+        high_cap = "high" if any(tag in name for tag in ("gemini-2", "gemini-3")) else "xhigh"
+        return {
+            "none": "none",
+            "minimal": "minimal",
+            "low": "low",
+            "medium": "medium",
+            "high": "high",
+            "xhigh": high_cap,
+            "max": high_cap,
+        }[normalized]
     return normalized
 
 
@@ -213,7 +224,7 @@ def apply_openai_thinking(
     effort: str = DEFAULT_EFFORT,
 ) -> None:
     """Mutate an OpenAI-compatible chat body. ``extra_body`` already merged."""
-    if thinking_enabled is False:
+    if thinking_enabled is False or normalize_thinking_effort(effort) == "none":
         body["thinking"] = {"type": "disabled"}
         body.pop("reasoning_effort", None)
         return
@@ -234,15 +245,18 @@ def apply_anthropic_thinking(
     budget_tokens: int = 1024,
 ) -> None:
     """Mutate an Anthropic Messages body. ``extra_body`` already merged."""
-    if thinking_enabled is False:
+    normalized = normalize_thinking_effort(effort)
+    if thinking_enabled is False or normalized == "none":
         body["thinking"] = {"type": "disabled"}
         return
     if thinking_enabled is not True:
         return
     wire = detect_anthropic_thinking_wire(model)
-    normalized = normalize_thinking_effort(effort)
     mapped = map_anthropic_effort(normalized)
     budget = resolve_thinking_budget(normalized, budget_tokens)
+    max_tokens_raw = body.get("max_tokens")
+    if isinstance(max_tokens_raw, int) and max_tokens_raw > 256 and budget >= max_tokens_raw:
+        budget = max(256, max_tokens_raw - 1024) if max_tokens_raw > 1280 else max(256, max_tokens_raw - 1)
     if "thinking" not in body:
         if wire == WIRE_ANTHROPIC_ADAPTIVE:
             body["thinking"] = {"type": "adaptive"}

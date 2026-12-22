@@ -118,3 +118,48 @@ def test_thinking_scale_line_marks_current() -> None:
     assert thinking_scale_line(True, "max") == (
         "off auto none minimal low medium high xhigh [max]"
     )
+
+
+def test_effort_none_disables_thinking_and_gemini_caps_max() -> None:
+    oai: dict = {"reasoning_effort": "high"}
+    apply_openai_thinking(oai, True, model="gpt-5.4", effort="none")
+    assert oai["thinking"] == {"type": "disabled"}
+    assert "reasoning_effort" not in oai
+
+    claude: dict = {}
+    apply_anthropic_thinking(claude, True, model="claude-sonnet-4-6", effort="none")
+    assert claude["thinking"] == {"type": "disabled"}
+    assert "output_config" not in claude
+
+    assert map_openai_reasoning_effort("gemini-2.5-pro", "max") == "high"
+    assert map_openai_reasoning_effort("gemini-2.5-pro", "xhigh") == "high"
+    assert map_openai_reasoning_effort("gemini-4-neon", "max") == "xhigh"
+    assert map_openai_reasoning_effort("gemini-4-neon", "xhigh") == "xhigh"
+
+
+def test_anthropic_budget_clamped_below_max_tokens() -> None:
+    body: dict = {"max_tokens": 8192}
+    apply_anthropic_thinking(body, True, model="claude-sonnet-4-5", effort="max", budget_tokens=1024)
+    assert body["thinking"]["budget_tokens"] == 7168
+    assert body["thinking"]["budget_tokens"] < body["max_tokens"]
+
+    small: dict = {"max_tokens": 1000}
+    apply_anthropic_thinking(small, True, model="claude-3-7-sonnet", effort="medium", budget_tokens=1024)
+    assert small["thinking"]["budget_tokens"] == 999
+
+
+def test_slash_think_aliases_stay_aligned_with_ai_thinking() -> None:
+    from argusai.core.channels.slash import think_action
+
+    for alias, expected in (
+        ("automatic", "auto"),
+        ("default", "auto"),
+        ("min", "minimal"),
+        ("lowest", "minimal"),
+        ("mid", "medium"),
+        ("x-high", "xhigh"),
+        ("extra", "xhigh"),
+        ("maximum", "max"),
+        ("off", "off"),
+    ):
+        assert think_action((alias,)) == expected
