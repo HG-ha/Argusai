@@ -151,7 +151,7 @@ def test_main_builds_artifacts_but_only_version_tag_pushes_publish():
         "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
     )
     publish = config["jobs"]["publish"]
-    assert publish["needs"] == ["validate", "build", "source"]
+    assert publish["needs"] == ["validate", "build", "build-shell", "source"]
     assert set(config["on"]["workflow_dispatch"]["inputs"]) == {"ref"}
     assert publish["if"] == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"
     assert publish["permissions"] == {"contents": "write"}
@@ -170,10 +170,19 @@ def test_main_builds_artifacts_but_only_version_tag_pushes_publish():
     assert '["git", "push", "origin", "HEAD:main"]' in website_step["run"]
     assert "--tags" not in website_step["run"]
     build = config["jobs"]["build"]
-    assert "if" not in build  # Main pushes and manual runs exercise all native builds.
+    assert build["if"] == "needs.validate.outputs.skip_build != 'true'"
     assert build["steps"][0]["with"]["ref"] == "${{ needs.validate.outputs.commit }}"
     assert build["strategy"]["fail-fast"] == "false"
     assert {(row["runtime"], row["os"], row["architecture"]) for row in build["strategy"]["matrix"]["include"]} == {
+        ("win-x64", "windows-2022", "x64"), ("win-arm64", "windows-11-arm", "arm64"),
+        ("macos-arm64", "macos-15", "arm64"), ("linux-x64", "ubuntu-24.04", "x64"),
+        ("linux-arm64", "ubuntu-24.04-arm", "arm64"),
+    }
+    build_shell = config["jobs"]["build-shell"]
+    assert build_shell["if"] == "needs.validate.outputs.skip_build != 'true'"
+    assert build_shell["needs"] == "validate"
+    assert build_shell["strategy"]["fail-fast"] == "false"
+    assert {(row["runtime"], row["os"], row["architecture"]) for row in build_shell["strategy"]["matrix"]["include"]} == {
         ("win-x64", "windows-2022", "x64"), ("win-arm64", "windows-11-arm", "arm64"),
         ("macos-arm64", "macos-15", "arm64"), ("linux-x64", "ubuntu-24.04", "x64"),
         ("linux-arm64", "ubuntu-24.04-arm", "arm64"),
@@ -189,20 +198,24 @@ def test_main_builds_artifacts_but_only_version_tag_pushes_publish():
     assert source["needs"] == "validate"
     assert source["env"]["RELEASE_TAG"] == "${{ needs.validate.outputs.release_tag }}"
     assert source["steps"][0]["with"]["ref"] == "${{ needs.validate.outputs.commit }}"
-    assert "if" not in source  # Main pushes and manual runs get source artifacts too.
+    assert source["if"] == "needs.validate.outputs.skip_build != 'true'"
     upload = next(step for step in source["steps"] if step.get("uses", "").startswith("actions/upload-artifact@"))
     assert upload["with"]["name"] == (
         "ArgusAI-${{ needs.validate.outputs.version }}-source${{ needs.validate.outputs.artifact_suffix }}"
     )
     assert upload["with"]["if-no-files-found"] == "error"
-    native_uploads = [step for step in build["steps"] if step.get("uses", "").startswith("actions/upload-artifact@")]
-    assert [step["with"]["name"] for step in native_uploads] == [
+    desktop_uploads = [step for step in build["steps"] if step.get("uses", "").startswith("actions/upload-artifact@")]
+    assert [step["with"]["name"] for step in desktop_uploads] == [
         "ArgusAI-${{ needs.validate.outputs.version }}-desktop-${{ matrix.runtime }}${{ needs.validate.outputs.artifact_suffix }}",
+    ]
+    assert desktop_uploads[0]["with"]["if-no-files-found"] == "error"
+    assert "dist-shell" not in desktop_uploads[0]["with"]["path"]
+    shell_uploads = [step for step in build_shell["steps"] if step.get("uses", "").startswith("actions/upload-artifact@")]
+    assert [step["with"]["name"] for step in shell_uploads] == [
         "ArgusAI-${{ needs.validate.outputs.version }}-shell-${{ matrix.runtime }}${{ needs.validate.outputs.artifact_suffix }}",
     ]
-    assert all(step["with"]["if-no-files-found"] == "error" for step in native_uploads)
-    assert "dist-shell" not in native_uploads[0]["with"]["path"]
-    assert "${{ env.PACKAGE_PATH }}" not in native_uploads[1]["with"]["path"]
+    assert shell_uploads[0]["with"]["if-no-files-found"] == "error"
+    assert "${{ env.PACKAGE_PATH }}" not in shell_uploads[0]["with"]["path"]
     for job in config["jobs"].values():
         for step in job["steps"]:
             if step.get("shell") == "python":
@@ -966,11 +979,41 @@ def test_tag_push_rejects_uncommitted_release_notes_before_gh_commands(tag_push,
 def test_main_preview_never_updates_latest_or_the_stable_feed():
     config = workflow()
     preview = config["jobs"]["publish-preview"]
-    assert preview["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main'"
-    assert preview["needs"] == ["validate", "build", "source"]
+    assert preview["if"] == "github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.validate.outputs.skip_build != 'true'"
+    assert preview["needs"] == ["validate", "build", "build-shell", "source"]
     assert preview["permissions"] == {"contents": "write"}
     assert "publish-preview" not in config["jobs"]["update-website"]["needs"]
     assert python_step("publish-preview", "Verify source, desktop and Shell packages and checksums") == python_step("publish", "Verify source, desktop and Shell packages and checksums")
+
+
+@pytest.mark.parametrize("local_out, remote_out, expected", [
+    ("v0.1.25\n", "", "true"),
+    ("", "deadbeef\trefs/tags/v0.1.25\n12345678\trefs/tags/v0.1.25^{}\n", "true"),
+    ("", "deadbeef\trefs/tags/v0.1.24\n", "false"),
+])
+def test_validate_skips_duplicate_main_preview_for_tagged_commit(monkeypatch, tmp_path, local_out, remote_out, expected):
+    import time
+
+    commit = "12345678"
+    output = tmp_path / "github-output"
+    summary = tmp_path / "github-summary"
+    monkeypatch.setenv("SOURCE_COMMIT", commit)
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    def fake_run(command, **kwargs):
+        if command[:2] == ["git", "tag"]:
+            return SimpleNamespace(returncode=0, stdout=local_out)
+        if command[:2] == ["git", "ls-remote"]:
+            return SimpleNamespace(returncode=0, stdout=remote_out)
+        raise AssertionError(f"Unexpected command: {command}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    exec(python_step("validate", "Skip redundant main preview when a version tag matches HEAD"), {})
+    assert output.read_text(encoding="utf-8").strip() == f"skip_build={expected}"
+    if expected == "true":
+        assert "v0.1.25" in summary.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("existing", [False, True])
