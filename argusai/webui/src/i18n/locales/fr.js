@@ -3914,6 +3914,27 @@ export default {
     "fileDeletedToast": "Resource file deleted",
     "exportedToast": "Exported ZIP",
     "importedToast": "Skill imported",
-    "importedWithScriptsToast": "Imported skill contains scripts — review scripts/ before running"
+    "importedWithScriptsToast": "Imported skill contains scripts — review scripts/ before running",
+    "loadMoreCount": "Load more ({shown} / {total})",
+    "marketplace": "Marketplace",
+    "marketTitle": "Skill Marketplace",
+    "marketSubtitle": "Discover and preview SKILL.md packages from skills.sh or GitHub repositories before importing locally.",
+    "marketSourceIndex": "Public skill index & installs",
+    "marketSourceGithub": "Browse any owner/repo skill pack",
+    "marketSearchIndexPlaceholder": "Search skills (e.g. security, audit, pentest)…",
+    "marketSearchGithubPlaceholder": "Enter GitHub repo (owner/repo or URL)…",
+    "marketSearch": "Search",
+    "marketSearching": "Searching…",
+    "marketSearchFailed": "Failed to search skill marketplace",
+    "marketPreviewFailed": "Failed to preview skill",
+    "marketInstallFailed": "Failed to install skill",
+    "marketEmpty": "No matching remote skills",
+    "marketSelectPrompt": "Select a skill to preview SKILL.md and companion files",
+    "marketInstall": "Install",
+    "marketInstalling": "Installing…",
+    "marketReinstall": "Reinstall",
+    "marketOverwriteTitle": "Overwrite existing skill?",
+    "marketOverwriteConfirm": "A local skill named \"{name}\" already exists. Reinstalling replaces the copy in your user skills directory.",
+    "marketInstalledToast": "Installed from marketplace and hot-reloaded"
   }
 }

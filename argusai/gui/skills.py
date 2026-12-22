@@ -238,3 +238,87 @@ class SkillsMixin:
             return {"ok": True, "path": str(target)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    def _installed_skill_sources(self, user_dir: Path) -> dict[str, str]:
+        mapping: dict[str, str] = {}
+        try:
+            for rec in skill_store.load_all_skills(user_dir=user_dir, include_disabled=True):
+                src = str(rec.get("source") or "builtin")
+                mapping[str(rec.get("dir_name") or "").lower()] = src
+                mapping[str(rec.get("name") or "").lower()] = src
+        except Exception:
+            pass
+        return mapping
+
+    def search_skill_marketplace(
+        self,
+        source: str = "skills_sh",
+        query: str = "",
+        limit: int = 40,
+    ) -> dict[str, Any]:
+        try:
+            from argusai.core.infra import skill_registry
+
+            u_dir = self._skills_user_dir()
+            res = skill_registry.search_skill_marketplace(
+                source=str(source or "skills_sh"),
+                query=str(query or ""),
+                limit=int(limit or 40),
+            )
+            installed = self._installed_skill_sources(u_dir)
+            for item in res.get("skills") or []:
+                key = str(item.get("skill_id") or item.get("name") or "").lower()
+                item["installed_source"] = installed.get(key, "")
+            return res
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), "skills": []}
+
+    def preview_marketplace_skill(
+        self,
+        source: str = "skills_sh",
+        repo: str = "",
+        skill_id: str = "",
+        skill_path: str = "",
+    ) -> dict[str, Any]:
+        try:
+            from argusai.core.infra import skill_registry
+
+            u_dir = self._skills_user_dir()
+            res = skill_registry.fetch_marketplace_skill_preview(
+                repo=str(repo or ""),
+                skill_id=str(skill_id or ""),
+                skill_path=str(skill_path or ""),
+                source=str(source or "skills_sh"),
+            )
+            installed = self._installed_skill_sources(u_dir)
+            name_key = str(res.get("name") or "").lower()
+            id_key = str(res.get("skill_id") or "").lower()
+            res["installed_source"] = installed.get(name_key) or installed.get(id_key) or ""
+            return res
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def install_marketplace_skill(
+        self,
+        source: str = "skills_sh",
+        repo: str = "",
+        skill_id: str = "",
+        skill_path: str = "",
+        override_existing: bool = True,
+    ) -> dict[str, Any]:
+        try:
+            from argusai.core.infra import skill_registry
+
+            _ = source  # Reserved for future marketplace backends.
+            u_dir = self._skills_user_dir()
+            rec = skill_registry.install_marketplace_skill(
+                repo=str(repo or ""),
+                skill_id=str(skill_id or ""),
+                skill_path=str(skill_path or ""),
+                override_existing=bool(override_existing),
+                user_dir=u_dir,
+            )
+            self._reload_skills_live(u_dir)
+            return {"ok": True, "skill": rec}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}

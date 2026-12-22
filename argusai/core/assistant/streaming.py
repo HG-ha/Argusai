@@ -928,6 +928,7 @@ _CONFIRM_TOOLS = _WRITE_TOOLS | {
     "skill_run_script",
     # Mutating user skills changes assistant instructions and bundled scripts.
     "skill_save", "skill_save_file", "skill_delete", "skill_set_enabled",
+    "skill_marketplace_install",
     "http_probe", "payload_probe", "browser_probe", "browser_evaluate", "ping_host", "dns_lookup",
     "trace_route", "http_curl", "http_request_impersonate", "whois_lookup", "nmap_scan", "browser_trace",
     "network_discover_hosts", "network_scan_ports", "network_fingerprint_services", "network_profile_host",

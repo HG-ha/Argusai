@@ -108,6 +108,7 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "external_tool_inventory", "external_tool_install_plan", "plan_pentest", "tool_search",
         "skill_list", "skill_search", "skill_read", "skill_read_resource", "skill_run_script",
         "skill_save", "skill_save_file", "skill_delete", "skill_set_enabled",
+        "skill_marketplace_search", "skill_marketplace_preview", "skill_marketplace_install",
         "set_todos", "add_todos", "update_todo", "complete_todo_with_refs", "create_validation_todo", "assessment_plan_snapshot", "list_todos", "clear_todos",
         "user_todo_create", "user_todo_list", "user_todo_update", "user_todo_complete", "user_todo_delete",
         "user_profile_read", "user_profile_suggest_update", "user_profile_apply_update",
@@ -442,7 +443,8 @@ TOOL_GROUPS: dict[str, list[str]] = {
     "always": [
         "get_app_snapshot", "list_checks", "launch_chrome", "plan_pentest",
         "tool_search", "invoke_catalogue_tool", "skill_list", "skill_search", "skill_read", "skill_read_resource", "skill_run_script",
-        "skill_save", "skill_save_file", "skill_delete", "skill_set_enabled", "domain_inventory", "asset_ref_normalize",
+        "skill_save", "skill_save_file", "skill_delete", "skill_set_enabled",
+        "skill_marketplace_search", "skill_marketplace_preview", "skill_marketplace_install", "domain_inventory", "asset_ref_normalize",
         "tool_adapter_inventory", "external_tool_inventory",
         "search_memory", "search_all_memory", "read_assistant_session",
         "list_session_messages", "read_session_message",
@@ -1324,6 +1326,26 @@ EXPLICIT_SCHEMAS: dict[str, dict[str, Any]] = {
     "skill_set_enabled": {
         "name": {"type": "string", "description": "Skill name or directory name."},
         "enabled": {"type": "boolean", "description": "True to enable, false to disable."},
+    },
+    "skill_marketplace_search": {
+        "source": {"type": "string", "description": "Marketplace source: 'skills_sh' (public index) or 'github' (browse owner/repo).", "default": "skills_sh"},
+        "query": {"type": "string", "description": "Search keyword for skills_sh (defaults to 'security' when empty/short), or owner/repo / GitHub URL for github.", "default": ""},
+        "limit": {"type": "integer", "description": "Max entries to return (1-50).", "default": 20},
+    },
+    "skill_marketplace_preview": {
+        "repo": {"type": "string", "description": "GitHub repository slug (owner/repo) returned by skill_marketplace_search."},
+        "skill_id": {"type": "string", "description": "Skill id returned by skill_marketplace_search."},
+        "skill_path": {"type": "string", "description": "Optional exact SKILL.md path inside the repo.", "default": ""},
+        "source": {"type": "string", "description": "Marketplace source ('skills_sh' or 'github').", "default": "skills_sh"},
+        "max_chars": {"type": "integer", "description": "Maximum body characters to return.", "default": 24000},
+        "offset": {"type": "integer", "description": "0-based character offset.", "default": 0},
+    },
+    "skill_marketplace_install": {
+        "repo": {"type": "string", "description": "GitHub repository slug (owner/repo) returned by skill_marketplace_search."},
+        "skill_id": {"type": "string", "description": "Skill id returned by skill_marketplace_search."},
+        "skill_path": {"type": "string", "description": "Optional exact SKILL.md path inside the repo.", "default": ""},
+        "source": {"type": "string", "description": "Marketplace source ('skills_sh' or 'github').", "default": "skills_sh"},
+        "override_existing": {"type": "boolean", "description": "Overwrite an existing user skill/override of the same name.", "default": True},
     },
     "kb_search": {
         "query": {"type": "string", "description": "Keyword query (title/tags/applies_to/trigger_terms are searched)."},

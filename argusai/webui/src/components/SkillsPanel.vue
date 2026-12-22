@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { NSelect, NSwitch } from 'naive-ui'
 import { api } from '../api.js'
 import { navigate, route } from '../router.js'
@@ -8,9 +8,11 @@ import { showToast } from '../state.js'
 import { useConfirm } from '../composables/useConfirm.js'
 import { useLiveChannel } from '../composables/useLiveChannel.js'
 import MarkdownText from './assistant/MarkdownText.vue'
+import SkillMarketplaceModal from './SkillMarketplaceModal.vue'
 import WorkbenchModal from './workbench/WorkbenchModal.vue'
 
 const confirmDialog = useConfirm()
+const LIST_CHUNK = 30
 
 const skills = ref([])
 const toolOptions = ref([])
@@ -18,6 +20,8 @@ const loading = ref(false)
 const saving = ref(false)
 const searchText = ref('')
 const sourceFilter = ref('all') // 'all' | 'builtin' | 'override' | 'custom'
+const visibleCount = ref(LIST_CHUNK)
+const skillsListEl = ref(null)
 const selectedName = ref('')
 const activeSkill = ref(null)
 const activeTab = ref('edit') // 'edit' | 'files' | 'preview'
@@ -25,6 +29,7 @@ const editorMode = ref('form') // 'form' | 'raw'
 const dirty = ref(false)
 const skillsRoot = ref('')
 const importInput = ref(null)
+const showMarketModal = ref(false)
 
 // Form draft for SKILL.md
 const draft = ref(emptyDraft())
@@ -84,6 +89,39 @@ const filteredSkills = computed(() => {
     ].join(' ').toLowerCase()
     return hay.includes(q)
   })
+})
+
+const visibleSkills = computed(() => filteredSkills.value.slice(0, visibleCount.value))
+const hasMoreSkills = computed(() => filteredSkills.value.length > visibleSkills.value.length)
+
+function loadMoreSkills() {
+  if (!hasMoreSkills.value) return
+  visibleCount.value = Math.min(filteredSkills.value.length, visibleCount.value + LIST_CHUNK)
+}
+
+function onSkillsListScroll(ev) {
+  const el = ev.target
+  if (!el || !hasMoreSkills.value) return
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 100) {
+    loadMoreSkills()
+  }
+}
+
+async function ensureSkillVisible(dirName) {
+  const idx = filteredSkills.value.findIndex((s) => s.dir_name === dirName || s.name === dirName)
+  if (idx >= visibleCount.value) {
+    visibleCount.value = Math.min(filteredSkills.value.length, idx + 10)
+  }
+  await nextTick()
+  const el = skillsListEl.value?.querySelector(`[data-skill="${CSS.escape(dirName)}"]`)
+  if (el && typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'nearest' })
+  }
+}
+
+watch([searchText, sourceFilter], () => {
+  visibleCount.value = LIST_CHUNK
+  if (skillsListEl.value) skillsListEl.value.scrollTop = 0
 })
 
 const totalResourceCount = computed(() => {
@@ -190,6 +228,7 @@ async function selectSkill(name, { skipConfirm = false, updateUrl = true } = {})
     fileDirty.value = false
     showNewFile.value = false
     if (updateUrl) navigate(`/skills/${encodeURIComponent(selectedName.value)}`)
+    void ensureSkillVisible(selectedName.value)
   } catch (err) {
     showToast(err.message || String(err), 'error')
   }
@@ -490,6 +529,23 @@ async function onImportSelected(ev) {
   }
 }
 
+async function onMarketInstalled(skill) {
+  await refreshListSummary(skill)
+  selectedName.value = skill.dir_name
+  activeSkill.value = skill
+  hydrateDraft(skill)
+  showMarketModal.value = false
+  if (skill.has_scripts) {
+    activeTab.value = 'files'
+    showToast(t('skills.importedWithScriptsToast'), 'warning')
+  } else {
+    activeTab.value = 'preview'
+    showToast(t('skills.marketInstalledToast'), 'ok')
+  }
+  navigate(`/skills/${encodeURIComponent(skill.dir_name)}`)
+  void ensureSkillVisible(skill.dir_name)
+}
+
 async function openSkillsFolder(targetName = '') {
   try {
     const res = await api.openSkillsDir(targetName)
@@ -527,6 +583,7 @@ onMounted(() => {
       </div>
       <div class="row-gap-sm">
         <input ref="importInput" type="file" accept=".zip" class="sr-only-input" @change="onImportSelected" />
+        <button type="button" class="ghost" @click="showMarketModal = true">{{ t('skills.marketplace') }}</button>
         <button type="button" class="ghost" @click="triggerImport">{{ t('skills.importZip') }}</button>
         <button type="button" class="ghost" :title="skillsRoot" @click="openSkillsFolder('')">{{ t('skills.openDir') }}</button>
         <button type="button" class="primary" @click="openCreateModal">{{ t('skills.newSkill') }}</button>
@@ -559,13 +616,14 @@ onMounted(() => {
           </div>
         </div>
 
-        <div class="skills-list" role="list">
+        <div ref="skillsListEl" class="skills-list" role="list" @scroll="onSkillsListScroll">
           <div v-if="!filteredSkills.length && !loading" class="skills-list-empty">
             {{ t('skills.emptyList') }}
           </div>
           <div
-            v-for="item in filteredSkills"
+            v-for="item in visibleSkills"
             :key="item.dir_name"
+            :data-skill="item.dir_name"
             class="skill-row"
             :class="{ active: selectedName === item.dir_name, disabled: !item.enabled }"
             role="listitem"
@@ -591,6 +649,11 @@ onMounted(() => {
                 @update:value="(val) => toggleEnabled(item, val)"
               />
             </div>
+          </div>
+          <div v-if="hasMoreSkills" class="skills-load-more">
+            <button type="button" class="ghost tiny" @click="loadMoreSkills">
+              {{ t('skills.loadMoreCount', { shown: visibleSkills.length, total: filteredSkills.length }) }}
+            </button>
           </div>
         </div>
       </aside>
@@ -857,6 +920,12 @@ onMounted(() => {
         </div>
       </template>
     </WorkbenchModal>
+
+    <SkillMarketplaceModal
+      :open="showMarketModal"
+      @close="showMarketModal = false"
+      @installed="onMarketInstalled"
+    />
   </div>
 </template>
 
@@ -896,6 +965,7 @@ onMounted(() => {
 
 .skills-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 2px; }
 .skills-list-empty { padding: 36px 16px; text-align: center; color: var(--muted); font-size: 12px; }
+.skills-load-more { display: flex; justify-content: center; padding: 8px 0 4px; }
 .skill-row {
   display: flex; align-items: center; gap: 8px; padding: 9px 10px;
   border-radius: 8px; cursor: pointer; border: 1px solid transparent;

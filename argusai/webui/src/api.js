@@ -492,6 +492,12 @@ export const api = {
   importSkillZip: (dataBase64, overrideExisting = true) => call("import_skill_zip", dataBase64 || "", overrideExisting !== false),
   listSkillToolNames: () => call("list_skill_tool_names"),
   openSkillsDir: (name = "") => call("open_skills_dir", name || ""),
+  searchSkillMarketplace: (source = "skills_sh", query = "", limit = 40) =>
+    call("search_skill_marketplace", source || "skills_sh", query || "", limit || 40),
+  previewMarketplaceSkill: (source = "skills_sh", repo = "", skillId = "", skillPath = "") =>
+    call("preview_marketplace_skill", source || "skills_sh", repo || "", skillId || "", skillPath || ""),
+  installMarketplaceSkill: (source = "skills_sh", repo = "", skillId = "", skillPath = "", overrideExisting = true) =>
+    call("install_marketplace_skill", source || "skills_sh", repo || "", skillId || "", skillPath || "", overrideExisting !== false),
 
   getDesktopActionStatus: (sessionId) => call("get_desktop_action_status", sessionId || ""),
   stopDesktopAction: (sessionId) => call("stop_desktop_action", sessionId || ""),

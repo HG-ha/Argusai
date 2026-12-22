@@ -32,6 +32,7 @@ _AGENT_CONTROL_TOOLS = {
     "skill_save_file",
     "skill_delete",
     "skill_set_enabled",
+    "skill_marketplace_install",
     "send_agent_input",
     "pause_agent",
     "resume_agent",

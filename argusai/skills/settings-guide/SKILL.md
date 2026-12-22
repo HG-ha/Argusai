@@ -41,6 +41,7 @@ User fills: base URL, API key, model name. Each endpoint has a priority — high
 ### Agent Skills
 - Built-in skills live in the package (read-only); user-created and overridden skills live under `<data_root>/skills/` and are managed from the **Skills** sidebar page (`#/skills`) or `argusai skills` CLI with live hot reload and `scripts/` / `references/` / `assets/` support.
 - The main Agent can also create, edit, toggle, add resource/script files to, and delete/revert skills via `skill_save`, `skill_save_file`, `skill_set_enabled`, and `skill_delete` (all confirmation-gated, following the session's auto-approve settings). Keep `SKILL.md` under 300 lines and place large guides in `references/`.
+- To browse and import community skills from the **Skill Marketplace** (`skills.sh` or GitHub `owner/repo`), use `skill_marketplace_search` (read-only), `skill_marketplace_preview` (read-only; inspect content and any `scripts/` first), and `skill_marketplace_install` (confirmation-gated; never auto-executes scripts).
 
 ### Reverse toolchain (JADX / Frida / APKTool / capa / …)
 - **Settings → Reverse toolchain paths**: optional absolute paths when tools are not on PATH. **Scan PATH** detects installed binaries; **Install** downloads supported tools into `data_root/tools/reverse/` and saves paths (needs network + user click).

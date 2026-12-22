@@ -81,3 +81,37 @@ def test_gui_skill_api_contract_matches_api_js() -> None:
     assert methods
     for name in methods:
         assert hasattr(Api, name), f"Missing Api.{name} referenced in api.js"
+
+
+def test_gui_skill_marketplace_bridge_annotates_installed(tmp_path: Path, monkeypatch) -> None:
+    from argusai.core.infra import skill_registry
+
+    host = _FakeSkillsHost(tmp_path / "data")
+    monkeypatch.setattr(
+        skill_registry,
+        "search_skill_marketplace",
+        lambda source="skills_sh", query="", limit=40: {
+            "ok": True,
+            "source": source,
+            "skills": [{"source": source, "repo": "a/b", "skill_id": "js-reverse", "name": "js-reverse"}],
+        },
+    )
+    res = host.search_skill_marketplace("skills_sh", "reverse", 20)
+    assert res["ok"] is True
+    assert res["skills"][0]["installed_source"] == "builtin"
+
+    monkeypatch.setattr(
+        skill_registry,
+        "fetch_marketplace_skill_preview",
+        lambda repo, skill_id, skill_path="", source="skills_sh": {
+            "ok": True,
+            "source": source,
+            "repo": repo,
+            "skill_id": skill_id,
+            "name": skill_id,
+            "description": "Preview",
+        },
+    )
+    prev = host.preview_marketplace_skill("skills_sh", "a/b", "js-reverse", "")
+    assert prev["ok"] is True
+    assert prev["installed_source"] == "builtin"

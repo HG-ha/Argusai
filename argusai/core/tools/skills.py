@@ -518,6 +518,135 @@ def skill_set_enabled(
         return {"ok": False, "error": str(exc), "name": skill_name}
 
 
+def _installed_skill_source_map(api: Any) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    try:
+        for rec in _load_project_skills(api=api, include_disabled=True):
+            src = str(rec.get("source") or "builtin")
+            mapping[str(rec.get("dir_name") or "").lower()] = src
+            mapping[str(rec.get("name") or "").lower()] = src
+    except Exception:
+        pass
+    return mapping
+
+
+def skill_marketplace_search(
+    api: Any,
+    source: str = "skills_sh",
+    query: str = "",
+    limit: int = 20,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Search public Agent Skills from skills.sh or list skills in a GitHub owner/repo."""
+    from argusai.core.infra import skill_registry
+
+    try:
+        capped = _safe_int(limit, 20, 1, 50)
+        res = skill_registry.search_skill_marketplace(
+            source=str(source or "skills_sh"),
+            query=str(query or ""),
+            limit=capped,
+        )
+        installed = _installed_skill_source_map(api)
+        for item in res.get("skills") or []:
+            key = str(item.get("skill_id") or item.get("name") or "").lower()
+            item["installed_source"] = installed.get(key, "")
+        return res
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "skills": []}
+
+
+def skill_marketplace_preview(
+    api: Any,
+    repo: str = "",
+    skill_id: str = "",
+    skill_path: str = "",
+    source: str = "skills_sh",
+    max_chars: int = 24000,
+    offset: int = 0,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Fetch and preview a remote SKILL.md and its scripts/references/assets before installing."""
+    from argusai.core.infra import skill_registry
+
+    clean_repo = str(repo or "").strip()
+    clean_id = str(skill_id or "").strip()
+    if not clean_repo or not clean_id:
+        return {"ok": False, "error": "repo and skill_id are required"}
+    try:
+        res = skill_registry.fetch_marketplace_skill_preview(
+            repo=clean_repo,
+            skill_id=clean_id,
+            skill_path=str(skill_path or ""),
+            source=str(source or "skills_sh"),
+        )
+        body = str(res.get("body") or "")
+        start = max(0, int(offset or 0))
+        limit = _safe_int(max_chars, 24000, 256, 100000)
+        end = min(len(body), start + limit)
+        installed = _installed_skill_source_map(api)
+        name_key = str(res.get("name") or "").lower()
+        id_key = str(res.get("skill_id") or "").lower()
+        res["body"] = body[start:end]
+        res["offset"] = start
+        res["end_offset"] = end
+        res["total_chars"] = len(body)
+        res["truncated"] = end < len(body)
+        res["raw"] = ""  # Avoid duplicating full SKILL.md content in model context.
+        res["installed_source"] = installed.get(name_key) or installed.get(id_key) or ""
+        return res
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "repo": clean_repo, "skill_id": clean_id}
+
+
+def skill_marketplace_install(
+    api: Any,
+    repo: str = "",
+    skill_id: str = "",
+    skill_path: str = "",
+    source: str = "skills_sh",
+    override_existing: bool = True,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Download and install a remote skill into user data_root (never executes scripts)."""
+    from argusai.core.assistant.skill_store import resolve_user_skills_dir
+    from argusai.core.infra import skill_registry
+
+    _ = source  # Reserved for future marketplace backends.
+    clean_repo = str(repo or "").strip()
+    clean_id = str(skill_id or "").strip()
+    if not clean_repo or not clean_id:
+        return {"ok": False, "error": "repo and skill_id are required"}
+    try:
+        user_dir = resolve_user_skills_dir(api=api)
+        rec = skill_registry.install_marketplace_skill(
+            repo=clean_repo,
+            skill_id=clean_id,
+            skill_path=str(skill_path or ""),
+            override_existing=bool(override_existing),
+            user_dir=user_dir,
+        )
+        _after_skill_mutation(api, user_dir)
+        out: dict[str, Any] = {
+            "ok": True,
+            "name": rec["name"],
+            "source": rec["source"],
+            "path": rec["path"],
+            "enabled": bool(rec.get("enabled", True)),
+            "has_scripts": bool(rec.get("has_scripts")),
+            "line_count": rec["line_count"],
+            "resources": rec["resources"],
+        }
+        if rec.get("has_scripts"):
+            out["script_review_warning"] = (
+                "Installed skill contains executable files under scripts/. "
+                "Review them with skill_read_resource before running via skill_run_script."
+            )
+        return out
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "repo": clean_repo, "skill_id": clean_id}
+
+
 def _skill_heading_level(line: str) -> int:
     stripped = line.lstrip()
     if not stripped.startswith("#"):

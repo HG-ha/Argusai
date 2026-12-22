@@ -408,7 +408,7 @@ def _tool_risk(name: str) -> str:
                 "binary_patch",
                 "spawn_external_agent",
                 "skill_run_script",
-                "skill_save", "skill_save_file", "skill_delete",
+                "skill_save", "skill_save_file", "skill_delete", "skill_marketplace_install",
                 "user_profile_apply_update",
                 # Persists a JS decryptor that runs in managed Node on every matching flow.
                 "proxy_decrypt_script_rule_save",
@@ -787,6 +787,8 @@ def build_tool_registry(api: Any, session_id: str | None = None, allow_web_searc
                 required = ["name"]
             elif tool_name == "mcp_marketplace_get":
                 required = ["server_id"]
+            elif tool_name in {"skill_marketplace_preview", "skill_marketplace_install"}:
+                required = ["repo", "skill_id"]
             elif tool_name in {
                 "mcp_server_delete", "mcp_server_health",
                 "mcp_server_list_tools", "mcp_server_list_resources",

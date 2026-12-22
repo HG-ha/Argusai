@@ -302,3 +302,85 @@ def test_agent_skill_management_tools_and_policy(tmp_path: Path) -> None:
     finally:
         skill_store.set_active_user_skills_dir(prev_user)
         reload_skills(user_dir=prev_user)
+
+
+def test_agent_skill_marketplace_tools_and_policy(tmp_path: Path, monkeypatch) -> None:
+    from argusai.core.assistant.subagent import _AGENT_CONTROL_TOOLS
+    from argusai.core.infra import skill_registry
+
+    prev_user = skill_store._ACTIVE_USER_DIR
+    try:
+        events: list[tuple[str, dict]] = []
+        api = _fake_api(tmp_path)
+        api._emit_live_event = lambda ch, payload: events.append((ch, payload))
+        reg = build_tool_registry(api=api, allow_web_search=True)
+
+        assert "skill_marketplace_search" in reg._tools
+        assert "skill_marketplace_preview" in reg._tools
+        assert "skill_marketplace_install" in reg._tools
+        assert reg._tools["skill_marketplace_search"].risk == "low"
+        assert reg._tools["skill_marketplace_preview"].risk == "low"
+        assert reg._tools["skill_marketplace_install"].risk == "high"
+        assert "skill_marketplace_search" not in _CONFIRM_TOOLS
+        assert "skill_marketplace_preview" not in _CONFIRM_TOOLS
+        assert "skill_marketplace_install" in _CONFIRM_TOOLS
+        assert "skill_marketplace_install" not in _NO_AUTO_APPROVE_TOOLS
+        assert "skill_marketplace_install" in _AGENT_CONTROL_TOOLS
+
+        monkeypatch.setattr(
+            skill_registry,
+            "search_skill_marketplace",
+            lambda source="skills_sh", query="", limit=20: {
+                "ok": True,
+                "source": source,
+                "skills": [{"source": source, "repo": "acme/sec", "skill_id": "js-reverse", "name": "js-reverse"}],
+            },
+        )
+        found = skill_tools.skill_marketplace_search(api, query="reverse")
+        assert found["ok"] is True
+        assert found["skills"][0]["installed_source"] == "builtin"
+
+        monkeypatch.setattr(
+            skill_registry,
+            "fetch_marketplace_skill_preview",
+            lambda repo, skill_id, skill_path="", source="skills_sh": {
+                "ok": True,
+                "source": source,
+                "repo": repo,
+                "skill_id": skill_id,
+                "name": skill_id,
+                "description": "Remote preview",
+                "body": "Body text " * 40,
+                "raw": "---\nname: x\n---\nraw",
+                "scripts": ["scripts/run.py"],
+                "references": [],
+                "assets": [],
+                "has_scripts": True,
+            },
+        )
+        prev = skill_tools.skill_marketplace_preview(api, repo="acme/sec", skill_id="mkt-demo", max_chars=256)
+        assert prev["ok"] is True
+        assert prev["truncated"] is True
+        assert prev["raw"] == ""
+        assert prev["has_scripts"] is True
+
+        def fake_install(repo, skill_id, skill_path="", override_existing=True, user_dir=None, **kw):
+            raw = skill_store.compose_skill_markdown(
+                name=skill_id,
+                description="Installed from marketplace",
+                body="# Installed\n",
+            )
+            skill_store.save_skill(skill_id, raw, user_dir=user_dir)
+            skill_store.save_skill_file(skill_id, "scripts/run.py", "print('hi')\n", user_dir=user_dir)
+            return skill_store.find_skill(skill_id, user_dir=user_dir)
+
+        monkeypatch.setattr(skill_registry, "install_marketplace_skill", fake_install)
+        inst = skill_tools.skill_marketplace_install(api, repo="acme/sec", skill_id="mkt-demo")
+        assert inst["ok"] is True
+        assert inst["has_scripts"] is True
+        assert "script_review_warning" in inst
+        assert any(s.name == "mkt-demo" for s in _SKILL_DOCS)
+        assert events and events[-1][0] == "skills"
+    finally:
+        skill_store.set_active_user_skills_dir(prev_user)
+        reload_skills(user_dir=prev_user)

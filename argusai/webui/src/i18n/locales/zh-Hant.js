@@ -3914,6 +3914,27 @@ export default {
     "fileDeletedToast": "資源檔案已刪除",
     "exportedToast": "已匯出 ZIP",
     "importedToast": "已匯入技能",
-    "importedWithScriptsToast": "已匯入含腳本的技能，請先審查 scripts/ 下程式碼"
+    "importedWithScriptsToast": "已匯入含腳本的技能，請先審查 scripts/ 下程式碼",
+    "loadMoreCount": "顯示更多（{shown} / {total}）",
+    "marketplace": "技能市場",
+    "marketTitle": "技能市場",
+    "marketSubtitle": "從 skills.sh 或 GitHub 倉庫探索並預覽 SKILL.md，安全匯入到本地技能目錄。",
+    "marketSourceIndex": "公開技能搜尋與熱度排行",
+    "marketSourceGithub": "瀏覽任意 owner/repo 技能包",
+    "marketSearchIndexPlaceholder": "搜尋技能關鍵詞（如 security、audit、pentest）…",
+    "marketSearchGithubPlaceholder": "輸入 GitHub 倉庫（如 owner/repo 或連結）…",
+    "marketSearch": "搜尋",
+    "marketSearching": "搜尋中…",
+    "marketSearchFailed": "搜尋技能市場失敗",
+    "marketPreviewFailed": "預覽技能失敗",
+    "marketInstallFailed": "安裝技能失敗",
+    "marketEmpty": "未找到相符的遠端技能",
+    "marketSelectPrompt": "點擊左側技能預覽 SKILL.md 與資源檔案",
+    "marketInstall": "安裝",
+    "marketInstalling": "安裝中…",
+    "marketReinstall": "覆蓋重裝",
+    "marketOverwriteTitle": "覆蓋本地已有技能？",
+    "marketOverwriteConfirm": "本地已存在「{name}」，繼續安裝將用市場版本覆蓋使用者目錄中的副本。",
+    "marketInstalledToast": "已從技能市場安裝並熱重載"
   }
 }
