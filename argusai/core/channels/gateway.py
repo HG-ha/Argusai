@@ -856,6 +856,7 @@ class ChannelGateway:
             if identity.bound_session_id:
                 target["session_id"] = identity.bound_session_id
             if not selector or selector.lower() == "list":
+                target["auto_refresh"] = "1"
                 return self._endpoints_reply(event, identity, target)
             if selector.lower() in {"refresh", "reload"}:
                 target["refresh"] = "1"
@@ -1107,12 +1108,20 @@ class ChannelGateway:
                     event,
                     str(result.get("error") or self._t("think_unavailable")),
                 )
+            runtime = result.get("runtime") if isinstance(result.get("runtime"), dict) else {}
+            runtime_id = str(runtime.get("runtime_id") or "").strip()
+            effort = str(result.get("thinking_effort") or "high")
+            if runtime_id and runtime_id != "argusai-native" and result.get("acp_thinking_synced") is False:
+                return self._reply(
+                    event,
+                    self._t("think_acp_not_synced", effort=effort),
+                )
             if result.get("enabled"):
                 return self._reply(
                     event,
                     self._t(
                         "think_on_effort",
-                        effort=str(result.get("thinking_effort") or "high"),
+                        effort=effort,
                     ),
                 )
             return self._reply(event, self._t("think_off"))
@@ -1646,15 +1655,27 @@ class ChannelGateway:
                 ),
                 "style": "default",
             })
+        if kind == "acp_model" and len(actions) < 10 and identity.bound_session_id:
+            actions.append({
+                "label": self._t("acp_model_refresh_label"),
+                "token": self.store.issue_action(
+                    channel_id=event.channel_id,
+                    identity_id=identity.id,
+                    session_id=identity.bound_session_id,
+                    payload={"kind": "endpoint_refresh", "session_id": identity.bound_session_id},
+                ),
+                "style": "default",
+            })
+        footer = self._t("acp_model_list_hint" if kind == "acp_model" else "endpoint_list_hint")
+        if kind == "acp_model" and result.get("stale"):
+            footer = f"{self._t('acp_model_stale_hint')}\n{footer}"
         return self._reply(event, "", blocks=({
             "type": "info",
             "title": self._card_title(
                 "acp_model_list_title" if kind == "acp_model" else "endpoint_list_title"
             ),
             "sections": [{"title": "", "rows": lines}],
-            "footer": self._t(
-                "acp_model_list_hint" if kind == "acp_model" else "endpoint_list_hint"
-            ),
+            "footer": footer,
             "actions": actions,
         },))
 
@@ -2266,6 +2287,15 @@ class ChannelGateway:
                 identity,
                 {"id": str(action.get("agent_id") or "")},
             )
+        if kind == "endpoint_refresh":
+            if not self._allowed(identity, "configure"):
+                return self._reply(event, self._t("endpoint_not_allowed"))
+            if self.endpoint_handler is None:
+                return self._reply(event, self._t("endpoint_unavailable"))
+            refresh_target: dict[str, Any] = {"refresh": "1"}
+            if identity.bound_session_id:
+                refresh_target["session_id"] = identity.bound_session_id
+            return self._endpoints_reply(event, identity, refresh_target)
         if kind in {"endpoint_prompt", "switch_endpoint"}:
             if not self._allowed(identity, "configure"):
                 return self._reply(event, self._t("endpoint_not_allowed"))

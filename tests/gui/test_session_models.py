@@ -100,6 +100,47 @@ def test_desktop_lists_models_from_the_stored_binding(tmp_path) -> None:
     assert result["active"]["value"] == "m1"
 
 
+def test_channel_auto_refresh_reprobes_stale_acp_models(tmp_path, monkeypatch) -> None:
+    host = _host(tmp_path, {
+        "runtime_id": "test-acp",
+        "workspace_mode": "sandbox",
+        "acp_config_options": _options("m1"),
+    })
+    probes = 0
+
+    async def fake_fetch(*args, **kwargs):
+        nonlocal probes
+        probes += 1
+        return {
+            "ok": True,
+            "config_options": [{
+                "id": "model",
+                "name": "Model",
+                "type": "select",
+                "category": "model",
+                "currentValue": "m1",
+                "options": [
+                    {"value": "m1", "name": "Model One"},
+                    {"value": "m3", "name": "Model Three"},
+                ],
+            }],
+            "prompt_capabilities": {},
+        }
+
+    monkeypatch.setattr("argusai.core.agent_runtimes.fetch_acp_config_options", fake_fetch)
+    first = host._channel_ai_endpoint("list", {"session_id": "session-1", "auto_refresh": "1"})
+    assert first["ok"] is True and probes == 1
+    assert [r["value"] for r in first["endpoints"]] == ["m1", "m3"]
+
+    # Within TTL, second auto_refresh reuses the freshly probed list.
+    second = host._channel_ai_endpoint("list", {"session_id": "session-1", "auto_refresh": "1"})
+    assert second["ok"] is True and probes == 1
+
+    # Explicit refresh bypasses TTL.
+    third = host._channel_ai_endpoint("list", {"session_id": "session-1", "refresh": "1"})
+    assert third["ok"] is True and probes == 2
+
+
 def test_desktop_switches_to_the_first_row_in_the_list(tmp_path) -> None:
     # Row 0 is the regression that matters: a falsy index used to fall through
     # to the "nothing selected" branch and report the model as missing.

@@ -765,7 +765,8 @@ class ChannelsMixin:
                     "thinking_effort": str(result.get("thinking_effort") or "high"),
                 }
             if action in THINK_EFFORT_ACTIONS:
-                result = self.set_assistant_thinking(session_id, True, effort=action)
+                enabled = action != "none"
+                result = self.set_assistant_thinking(session_id, enabled, effort=action)
             else:
                 result = self.set_assistant_thinking(session_id, action == "on")
             if not result.get("ok"):
@@ -1064,6 +1065,9 @@ class ChannelsMixin:
         force_refresh = (
             str(target.get("refresh") or "").lower() in {"1", "true", "yes"}
         )
+        auto_refresh = (
+            str(target.get("auto_refresh") or "").lower() in {"1", "true", "yes"}
+        )
         if not options and not force_refresh:
             cached = self._cached_acp_model_binding(
                 runtime.id,
@@ -1084,14 +1088,27 @@ class ChannelsMixin:
                     self._save_session(self._session_path(session_id), session, "")
                 except Exception:
                     pass
-        refresh = action == "list" and (not options or force_refresh)
+        paths = PathManager(data_root=self.settings_mgr.get().data_root)
+        cwd = (
+            binding.project_dir
+            if binding.workspace_mode == "project" and binding.project_dir
+            else str(paths.assistant_sandbox(session_id))
+        )
+        probed_at = getattr(self, "_acp_model_probed_at", None)
+        if not isinstance(probed_at, dict):
+            probed_at = {}
+            self._acp_model_probed_at = probed_at
+        cache_key = (runtime.id, cwd)
+        ttl_seconds = 300.0
+        now_mono = time.monotonic()
+        last_probed = probed_at.get(cache_key)
+        cache_expired = last_probed is None or (now_mono - float(last_probed)) >= ttl_seconds
+        refresh = action == "list" and (
+            not options
+            or force_refresh
+            or (auto_refresh and (model_source == "runtime_cache" or cache_expired))
+        )
         if refresh or (action in {"resolve", "activate"} and not options):
-            paths = PathManager(data_root=self.settings_mgr.get().data_root)
-            cwd = (
-                binding.project_dir
-                if binding.workspace_mode == "project" and binding.project_dir
-                else str(paths.assistant_sandbox(session_id))
-            )
             from .ai_endpoints import _run_blocking
 
             # A channel worker is blocked for the whole probe, which spawns and
@@ -1104,6 +1121,7 @@ class ChannelsMixin:
                 timeout_seconds=15.0,
             ))
             if probe.get("ok"):
+                probed_at[cache_key] = time.monotonic()
                 options = model_config_options(list(probe.get("config_options") or []))
                 session = self._ensure_session(session_id)
                 session.runtime_binding = normalize_session_runtime_binding({
@@ -1147,6 +1165,12 @@ class ChannelsMixin:
                     self._save_session(self._session_path(session_id), session, "")
                 except Exception:
                     pass
+            else:
+                # Avoid hammering a temporarily failing CLI on every /model call;
+                # retry automatically after 60s (or immediately on /model refresh).
+                probed_at[cache_key] = time.monotonic() - ttl_seconds + 60.0
+                stale = True
+                probe_error = str(probe.get("error") or "")
 
         if not options:
             return {"ok": False, "code": "acp_model_none"}

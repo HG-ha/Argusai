@@ -715,6 +715,14 @@ MESSAGES: dict[str, dict[str, str]] = {
             "内置 AI 端点不受影响。"
         ),
     },
+    "acp_model_refresh_label": {
+        "en": "Refresh",
+        "zh": "刷新",
+    },
+    "acp_model_stale_hint": {
+        "en": "Showing cached models because live refresh failed.",
+        "zh": "实时拉取失败，当前展示为缓存模型列表。",
+    },
     "acp_model_none": {
         "en": "This local agent does not expose a model selector over ACP.",
         "zh": "该本地 Agent 未通过 ACP 暴露模型选择。",
@@ -1050,6 +1058,10 @@ MESSAGES: dict[str, dict[str, str]] = {
     "think_off": {
         "en": "Thinking mode is off.",
         "zh": "思考模式已关闭。",
+    },
+    "think_acp_not_synced": {
+        "en": "Saved thinking preference ({effort}), but the active local agent does not expose a matching thinking option.",
+        "zh": "已保存思考偏好（{effort}），但当前本地 Agent 未暴露或不支持该思考档位。",
     },
     "usage_think": {
         "en": "Usage: /think [on|off|status|auto|none|minimal|low|medium|high|xhigh|max]",

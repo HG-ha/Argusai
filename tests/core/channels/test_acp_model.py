@@ -166,3 +166,54 @@ def test_gateway_lists_and_switches_acp_models(tmp_path) -> None:
     ))
     assert "Model Two" in applied.text
     assert [row["value"] for row in activated] == ["m2"]
+
+
+def test_channel_acp_model_auto_refreshes_and_has_refresh_button(tmp_path) -> None:
+    store, channel, _identity = _paired(tmp_path)
+    seen_targets: list[dict] = []
+
+    def endpoint_handler(action: str, target: dict) -> dict:
+        seen_targets.append({"action": action, **target})
+        return {
+            "ok": True,
+            "kind": "acp_model",
+            "stale": target.get("refresh") != "1",
+            "endpoints": [{
+                "index": 0,
+                "ordinal": 1,
+                "name": "Model New",
+                "model": "m-new",
+                "host": "Model",
+                "active": False,
+                "config_id": "model",
+                "value": "m-new",
+            }],
+        }
+
+    gateway = ChannelGateway(
+        store,
+        turn_handler=lambda _params: {"ok": True, "text": "unused"},
+        session_handler=lambda _session_id: {"ok": True},
+        cancel_handler=lambda _session_id: {"ok": True},
+        new_session_handler=lambda _identity: "session-1",
+        confirmation_handler=lambda *_args: {"ok": True},
+        endpoint_handler=endpoint_handler,
+    )
+    listing = gateway.handle(ChannelEvent(
+        channel_id=channel.id,
+        provider="webhook",
+        external_user_id="user-1",
+        external_chat_id="chat-1",
+        message_id="auto-ref-1",
+        text="/model",
+    ))
+    assert seen_targets[-1].get("auto_refresh") == "1"
+    assert "cached" in (listing.blocks[0].get("footer") or "").lower()
+
+    refreshed = gateway.handle(_event(
+        channel.id,
+        token=_find_action(listing.blocks[0], "Refresh"),
+        message_id="auto-ref-2",
+    ))
+    assert seen_targets[-1].get("refresh") == "1"
+    assert "cached" not in (refreshed.blocks[0].get("footer") or "").lower()
