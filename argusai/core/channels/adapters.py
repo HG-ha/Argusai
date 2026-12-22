@@ -1659,10 +1659,14 @@ class StreamSDKAdapter(ChannelAdapter):
                     creationflags=creationflags,
                 )
                 with self._process_lock:
+                    if self._stop.is_set():
+                        self._force_kill_sidecar(process)
+                        break
                     self._process = process
                 config = json.dumps({
                     "provider": self.config.provider,
                     "credentials": self.credentials,
+                    "parent_pid": os.getpid(),
                 }, ensure_ascii=False).encode("utf-8") + b"\n"
                 assert process.stdin is not None
                 process.stdin.write(config)

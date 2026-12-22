@@ -838,3 +838,19 @@ def test_a_frozen_build_loads_without_a_package_directory(monkeypatch) -> None:
         ]:
             del sys.modules[name]
         sys.modules.update(saved)
+
+
+def test_parent_watchdog_triggers_when_parent_pid_is_gone(monkeypatch) -> None:
+    import threading
+
+    triggered = threading.Event()
+    monkeypatch.setattr(sidecar, "_pid_alive", lambda pid: False)
+    thread = sidecar._start_parent_watchdog(
+        999999,
+        interval=0.05,
+        on_parent_exit=triggered.set,
+    )
+    assert thread is not None or sys.platform == "win32"
+    if thread is not None:
+        assert triggered.wait(timeout=1.0)
+        thread.join(timeout=1.0)

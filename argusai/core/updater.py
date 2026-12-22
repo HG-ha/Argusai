@@ -757,43 +757,131 @@ try {{
             wait_condition = " || ".join(f"kill -0 {pid} 2>/dev/null" for pid in _update_parent_pids())
             launch = f"/usr/bin/open {q(str(target))}" if self.platform_key.startswith("macos-") else f"{q(str(target / 'ArgusAI'))} --gui"
             if self.platform_key.startswith("macos-"):
-                instance_check = f"""if [ ! -x /usr/sbin/lsof ]; then printf '%s\\n' '{{"ok":false,"error":"Cannot check other running instances"}}' > "$report"; exit 1; fi
-others=$(/usr/sbin/lsof -t -- {q(str(self.executable))} 2>/dev/null || true)
-if [ -n "$others" ]; then printf '%s\\n' '{{"ok":false,"error":"Another application instance is running"}}' > "$report"; exit 1; fi"""
+                instance_check = f"""if [ ! -x /usr/sbin/lsof ]; then
+  log "lsof unavailable; cannot check running instances"
+  cleanup_stage
+  printf '%s\\n' '{{"ok":false,"error":"Cannot check other running instances"}}' > "$report"
+  relaunch_app
+  exit 1
+fi
+others=""
+attempt=0
+while [ "$attempt" -lt 20 ]; do
+  raw_others=$(/usr/sbin/lsof -t -- {q(str(self.executable))} 2>/dev/null || true)
+  others=""
+  for pid in $raw_others; do
+    [ -n "$pid" ] || continue
+    if ! kill -0 "$pid" 2>/dev/null; then continue; fi
+    args=$(/bin/ps -o args= -p "$pid" 2>/dev/null || true)
+    case " $args " in
+      *" --channel-stream-sidecar "*|*" --mcp-tool-proxy "*)
+        log "stopping leftover helper pid=$pid cmd=$args"
+        kill -TERM "$pid" 2>/dev/null || true
+        if [ "$attempt" -ge 4 ]; then kill -KILL "$pid" 2>/dev/null || true; fi
+        ;;
+      *)
+        others="$others $pid"
+        ;;
+    esac
+  done
+  if [ -z "$raw_others" ]; then break; fi
+  attempt=$((attempt+1))
+  sleep 0.25
+done
+others=$(printf '%s' "$others" | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ //; s/ $//')
+if [ -n "$others" ]; then
+  log "another application instance still running: $others"
+  for pid in $others; do
+    log "  pid=$pid cmd=$(/bin/ps -o args= -p "$pid" 2>/dev/null || true)"
+  done
+  cleanup_stage
+  printf '%s\\n' '{{"ok":false,"error":"Another application instance is running"}}' > "$report"
+  relaunch_app
+  exit 1
+fi"""
             else:
-                instance_check = """for process in /proc/[0-9]*/exe; do
-  [ -e "$process" ] || continue
-  running=$(readlink "$process" 2>/dev/null || true)
-  if [ "$running" = "$target/ArgusAI" ]; then printf '%s\\n' '{"ok":false,"error":"Another application instance is running"}' > "$report"; exit 1; fi
-done"""
+                instance_check = """attempt=0
+others=""
+while [ "$attempt" -lt 20 ]; do
+  others=""
+  for process in /proc/[0-9]*/exe; do
+    [ -e "$process" ] || continue
+    running=$(readlink "$process" 2>/dev/null || true)
+    if [ "$running" = "$target/ArgusAI" ]; then
+      pid=${process#/proc/}
+      pid=${pid%/exe}
+      args=$(tr '\\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+      case " $args " in
+        *" --channel-stream-sidecar "*|*" --mcp-tool-proxy "*)
+          log "stopping leftover helper pid=$pid"
+          kill -TERM "$pid" 2>/dev/null || true
+          if [ "$attempt" -ge 4 ]; then kill -KILL "$pid" 2>/dev/null || true; fi
+          others="$others $pid"
+          ;;
+        *)
+          others="$others $pid"
+          ;;
+      esac
+    fi
+  done
+  if [ -z "$others" ]; then break; fi
+  attempt=$((attempt+1))
+  sleep 0.25
+done
+if [ -n "$others" ]; then
+  log "another application instance still running:$others"
+  cleanup_stage
+  printf '%s\\n' '{"ok":false,"error":"Another application instance is running"}' > "$report"
+  relaunch_app
+  exit 1
+fi"""
             script = f"""#!/bin/sh
 set -eu
 unset NUITKA_ONEFILE_PARENT NUITKA_ONEFILE_BINARY NUITKA_RESUME_FILENAME
 exec >>{q(str(self.cache_dir / 'install.log'))} 2>&1
+log() {{
+  printf '[%s] %s\\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+}}
 target={q(str(target))}
 payload={q(str(payload))}
 backup={q(str(backup))}
 stage={q(str(stage))}
 report={q(str(self.cache_dir / 'install-result.json'))}
+cleanup_stage() {{
+  if [ -d "$stage" ]; then rm -rf "$stage" 2>/dev/null || true; fi
+}}
+relaunch_app() {{
+  log "launching $target"
+  {launch} >/dev/null 2>&1 &
+}}
+log "updater start version={self._manifest['version']} current={self.current_version}"
 count=0
 while {wait_condition}; do
   count=$((count+1))
-  if [ "$count" -ge 1200 ]; then printf '%s\\n' '{{"ok":false,"error":"Application did not exit"}}' > "$report"; exit 1; fi
+  if [ "$count" -ge 1200 ]; then
+    log "application did not exit before timeout"
+    cleanup_stage
+    printf '%s\\n' '{{"ok":false,"error":"Application did not exit"}}' > "$report"
+    exit 1
+  fi
   sleep 0.1
 done
 {instance_check}
 rollback() {{
   if [ -d "$backup" ] && [ ! -e "$target" ]; then mv "$backup" "$target"; fi
+  cleanup_stage
+  log "update replacement failed; previous application retained"
   printf '%s\\n' '{{"ok":false,"error":"Update replacement failed; previous application retained"}}' > "$report"
+  relaunch_app
 }}
 trap rollback HUP INT TERM
 if ! mv "$target" "$backup"; then rollback; exit 1; fi
 if ! mv "$payload" "$target"; then rollback; exit 1; fi
-rmdir "$stage/mount" 2>/dev/null || true
-rmdir "$stage" 2>/dev/null || true
+cleanup_stage
 printf '%s\\n' '{{"ok":true}}' > "$report"
+log "update replacement succeeded"
 # Keep the prior installation for recovery until the new version launches cleanly.
-{launch} >/dev/null 2>&1 &
+relaunch_app
 trap - HUP INT TERM
 """
             result_prefix = (f'{{"version":"{self._manifest["version"]}",'

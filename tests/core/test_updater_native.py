@@ -171,8 +171,17 @@ class NativeUpdaterSmoke(unittest.TestCase):
                                 "-srcfolder", str(new.parent), "-ov", "-format", "UDZO", str(package)],
                                check=True, capture_output=True, timeout=120)
                 ready = self.prepare(root, "macos-arm64", executable, package)
+                helper_text = Path(ready["helper_path"]).read_text(encoding="utf-8")
+                self.assertIn("--channel-stream-sidecar", helper_text)
+                self.assertIn("--mcp-tool-proxy", helper_text)
+                self.assertIn("cleanup_stage", helper_text)
+                self.assertIn("relaunch_app", helper_text)
+                subprocess.run(["/bin/sh", "-n", str(ready["helper_path"])], check=True)
                 process = subprocess.run(ready["command"], capture_output=True, text=True, timeout=15)
                 self.assertEqual(process.returncode, 0, process.stderr)
+                self.assertFalse(list(root.glob(".argusai-update-*")))
+                log_text = (root / "cache/install.log").read_text(encoding="utf-8")
+                self.assertIn("update replacement succeeded", log_text)
                 with (installed / "Contents/Info.plist").open("rb") as stream:
                     self.assertEqual(plistlib.load(stream)["CFBundleVersion"], "1.0.1")
                 backup = next(root.glob("ArgusAI.app.previous-*"))

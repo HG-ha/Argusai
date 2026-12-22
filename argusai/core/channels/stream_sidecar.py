@@ -5,7 +5,10 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import os
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 from typing import Any, Callable
@@ -543,10 +546,63 @@ def _run_dingtalk(credentials: dict[str, str]) -> None:
     client.start_forever()
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _start_parent_watchdog(
+    parent_pid: Any = None,
+    *,
+    interval: float = 1.0,
+    on_parent_exit: Callable[[], None] | None = None,
+) -> threading.Thread | None:
+    """Exit the sidecar if its owning parent process disappears (POSIX).
+
+    The parent closes stdin immediately after sending credentials JSON, so
+    stdin EOF cannot signal parent death after crashes or missed shutdowns.
+    """
+    if os.name != "posix":
+        return None
+    try:
+        watch_pid = int(parent_pid or 0)
+    except (TypeError, ValueError):
+        watch_pid = 0
+    initial_ppid = os.getppid()
+    stop_action = on_parent_exit or (lambda: os._exit(0))
+
+    def _watch() -> None:
+        while True:
+            time.sleep(max(0.05, float(interval)))
+            ppid_changed = initial_ppid > 1 and os.getppid() != initial_ppid
+            parent_dead = watch_pid > 1 and not _pid_alive(watch_pid)
+            if ppid_changed or parent_dead:
+                stop_action()
+                return
+
+    thread = threading.Thread(
+        target=_watch,
+        daemon=True,
+        name="argusai-sidecar-parent-watchdog",
+    )
+    thread.start()
+    return thread
+
+
 def main() -> None:
     try:
         raw = sys.stdin.buffer.readline()
         config = json.loads(raw.decode("utf-8")) if raw else {}
+        _start_parent_watchdog(config.get("parent_pid"))
         provider = str(config.get("provider") or "")
         credentials = {
             str(key): str(value)
