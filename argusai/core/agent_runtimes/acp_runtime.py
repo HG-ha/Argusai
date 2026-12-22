@@ -18,7 +18,7 @@ from pydantic import Field
 from argusai import __version__
 from argusai.core.infra.win_stdio import background_subprocess_kwargs
 
-from .discovery import probe_agent_runtime
+from .discovery import effective_runtime_path, probe_agent_runtime
 from .models import AgentRuntimeConfig
 
 ACP_EVENT_SINK = Callable[[dict[str, Any]], Awaitable[None] | None]
@@ -304,7 +304,8 @@ class ACPAgentProcess:
     async def start(self) -> Any:
         if self.process is not None:
             return self.connection
-        probe = probe_agent_runtime(self.runtime, path_env=self.path_env)
+        effective_path = effective_runtime_path(self.path_env)
+        probe = probe_agent_runtime(self.runtime, path_env=effective_path)
         if not probe.available or not probe.resolved_command:
             raise RuntimeError(probe.error or "ACP runtime is unavailable")
         # The session's directory has to win over the runtime default. Agents
@@ -315,8 +316,8 @@ class ACPAgentProcess:
         if cwd and not Path(cwd).expanduser().is_dir():
             raise ValueError(f"ACP runtime cwd is not a directory: {cwd}")
         env = os.environ.copy()
-        if self.path_env is not None:
-            env["PATH"] = self.path_env
+        if effective_path:
+            env["PATH"] = effective_path
         env.update(self.runtime.env)
         process = await asyncio.create_subprocess_exec(
             probe.resolved_command,

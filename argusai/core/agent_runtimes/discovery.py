@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,81 @@ from argusai.core.paths import is_explicit_absolute
 
 from .config import runtime_configs
 from .models import AgentRuntimeConfig, AgentRuntimeProbe
+
+
+def _candidate_runtime_bin_dirs() -> list[Path]:
+    """Return common user and package-manager bin dirs missing from GUI PATH."""
+    home = Path.home()
+    if os.name == "nt":
+        candidates: list[Path] = [home / ".local" / "bin", home / ".cargo" / "bin", home / ".bun" / "bin"]
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            candidates.append(Path(appdata) / "npm")
+        return candidates
+
+    candidates = [
+        home / ".local" / "bin",
+        home / ".gemini" / "antigravity" / "bin",
+        home / ".opencode" / "bin",
+        home / ".kimi" / "bin",
+        home / ".npm-global" / "bin",
+        home / ".pnpm-home",
+        home / ".local" / "share" / "pnpm",
+        home / ".volta" / "bin",
+        home / ".asdf" / "shims",
+        home / ".mise" / "shims",
+        home / ".local" / "share" / "mise" / "shims",
+        home / ".cargo" / "bin",
+        home / ".bun" / "bin",
+        home / "go" / "bin",
+    ]
+    if sys.platform == "darwin":
+        candidates.extend([
+            home / "Library" / "Application Support" / "Antigravity" / "bin",
+            home / "Library" / "pnpm",
+            Path("/opt/homebrew/bin"),
+            Path("/opt/homebrew/sbin"),
+        ])
+    candidates.extend([Path("/usr/local/bin"), Path("/usr/local/sbin")])
+
+    nvm_versions = home / ".nvm" / "versions" / "node"
+    if nvm_versions.is_dir():
+        try:
+            for version_dir in sorted(nvm_versions.iterdir(), reverse=True):
+                candidates.append(version_dir / "bin")
+        except OSError:
+            pass
+    return candidates
+
+
+def effective_runtime_path(path_env: str | None = None) -> str:
+    """Return PATH augmented with standard user bin dirs when not overridden.
+
+    macOS GUI apps launched via Finder/Dock/Spotlight inherit a minimal PATH
+    (typically ``/usr/bin:/bin:/usr/sbin:/sbin``) without ``~/.local/bin`` or
+    Homebrew paths. Explicit ``path_env`` overrides are returned unchanged so
+    callers and tests stay deterministic. No shell subprocess is spawned.
+    """
+    if path_env is not None:
+        return path_env
+    parts: list[str] = []
+    seen: set[str] = set()
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        cleaned = entry.strip()
+        if cleaned and cleaned not in seen:
+            parts.append(cleaned)
+            seen.add(cleaned)
+    for directory in _candidate_runtime_bin_dirs():
+        try:
+            if not directory.is_dir():
+                continue
+        except OSError:
+            continue
+        text = str(directory)
+        if text not in seen:
+            parts.append(text)
+            seen.add(text)
+    return os.pathsep.join(parts)
 
 
 def probe_agent_runtime(
@@ -81,7 +157,8 @@ def probe_agent_runtime(
             error="runtime command must be a bare executable name or an absolute path",
         )
 
-    resolved = shutil.which(command, path=path_env) if path_env is not None else shutil.which(command)
+    search_path = effective_runtime_path(path_env)
+    resolved = shutil.which(command, path=search_path)
     if resolved:
         return AgentRuntimeProbe(
             runtime_id=runtime.id,
@@ -95,11 +172,7 @@ def probe_agent_runtime(
     # Cursor installs historically used either `agent` or `cursor-agent`.
     if runtime.id == "cursor-acp":
         for alias in ("cursor-agent",):
-            alias_resolved = (
-                shutil.which(alias, path=path_env)
-                if path_env is not None
-                else shutil.which(alias)
-            )
+            alias_resolved = shutil.which(alias, path=search_path)
             if alias_resolved:
                 return AgentRuntimeProbe(
                     runtime_id=runtime.id,
@@ -149,8 +222,9 @@ def discover_agent_runtimes(
     available: list[str] = []
     missing: list[str] = []
     disabled: list[str] = []
+    effective_path = effective_runtime_path(path_env)
     for runtime in runtimes:
-        probe = probe_agent_runtime(runtime, path_env=path_env)
+        probe = probe_agent_runtime(runtime, path_env=effective_path)
         rows.append({**public_runtime_config(runtime), "probe": probe.to_dict()})
         if not runtime.enabled:
             disabled.append(runtime.id)
@@ -160,7 +234,7 @@ def discover_agent_runtimes(
             missing.append(runtime.id)
     return {
         "ok": True,
-        "path_env_present": bool(path_env if path_env is not None else os.environ.get("PATH")),
+        "path_env_present": bool(effective_path),
         "available": available,
         "missing": missing,
         "disabled": disabled,

@@ -126,6 +126,37 @@ def test_runtime_discovery_does_not_launch_process(monkeypatch) -> None:
     assert calls.count("opencode") == 1
 
 
+def test_runtime_discovery_finds_user_local_bin_with_minimal_gui_path(monkeypatch, tmp_path: Path) -> None:
+    import os
+    import stat
+
+    local_bin = tmp_path / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    fake_agy = local_bin / "agy"
+    fake_agy.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IXUSR)
+
+    monkeypatch.setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    inventory = discover_agent_runtimes(normalize_agent_runtimes(None))
+    rows = {row["id"]: row for row in inventory["runtimes"]}
+
+    assert rows["antigravity-acp"]["probe"]["available"] is True
+    assert rows["antigravity-acp"]["probe"]["resolved_command"] == str(fake_agy.resolve())
+
+    # Explicit path_env stays isolated and does not pick up fallback dirs.
+    isolated = discover_agent_runtimes(normalize_agent_runtimes(None), path_env="/mock/only")
+    isolated_rows = {row["id"]: row for row in isolated["runtimes"]}
+    assert isolated_rows["antigravity-acp"]["probe"]["available"] is False
+
+    from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+    merged = effective_runtime_path().split(os.pathsep)
+    assert merged[:4] == ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    assert str(local_bin) in merged
+
+
 def test_acp_runtime_initialize_with_fake_agent(tmp_path: Path) -> None:
     script = tmp_path / "fake_acp_agent.py"
     script.write_text(

@@ -226,22 +226,33 @@ def skill_read_resource(
         return {"ok": False, "error": str(exc), "name": skill_name, "path": rel}
 
 
-def _resolve_script_command(target: Path, args: list[str]) -> list[str]:
+def _resolve_script_command(
+    target: Path,
+    args: list[str],
+    *,
+    path_env: str | None = None,
+) -> list[str]:
     suffix = target.suffix.lower()
     if suffix == ".py":
         return [sys.executable, str(target), *args]
+    if path_env is None:
+        from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+        search_path = effective_runtime_path()
+    else:
+        search_path = path_env
     if suffix in {".js", ".mjs", ".cjs"}:
-        node = shutil.which("node")
+        node = shutil.which("node", path=search_path)
         if not node:
             raise RuntimeError("node executable not found on PATH")
         return [node, str(target), *args]
     if suffix == ".sh":
-        shell = shutil.which("bash") or shutil.which("sh")
+        shell = shutil.which("bash", path=search_path) or shutil.which("sh", path=search_path)
         if not shell:
             raise RuntimeError("bash/sh executable not found on PATH")
         return [shell, str(target), *args]
     if suffix == ".ps1":
-        pwsh = shutil.which("pwsh") or shutil.which("powershell")
+        pwsh = shutil.which("pwsh", path=search_path) or shutil.which("powershell", path=search_path)
         if not pwsh:
             raise RuntimeError("pwsh/powershell executable not found on PATH")
         return [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(target), *args]
@@ -294,8 +305,11 @@ def skill_run_script(
     if not target.is_file():
         return {"ok": False, "error": f"script not found: {raw_script}", "name": skill_name}
     arg_list = [str(x) for x in (args or [])] if isinstance(args, list) else []
+    from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+    runtime_path = effective_runtime_path()
     try:
-        cmd = _resolve_script_command(target, arg_list)
+        cmd = _resolve_script_command(target, arg_list, path_env=runtime_path)
     except Exception as exc:
         return {"ok": False, "error": str(exc), "name": skill_name, "script": raw_script}
 
@@ -305,6 +319,7 @@ def skill_run_script(
     try:
         base_env = {
             **os.environ,
+            "PATH": runtime_path,
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
             "ARGUSAI_SKILL_DIR": str(skill_dir),
