@@ -440,6 +440,26 @@ MESSAGES: dict[str, dict[str, str]] = {
         "en": "Commands",
         "zh": "可用命令",
     },
+    "help_action_status": {
+        "en": "Status",
+        "zh": "状态",
+    },
+    "help_action_agent": {
+        "en": "Agents",
+        "zh": "本地 Agent",
+    },
+    "help_action_model": {
+        "en": "Models",
+        "zh": "模型",
+    },
+    "help_action_sessions": {
+        "en": "Sessions",
+        "zh": "会话",
+    },
+    "help_action_new": {
+        "en": "New",
+        "zh": "新会话",
+    },
     "help_group_conversation": {
         "en": "Conversation",
         "zh": "会话",

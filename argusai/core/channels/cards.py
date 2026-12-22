@@ -1128,7 +1128,7 @@ def _render_feishu_card(
             card,
             include_title=not (promoted_title and index == 0),
             include_actions=overflow_actions,
-            include_tokens=False,
+            include_tokens=len(actions) > _BUTTON_BUDGET["feishu"],
             locale=locale,
             slots=slots,
         )
@@ -1245,7 +1245,9 @@ def render_channel_reply(provider: str, reply: ChannelReply) -> dict[str, Any]:
         return card_text(
             reply.text,
             cards,
-            include_tokens=not interactive,
+            # Keep /act tokens in the body when buttons overflow the provider cap
+            # so items past the button limit remain actionable instead of dead text.
+            include_tokens=(not interactive) or (len(actions) > budget),
             include_actions=(
                 not actions
                 or len(actions) > budget

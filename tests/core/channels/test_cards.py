@@ -545,6 +545,113 @@ def test_autoapprove_command_permissions(tmp_path) -> None:
     )
 
 
+def test_help_card_ships_quick_actions_for_qq_and_wecom(tmp_path) -> None:
+    gateway, channel, _settings, _ = _ready_gateway(
+        tmp_path, permissions=("chat", "status", "configure")
+    )
+    gateway.endpoint_handler = lambda action, target: {"ok": True, "kind": "endpoint", "endpoints": []}
+    gateway.agent_runtime_handler = lambda action, target: {"ok": True, "agents": []}
+    gateway.store.bind_identity(
+        gateway.store.list_identities_for_session("session-1")[0].id, "ready-session"
+    )
+    help_reply = _command(gateway, channel, "/help", "hc1")
+    actions = list(help_reply.blocks[0].get("actions") or [])
+    assert len(actions) == 5
+
+    qq_payload = render_channel_reply("qq", help_reply)
+    assert qq_payload["keyboard"] is not None
+    qq_buttons = [btn for row in qq_payload["keyboard"]["rows"] for btn in row]
+    assert len(qq_buttons) == 5
+
+    wecom_payload = render_channel_reply("wecom", help_reply)
+    assert wecom_payload["msgtype"] == "template_card"
+
+    status_token = actions[0]["token"]
+    status_reply = _command(gateway, channel, f"/act {status_token}", "hc2")
+    assert status_reply.blocks and status_reply.blocks[0]["type"] == "info"
+
+    wechat_event = ChannelEvent(
+        channel_id=channel.id,
+        provider="wechat",
+        external_user_id="user-1",
+        external_chat_id="chat-1",
+        message_id="hc3",
+        text="/help",
+        timestamp=1.0,
+    )
+    wechat_help = gateway.handle(wechat_event)
+    assert not wechat_help.blocks[0].get("actions")
+    assert "/act ca_" not in render_channel_reply("wechat", wechat_help)["text"]
+
+
+def test_discord_and_slack_send_skip_synthetic_callback_ids(monkeypatch) -> None:
+    from argusai.core.channels.adapters import DiscordAdapter, SlackAdapter
+    from argusai.core.channels.models import ChannelConfig, ChannelReply
+
+    posted: list[tuple[str, dict]] = []
+
+    class FakeResp:
+        status_code = 200
+        text = '{"ok": true}'
+
+        def json(self):
+            return {"ok": True}
+
+    def fake_post(url, **kwargs):
+        posted.append((url, kwargs.get("json") or {}))
+        return FakeResp()
+
+    monkeypatch.setattr("argusai.core.channels.adapters.httpx.post", fake_post)
+
+    discord = DiscordAdapter(ChannelConfig(id="d1", provider="discord", name="D"), {"bot_token": "t"})
+    discord.send(ChannelReply(text="ok", external_chat_id="chan-1", reply_to_message_id="ix:12345"))
+    assert posted[-1][1]["message_reference"] is None
+
+    discord.send(ChannelReply(text="ok", external_chat_id="chan-1", reply_to_message_id="999888"))
+    assert posted[-1][1]["message_reference"] == {"message_id": "999888"}
+
+    slack = SlackAdapter(ChannelConfig(id="s1", provider="slack", name="S"), {"bot_token": "t"})
+    slack.send(ChannelReply(text="ok", external_chat_id="C1", reply_to_message_id="cb:env-uuid"))
+    assert posted[-1][1]["thread_ts"] is None
+
+    slack.send(ChannelReply(text="ok", external_chat_id="C1", external_thread_id="1700.1", reply_to_message_id="cb:env-uuid"))
+    assert posted[-1][1]["thread_ts"] == "1700.1"
+
+
+def test_overflow_actions_keep_act_tokens_and_stale_acp_model_card_rejected(tmp_path) -> None:
+    from argusai.core.channels.cards import render_channel_reply
+    from argusai.core.channels.models import ChannelReply
+
+    actions = [
+        {"label": str(i), "token": f"ca_tok_{i:010d}", "style": "default"}
+        for i in range(1, 13)
+    ]
+    reply = ChannelReply(
+        text="",
+        external_chat_id="u1",
+        blocks=({"type": "info", "title": "Models", "sections": [], "actions": actions},),
+    )
+    qq = render_channel_reply("qq", reply)
+    assert "/act ca_tok_0000000011" in qq["text"]
+
+    gateway, channel, _settings, _ = _ready_gateway(
+        tmp_path, permissions=("chat", "status", "configure")
+    )
+    called = []
+    gateway.endpoint_handler = lambda action, target: called.append((action, target)) or {"ok": True}
+    identity = gateway.store.list_identities_for_session("session-1")[0]
+    stale_token = gateway.store.issue_action(
+        channel_id=channel.id,
+        identity_id=identity.id,
+        session_id="session-1",
+        payload={"kind": "endpoint_prompt", "index": 0, "name": "m", "config_id": "model", "value": "v"},
+    )
+    gateway.store.bind_identity(identity.id, "other-session")
+    res = _command(gateway, channel, f"/act {stale_token}", "stale1")
+    assert "different conversation" in res.text.lower() or "其他会话" in res.text
+    assert called == []
+
+
 def test_status_card_reports_full_auto_approve(tmp_path) -> None:
     gateway, channel, _settings, _ = _ready_gateway(
         tmp_path, status={"ok": True, "session_id": "ready-session", "auto_approve_mode": True}

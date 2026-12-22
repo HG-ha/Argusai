@@ -450,6 +450,134 @@ def test_qq_keyboard_interaction_is_acked_and_forwarded_as_action() -> None:
     assert event.chat_kind == "direct"
 
 
+def test_qq_interaction_reply_never_sends_interaction_prefix_as_msg_id() -> None:
+    sent_msg_ids: list[str] = []
+
+    class FakeApi:
+        def __init__(self) -> None:
+            self._seq = 0
+
+        def next_msg_seq(self, _chat_id: str) -> int:
+            self._seq += 1
+            return self._seq
+
+        async def post_c2c_message(self, _chat_id: str, msg, keyboard=None):
+            del keyboard
+            sent_msg_ids.append(msg.msg_id)
+            if msg.msg_id.startswith("interaction:"):
+                raise RuntimeError("QQ Bot API error [400]: 请求参数msg_id无效或越权")
+            if msg.msg_id == "stale-msg":
+                raise RuntimeError("QQ Bot API error [400]: 请求参数msg_id无效或越权")
+            return {"id": "ok"}
+
+    adapter = QQAdapter(_config(), {"app_id": "app", "client_secret": "secret"})
+    adapter._api = FakeApi()
+    adapter._http_client = object()
+
+    # 1) No cached real message id: omit msg_id rather than sending interaction:...
+    reply = ChannelReply(
+        text="Confirm switch",
+        external_chat_id="user-openid",
+        reply_to_message_id="interaction:uuid-1",
+    )
+    asyncio.run(adapter._send_async(reply))
+    assert sent_msg_ids == [""]
+
+    # 2) Cached fresh message id is reused passively (without interaction: prefix).
+    import time
+
+    sent_msg_ids.clear()
+    adapter._last_user_msg["user-openid"] = ("real-msg-1", time.time(), 0)
+    asyncio.run(adapter._send_async(reply))
+    assert sent_msg_ids == ["real-msg-1"]
+
+    # 3) If QQ rejects a stale cached msg_id, clear cache and retry with msg_id="".
+    sent_msg_ids.clear()
+    adapter._last_user_msg["user-openid"] = ("stale-msg", time.time(), 0)
+    asyncio.run(adapter._send_async(reply))
+    assert sent_msg_ids == ["stale-msg", ""]
+    assert "user-openid" not in adapter._last_user_msg
+
+    # 4) Once 4 extra passive replies were used, fall back to active (empty msg_id).
+    sent_msg_ids.clear()
+    adapter._last_user_msg["user-openid"] = ("real-msg-2", time.time(), 4)
+    asyncio.run(adapter._send_async(reply))
+    assert sent_msg_ids == [""]
+    assert "user-openid" not in adapter._last_user_msg
+
+
+def test_qq_interaction_ack_failure_still_forwards_action() -> None:
+    captured = []
+
+    class FailingAckApi:
+        async def acknowledge_interaction(self, _interaction_id):
+            raise RuntimeError("ACK timeout")
+
+    adapter = QQAdapter(_config(), {"app_id": "app", "client_secret": "secret"})
+    adapter._api = FailingAckApi()
+    adapter._on_event = captured.append
+    asyncio.run(adapter._on_interaction_event("INTERACTION_CREATE", {
+        "id": "interaction-ack-fail",
+        "type": 11,
+        "chat_type": 2,
+        "scene": "c2c",
+        "user_openid": "user-openid",
+        "data": {
+            "type": 11,
+            "resolved": {"button_data": "act:ca_token1234567890"},
+        },
+    }))
+
+    assert len(captured) == 1
+    assert captured[0].event_kind == "action"
+    assert captured[0].action_token == "ca_token1234567890"
+
+
+def test_qq_native_stream_skips_interaction_prefix_and_retries_stale_msg_id() -> None:
+    calls: list[dict] = []
+
+    class FakeApi:
+        def __init__(self) -> None:
+            self._seq = 0
+
+        def next_msg_seq(self, _key: str) -> int:
+            self._seq += 1
+            return self._seq
+
+        async def request(self, method: str, path: str, body: dict):
+            del method, path
+            calls.append(dict(body))
+            if body.get("msg_id") == "stale-stream-msg":
+                raise RuntimeError("QQ Bot API error [400]: 请求参数msg_id无效或越权")
+            return {"id": "stream-1"}
+
+    import time
+
+    adapter = QQAdapter(_config(), {"app_id": "app", "client_secret": "secret"})
+    adapter._api = FakeApi()
+
+    # 1) No cached real message id: omit msg_id/event_id for interaction source.
+    asyncio.run(adapter._stream_update_async(
+        chat_id="user-openid",
+        source_message_id="interaction:uuid-99",
+        text="hello",
+        final=True,
+    ))
+    assert "msg_id" not in calls[-1] and "event_id" not in calls[-1]
+
+    # 2) Cached stale msg_id rejected -> clears cache and retries without msg_id/event_id.
+    adapter._last_user_msg["user-openid"] = ("stale-stream-msg", time.time(), 0)
+    calls.clear()
+    asyncio.run(adapter._stream_update_async(
+        chat_id="user-openid",
+        source_message_id="interaction:uuid-100",
+        text="world",
+        final=True,
+    ))
+    assert calls[0].get("msg_id") == "stale-stream-msg"
+    assert "msg_id" not in calls[1] and "event_id" not in calls[1]
+
+
 def test_qq_native_stream_uses_replace_sequence_and_done_frame() -> None:
     requests = []
 

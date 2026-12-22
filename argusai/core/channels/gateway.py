@@ -802,7 +802,7 @@ class ChannelGateway:
                 event.action_token or (action_match.group(1) if action_match else ""),
             )
         if text.lower() == "/help":
-            return self._reply(event, "", blocks=(self._help_card(),))
+            return self._reply(event, "", blocks=(self._help_card(event, identity),))
         new_match = _NEW_RE.fullmatch(text)
         if new_match is not None:
             if not self._allowed(identity, "chat"):
@@ -1355,9 +1355,37 @@ class ChannelGateway:
         self._use_locale(updated)
         return self._reply(event, self._t("lang_set", current=self.locale()))
 
-    def _help_card(self) -> dict[str, Any]:
-        """Render the command reference as a card with one row per command."""
+    def _help_card(
+        self,
+        event: ChannelEvent | None = None,
+        identity: ChannelIdentity | None = None,
+    ) -> dict[str, Any]:
+        """Render the command reference as a card with optional quick actions."""
         locale = self.locale()
+        actions: list[dict[str, Any]] = []
+        if event is not None and identity is not None and str(event.provider or "").lower() not in {"wechat", "dingtalk"}:
+            shortcuts: list[tuple[str, str]] = []
+            if identity.bound_session_id and self._allowed(identity, "status"):
+                shortcuts.append(("status", "help_action_status"))
+            if self._allowed(identity, "configure") and self.agent_runtime_handler is not None:
+                shortcuts.append(("agent", "help_action_agent"))
+            if self._allowed(identity, "configure") and self.endpoint_handler is not None:
+                shortcuts.append(("model", "help_action_model"))
+            if self._allowed(identity, "configure"):
+                shortcuts.append(("sessions", "help_action_sessions"))
+            if self._allowed(identity, "chat"):
+                shortcuts.append(("new", "help_action_new"))
+            for shortcut, label_key in shortcuts:
+                actions.append({
+                    "label": self._t(label_key),
+                    "token": self.store.issue_action(
+                        channel_id=event.channel_id,
+                        identity_id=identity.id,
+                        session_id=identity.bound_session_id,
+                        payload={"kind": "help_shortcut", "shortcut": shortcut},
+                    ),
+                    "style": "primary" if shortcut == "model" else "default",
+                })
         return {
             "type": "info",
             "title": channel_text("help_title", locale, inline=True),
@@ -1372,7 +1400,7 @@ class ChannelGateway:
                 for group, rows in _HELP_LAYOUT
             ],
             "footer": channel_text("help_plain", locale, inline=True),
-            "actions": [],
+            "actions": actions,
         }
 
     def _agents_reply(
@@ -2195,6 +2223,43 @@ class ChannelGateway:
                 )),
                 attachments=(attachment,),
             )
+        if kind == "help_shortcut":
+            shortcut = str(action.get("shortcut") or "")
+            if shortcut == "status":
+                if not identity.bound_session_id:
+                    return self._reply(event, self._t("no_conversation_bound"))
+                if not self._allowed(identity, "status"):
+                    return self._reply(event, self._t("status_not_allowed"))
+                return self._status_reply(event, identity)
+            if shortcut == "agent":
+                if not self._allowed(identity, "configure"):
+                    return self._reply(event, self._t("agent_not_allowed"))
+                return self._agents_reply(event, identity)
+            if shortcut == "model":
+                if not self._allowed(identity, "configure"):
+                    return self._reply(event, self._t("endpoint_not_allowed"))
+                if self.endpoint_handler is None:
+                    return self._reply(event, self._t("endpoint_unavailable"))
+                target = {"session_id": identity.bound_session_id} if identity.bound_session_id else {}
+                return self._endpoints_reply(event, identity, target)
+            if shortcut == "sessions":
+                if not self._allowed(identity, "configure"):
+                    return self._reply(event, self._t("switch_not_allowed"))
+                return self._sessions_reply(event, identity, page=1, query="")
+            if shortcut == "new":
+                if not self._allowed(identity, "chat"):
+                    return self._reply(event, self._t("create_not_allowed"))
+                new_session_id = self.new_session_handler(identity)
+                updated = self.store.bind_identity(identity.id, new_session_id)
+                return self._session_created_reply(
+                    event,
+                    updated,
+                    created_text=self._t(
+                        "session_created",
+                        session_id=updated.bound_session_id,
+                    ),
+                )
+            return self._reply(event, self._t("action_invalid"))
         if kind == "new_agent_session":
             return self._create_agent_session(
                 event,
@@ -2206,6 +2271,10 @@ class ChannelGateway:
                 return self._reply(event, self._t("endpoint_not_allowed"))
             if self.endpoint_handler is None:
                 return self._reply(event, self._t("endpoint_unavailable"))
+            # ACP model selections are per-conversation; reject stale cards after
+            # the user switched to another session via /use or /new.
+            if action.get("config_id") and session_id and session_id != identity.bound_session_id:
+                return self._reply(event, self._t("action_other_conversation"))
             target = {
                 "index": int(action.get("index") or 0),
                 "name": str(action.get("name") or ""),

@@ -606,10 +606,13 @@ class TelegramAdapter(ChannelAdapter):
                         if callback:
                             callback_id = str(callback.get("id") or "")
                             if callback_id:
-                                client.post(
-                                    f"{self._base}/answerCallbackQuery",
-                                    json={"callback_query_id": callback_id},
-                                )
+                                try:
+                                    client.post(
+                                        f"{self._base}/answerCallbackQuery",
+                                        json={"callback_query_id": callback_id},
+                                    )
+                                except Exception:
+                                    log.warning("Telegram callback ACK failed", exc_info=True)
                             data = str(callback.get("data") or "")
                             message = callback.get("message") or {}
                             sender = callback.get("from") or {}
@@ -1031,11 +1034,14 @@ class DiscordAdapter(ChannelAdapter):
                         data = interaction.get("data") or {}
                         custom_id = str(data.get("custom_id") or "")
                         if interaction.get("type") == 3 and custom_id.startswith("act:"):
-                            async with httpx.AsyncClient(timeout=10) as client:
-                                await client.post(
-                                    f"{self.API_BASE}/interactions/{interaction.get('id')}/{interaction.get('token')}/callback",
-                                    json={"type": 6},
-                                )
+                            try:
+                                async with httpx.AsyncClient(timeout=10) as client:
+                                    await client.post(
+                                        f"{self.API_BASE}/interactions/{interaction.get('id')}/{interaction.get('token')}/callback",
+                                        json={"type": 6},
+                                    )
+                            except Exception:
+                                log.warning("Discord interaction ACK failed", exc_info=True)
                             member = interaction.get("member") or {}
                             user = member.get("user") or interaction.get("user") or {}
                             message = interaction.get("message") or {}
@@ -1044,7 +1050,9 @@ class DiscordAdapter(ChannelAdapter):
                                 provider="discord",
                                 external_user_id=str(user.get("id") or ""),
                                 external_chat_id=str(interaction.get("channel_id") or ""),
-                                message_id=str(interaction.get("id") or uuid.uuid4().hex),
+                                # Prefix interaction ids so dedup stays unique while
+                                # send() never forwards them as message_reference.
+                                message_id=f"ix:{interaction.get('id') or uuid.uuid4().hex}",
                                 text="",
                                 display_name=str(user.get("global_name") or user.get("username") or ""),
                                 timestamp=time.time(),
@@ -1198,6 +1206,7 @@ class DiscordAdapter(ChannelAdapter):
                 "message_reference": (
                     {"message_id": reply.reply_to_message_id}
                     if reply.reply_to_message_id
+                    and not reply.reply_to_message_id.startswith("ix:")
                     else None
                 ),
                 "components": rendered.get("components") if start == 0 else [],
@@ -1319,7 +1328,13 @@ class SlackAdapter(ChannelAdapter):
                                     provider="slack",
                                     external_user_id=str(user.get("id") or ""),
                                     external_chat_id=str(channel.get("id") or ""),
-                                    message_id=envelope_id or str(container.get("message_ts") or uuid.uuid4().hex),
+                                    # Prefix Socket Mode envelope ids so send() never
+                                    # passes a UUID as Slack thread_ts outside a thread.
+                                    message_id=(
+                                        f"cb:{envelope_id}"
+                                        if envelope_id
+                                        else str(container.get("message_ts") or uuid.uuid4().hex)
+                                    ),
                                     text="",
                                     external_thread_id=str(
                                         container.get("thread_ts")
@@ -1473,6 +1488,12 @@ class SlackAdapter(ChannelAdapter):
     def send(self, reply: ChannelReply) -> None:
         prepared = _prepared_attachments(reply)
         rendered = render_channel_reply("slack", reply)
+        thread_ts = reply.external_thread_id or (
+            reply.reply_to_message_id
+            if reply.reply_to_message_id
+            and not reply.reply_to_message_id.startswith("cb:")
+            else ""
+        )
         if reply.text or reply.blocks:
             response = httpx.post(
                 f"{self.API_BASE}/chat.postMessage",
@@ -1481,7 +1502,7 @@ class SlackAdapter(ChannelAdapter):
                     "channel": reply.external_chat_id,
                     "text": rendered.get("text") or reply.text,
                     "blocks": rendered.get("blocks") or [],
-                    "thread_ts": reply.external_thread_id or reply.reply_to_message_id or None,
+                    "thread_ts": thread_ts or None,
                 },
                 timeout=20,
             )
@@ -1518,7 +1539,6 @@ class SlackAdapter(ChannelAdapter):
                 "files": uploaded,
                 "channel_id": reply.external_chat_id,
             }
-            thread_ts = reply.external_thread_id or reply.reply_to_message_id
             if thread_ts:
                 complete_payload["thread_ts"] = thread_ts
             if captions:
@@ -2604,7 +2624,11 @@ class WebhookPlatformAdapter(ChannelAdapter):
                     key: values[0] if values else ""
                     for key, values in parse_qs(parsed.query).items()
                 }
-                length = int(self.headers.get("Content-Length") or 0)
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except ValueError:
+                    self.send_error(400)
+                    return
                 max_body = 45_000_000 if adapter.config.provider == "webhook" else 2_000_000
                 if length <= 0 or length > max_body:
                     self.send_error(413)
@@ -2624,6 +2648,8 @@ class WebhookPlatformAdapter(ChannelAdapter):
                         adapter._emit(event)
                     if adapter.config.provider == "wecom":
                         self._plain(200, b"success")
+                    elif adapter.config.provider == "feishu" and event is not None and event.event_kind == "action":
+                        self._json(200, {"toast": {"type": "info", "content": "ok"}})
                     else:
                         self._json(200, {"ok": True})
                 except Exception as exc:
@@ -3881,6 +3907,11 @@ class QQAdapter(ChannelAdapter):
         # the stream_msg_id returned by the first frame).
         self._stream_states: dict[str, dict[str, Any]] = {}
         self._stream_failures: set[str] = set()
+        # QQ C2C rejects synthetic ``interaction:<id>`` values as ``msg_id``.
+        # Keep the latest real inbound C2C message id per chat (with use count
+        # below QQ's 5-passive-reply cap) so button callbacks can reply passively
+        # without burning proactive quota or failing with HTTP 400.
+        self._last_user_msg: dict[str, tuple[str, float, int]] = {}
 
     def _credentials(self) -> tuple[str, str]:
         return (
@@ -4133,6 +4164,13 @@ class QQAdapter(ChannelAdapter):
         display_name = str(parsed.user_name or "").strip()
         if not display_name and isinstance(author, dict):
             display_name = str(author.get("username") or "").strip()
+        inbound_msg_id = str(parsed.message_id or "").strip()
+        chat_key = str(parsed.chat_id or "").strip()
+        if chat_key and inbound_msg_id and not inbound_msg_id.startswith("interaction:"):
+            if len(self._last_user_msg) >= 500 and chat_key not in self._last_user_msg:
+                oldest = next(iter(self._last_user_msg))
+                self._last_user_msg.pop(oldest, None)
+            self._last_user_msg[chat_key] = (inbound_msg_id, time.time(), 0)
         self._emit(ChannelEvent(
             channel_id=self.config.id,
             provider="qq",
@@ -4161,14 +4199,18 @@ class QQAdapter(ChannelAdapter):
             return
         try:
             interaction = parse_interaction_event(raw)
-            interaction_id = str(getattr(interaction, "id", "") or "")
-            if interaction_id:
-                # QQ requires interaction ACKs promptly; acknowledge before the
-                # action enters the potentially busy Agent conversation.
-                await api.acknowledge_interaction(interaction_id)
         except Exception:
-            log.warning("QQ interaction could not be parsed or acknowledged", exc_info=True)
+            log.warning("QQ interaction could not be parsed", exc_info=True)
             return
+        interaction_id = str(getattr(interaction, "id", "") or "")
+        if interaction_id:
+            try:
+                # QQ requires interaction ACKs promptly; acknowledge before the
+                # action enters the potentially busy Agent conversation, but do
+                # not drop the user's click if the ACK times out or fails.
+                await api.acknowledge_interaction(interaction_id)
+            except Exception:
+                log.warning("QQ interaction ACK failed", exc_info=True)
 
         resolved = getattr(getattr(interaction, "data", None), "resolved", None)
         button_data = str(getattr(resolved, "button_data", "") or "").strip()
@@ -4277,6 +4319,50 @@ class QQAdapter(ChannelAdapter):
                 rows.append(KeyboardRow(buttons=buttons))
         return InlineKeyboard(content=KeyboardContent(rows=rows)) if rows else None
 
+    @staticmethod
+    def _qq_msg_id_rejected(exc: Exception) -> bool:
+        message = f"{type(exc).__name__}: {exc}".lower()
+        return any(marker in message for marker in (
+            "msg_id",
+            "304003",
+            "被动回复",
+            "越权",
+        ))
+
+    def _resolve_qq_reply_msg_id(
+        self,
+        chat_id: str,
+        reply_to: str,
+        *,
+        consume: bool = True,
+    ) -> tuple[str, bool]:
+        """Return ``(msg_id, used_cache)`` safe for QQ C2C send APIs.
+
+        Never forwards synthetic ``interaction:<id>`` ids as ``msg_id``.
+        When replying to a button callback, reuses the latest real inbound
+        message id while it is fresh (<240s) and has passive-reply headroom.
+        """
+        raw = str(reply_to or "").strip()
+        if raw and not raw.startswith("interaction:"):
+            return raw, False
+        if not raw:
+            return "", False
+        cached = self._last_user_msg.get(chat_id)
+        if not cached:
+            return "", False
+        msg_id, received_at, uses = cached
+        if (
+            not msg_id
+            or msg_id.startswith("interaction:")
+            or (time.time() - received_at) >= 240.0
+            or uses >= 4
+        ):
+            self._last_user_msg.pop(chat_id, None)
+            return "", False
+        if consume:
+            self._last_user_msg[chat_id] = (msg_id, received_at, uses + 1)
+        return msg_id, True
+
     async def _send_qq_markdown(
         self,
         *,
@@ -4294,23 +4380,37 @@ class QQAdapter(ChannelAdapter):
             if str(item).strip()
         ]
         keyboard = self._qq_keyboard(rendered)
-        try:
+        msg_id, used_cache = self._resolve_qq_reply_msg_id(
+            chat_id,
+            reply.reply_to_message_id,
+        )
+
+        async def _post_markdown(target_msg_id: str) -> None:
             for index, chunk in enumerate(chunks):
                 await api.post_c2c_message(
                     chat_id,
                     MessageToCreate(
                         msg_type=QQMessageType.MARKDOWN,
-                        msg_id=(
-                            str(reply.reply_to_message_id or "")
-                            if index == 0
-                            else ""
-                        ),
+                        msg_id=(target_msg_id if index == 0 else ""),
                         msg_seq=api.next_msg_seq(chat_id),
                         markdown=MarkdownContent(content=chunk),
                     ),
                     keyboard=(keyboard if index == 0 else None),
                 )
+
+        try:
+            await _post_markdown(msg_id)
+            return
         except Exception as exc:
+            if used_cache and self._qq_msg_id_rejected(exc):
+                self._last_user_msg.pop(chat_id, None)
+                msg_id = ""
+                used_cache = False
+                try:
+                    await _post_markdown("")
+                    return
+                except Exception as retry_exc:
+                    exc = retry_exc
             if not self._qq_plain_fallback_allowed(exc):
                 raise
             # Markdown and inline keyboards are reviewed QQ capabilities. A bot
@@ -4325,9 +4425,7 @@ class QQAdapter(ChannelAdapter):
                     "c2c",
                     chat_id,
                     chunk,
-                    reply_to=(
-                        reply.reply_to_message_id if index == 0 else None
-                    ),
+                    reply_to=(msg_id if (index == 0 and msg_id) else None),
                     markdown=False,
                     max_length=4000,
                 )
@@ -4391,8 +4489,14 @@ class QQAdapter(ChannelAdapter):
             raise RuntimeError("QQ native stream was already rejected for this message")
         state = self._stream_states.get(source_message_id)
         if state is None:
+            resolved_msg_id, used_cache = self._resolve_qq_reply_msg_id(
+                chat_id,
+                source_message_id,
+            )
             state = {
                 "chat_id": chat_id,
+                "resolved_msg_id": resolved_msg_id,
+                "used_cache": used_cache,
                 "msg_seq": api.next_msg_seq(source_message_id),
                 "index": 0,
                 "stream_msg_id": "",
@@ -4411,11 +4515,13 @@ class QQAdapter(ChannelAdapter):
                 "input_state": 10 if final else 1,
                 "content_type": "markdown",
                 "content_raw": text,
-                "event_id": source_message_id,
-                "msg_id": source_message_id,
                 "msg_seq": int(state["msg_seq"]),
                 "index": index,
             }
+            target_msg_id = str(state.get("resolved_msg_id") or "")
+            if target_msg_id:
+                body["event_id"] = target_msg_id
+                body["msg_id"] = target_msg_id
             if state.get("stream_msg_id"):
                 body["stream_msg_id"] = str(state["stream_msg_id"])
             try:
@@ -4424,12 +4530,31 @@ class QQAdapter(ChannelAdapter):
                     f"/v2/users/{chat_id}/stream_messages",
                     body,
                 )
-            except Exception:
-                self._stream_states.pop(source_message_id, None)
-                if len(self._stream_failures) >= 256:
-                    self._stream_failures.clear()
-                self._stream_failures.add(source_message_id)
-                raise
+            except Exception as exc:
+                if state.get("used_cache") and self._qq_msg_id_rejected(exc):
+                    self._last_user_msg.pop(chat_id, None)
+                    state["resolved_msg_id"] = ""
+                    state["used_cache"] = False
+                    body.pop("event_id", None)
+                    body.pop("msg_id", None)
+                    try:
+                        response = await api.request(
+                            "POST",
+                            f"/v2/users/{chat_id}/stream_messages",
+                            body,
+                        )
+                    except Exception:
+                        self._stream_states.pop(source_message_id, None)
+                        if len(self._stream_failures) >= 256:
+                            self._stream_failures.clear()
+                        self._stream_failures.add(source_message_id)
+                        raise
+                else:
+                    self._stream_states.pop(source_message_id, None)
+                    if len(self._stream_failures) >= 256:
+                        self._stream_failures.clear()
+                    self._stream_failures.add(source_message_id)
+                    raise
             stream_id = str(
                 (response or {}).get("id")
                 or (response or {}).get("stream_msg_id")
@@ -4494,9 +4619,13 @@ class QQAdapter(ChannelAdapter):
                     media_types.get(attachment.kind, MEDIA_TYPE_FILE),
                     file_name=attachment.name or None,
                 )
+                media_msg_id, _ = self._resolve_qq_reply_msg_id(
+                    chat_id,
+                    reply.reply_to_message_id,
+                )
                 await api.post_c2c_message(chat_id, MessageToCreate(
                     msg_type=QQMessageType.RICH_MEDIA,
-                    msg_id=str(reply.reply_to_message_id or ""),
+                    msg_id=media_msg_id,
                     msg_seq=api.next_msg_seq(chat_id),
                     media=MediaInfo(file_info=file_info),
                 ))
@@ -4509,6 +4638,7 @@ class QQAdapter(ChannelAdapter):
         self._stop.set()
         self._stream_states.clear()
         self._stream_failures.clear()
+        self._last_user_msg.clear()
         loop = self._loop
         if loop is not None and not loop.is_closed():
             loop.call_soon_threadsafe(lambda: None)
