@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "version": "0.1.26",
+  "published_at": "2026-12-22T07:29:07Z",
+  "release_url": "https://github.com/HG-ha/Argusai/releases/tag/v0.1.26",
+  "notes": "# ArgusAI v0.1.26\n\n- macOS 桌面应用环境 PATH 补全：为本地 ACP 运行时发现/启动及 `skill_run_script` 新增零子进程 `effective_runtime_path()`，自动补充 `~/.local/bin`、Homebrew、NVM、Cargo、Bun 等常见用户目录，解决 Finder/程序坞启动的 `ArgusAI.app` 漏检 `agy`、`agent`、`npx` 与 `node` 的问题。\n- 通讯渠道回调与卡片全面加固：修复 QQ 按钮回调与原生流式回复误传 `interaction:<uuid>` 作为 `msg_id` 导致的 HTTP 400（复用新鲜真实 `msg_id` 并在失效时回退主动消息）；为 Discord（`ix:` + ACK 容错）、Slack（`cb:` / `thread_ts` 校验）、Telegram（ACK 容错）、QQ（ACK 失败不丢点击）、飞书 Webhook（`toast` 响应）与通用 Webhook（`Content-Length` 校验）补齐回调保护；`/help` 新增按权限生成的快捷操作按钮（QQ 升级内联键盘、企业微信升级 `template_card`，微信/钉钉跳过避免冗余 token 行）；按钮超上限时在正文保留 `/act` token，并拦截跨会话的旧 ACP `/model` 卡片。\n- ACP 渠道 `/model` 自动刷新最新模型：在渠道 `/model` 查询时按 5 分钟 TTL 自动向本地 Agent 重新拉取官方模型列表（失败时回退缓存并提示），模型卡片新增「刷新」按钮，不再必须回到桌面端重新检测。\n- 思考级别映射修复：修复 `/think none` 与 `effort=\"none\"` 语义反转的问题；为 Gemini OpenAI 兼容层收敛不支持的 `max`/`xhigh` 档位；为 Anthropic 旧版 budget 模式补齐 `budget_tokens < max_tokens` 钳制防 400；对齐渠道/CLI `/think` 别名表；当本地 ACP Agent 未暴露或不支持思考选项时如实回显未同步提示。\n- 界面与 CI 优化：补齐侧边栏「技能」入口在暗色、激活与浅色主题下的绿色图标底框；将 `build-shell` 拆为独立 5 平台并行任务，并在推送 `main` 时自动跳过已有同 commit `v*` 标签的重复预发布构建（macOS 流水线耗时由约 `3h49m` 缩短至约 `2h03m`）。\n- 技能市场与滚动渐进加载：技能页左侧列表改为滚动渐进加载（初始 30 条，滚到底自动追加或点击「显示更多」，并支持路由/新建/安装后自动展开定位）；新增「技能市场」弹窗（支持 `skills.sh` 在线搜索与任意 GitHub `owner/repo` 仓库浏览，在线预览 `SKILL.md` 与伴随资源，自动把同级 `.md`/`.txt` 文档映射进 `references/`，复用安全 ZIP 流程安装且绝不自动执行脚本）；同时向主 Agent 注册 `skill_marketplace_search`、`skill_marketplace_preview`（只读）与 `skill_marketplace_install`（高风险确认、限制只读子 Agent，安装后热重载并刷新 UI）。",
+  "assets": {
+    "win-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.26/ArgusAI-0.1.26-win-x64-setup.exe",
+      "sha256": "cf8367c701bab9430968b97d0f791c13d1de5c0d63278f2a36d962a2a9956542",
+      "size": 90953578
+    },
+    "win-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.26/ArgusAI-0.1.26-win-arm64-setup.exe",
+      "sha256": "4e4afb364747f2759663867900c5bc5493e112e8a71f92c2966d5b2abf33a1a6",
+      "size": 79437174
+    },
+    "linux-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.26/ArgusAI-0.1.26-linux-x64.tar.gz",
+      "sha256": "9792f748114a41ca08752cd0dc58ce20e2a8e3bd76b7b9608b732eb9fa0028be",
+      "size": 134946513
+    },
+    "linux-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.26/ArgusAI-0.1.26-linux-arm64.tar.gz",
+      "sha256": "f64807b2e80d755dc238735c5bcfbd780aeff6240bca250dc92b9376ff2b8eae",
+      "size": 126109370
+    },
+    "macos-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.26/ArgusAI-0.1.26-macos-arm64.dmg",
+      "sha256": "1734998ca74497ea44179ec40b6de5dccf92691418cc97dae011da161feaa6e8",
+      "size": 125587402
+    }
+  },
+  "shell_assets": {
+    "win-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.26/ArgusAI-0.1.26-shell-win-x64.zip",
+      "sha256": "972dd2291271a5f634ead76ccd2f6242c28075c9a3d85033fb30e48aba3f09a7",
+      "size": 99834886
+    },
+    "win-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.26/ArgusAI-0.1.26-shell-win-arm64.zip",
+      "sha256": "6d0c06b178b7d077e39177e6b5df548f971bc7a3b1eadf1a092e22c46e4a0d69",
+      "size": 87569913
+    },
+    "linux-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.26/ArgusAI-0.1.26-shell-linux-x64.tar.gz",
+      "sha256": "84b621b2c6faf695999dbe5c37a33f3b53d5ce57799a8533b533e9b5480ed802",
+      "size": 151678932
+    },
+    "linux-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.26/ArgusAI-0.1.26-shell-linux-arm64.tar.gz",
+      "sha256": "a30d41df2995db5c3c9386bbfb2eb66d9e1bc456e2260ee6a7fad832b0def20d",
+      "size": 139874960
+    },
+    "macos-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.26/ArgusAI-0.1.26-shell-macos-arm64.tar.gz",
+      "sha256": "c4c7968da213113335f648d80a2be9bf4189f8c629850f0ef69585e7c56dc365",
+      "size": 97688280
+    }
+  }
+}
