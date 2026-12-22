@@ -36,3 +36,49 @@ def test_acp_process_close_stops_subprocess_before_connection() -> None:
     assert order.index("process_wait") < order.index("connection_close")
     assert process.process is None
     assert process.connection is None
+
+
+def test_fetch_acp_config_options_closes_process_without_pool_error(monkeypatch) -> None:
+    from argusai.core.agent_runtimes import acp_turn
+
+    closed: list[bool] = []
+
+    class FakeConnection:
+        async def new_session(self, cwd: str, mcp_servers: list):
+            return {
+                "sessionId": "acp-sess-1",
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "currentValue": "m1",
+                        "options": [{"value": "m1", "name": "Model 1"}],
+                    }
+                ],
+            }
+
+        async def close_session(self, session_id: str):
+            return None
+
+    class FakeProcess:
+        def __init__(self, runtime, *, cwd: str) -> None:
+            self.connection = FakeConnection()
+
+        async def initialize(self, *, timeout_seconds: float):
+            return {"agentCapabilities": {}}
+
+        async def close(self) -> None:
+            closed.append(True)
+
+    monkeypatch.setattr(acp_turn, "ACPAgentProcess", FakeProcess)
+    result = asyncio.run(
+        acp_turn.fetch_acp_config_options(
+            AgentRuntimeConfig(id="x", name="x", backend="acp", command="x"),
+            cwd="/tmp",
+            timeout_seconds=5.0,
+        )
+    )
+    assert result["ok"] is True
+    assert result["acp_session_id"] == "acp-sess-1"
+    assert result["config_options"][0]["id"] == "model"
+    assert closed == [True]

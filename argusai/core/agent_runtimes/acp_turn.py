@@ -455,15 +455,7 @@ async def fetch_acp_config_options(
             "config_options": [],
         }
     finally:
-        if pool is not None:
-            await pool.release(
-                entry_key,
-                healthy=bool(release_healthy and not active.cancel_requested),
-                acp_session_id=final_session_id or active.session_id,
-                process=process,
-            )
-        else:
-            await process.close()
+        await process.close()
 
 
 async def run_acp_turn(

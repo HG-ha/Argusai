@@ -190,6 +190,77 @@ class NativeUpdaterSmoke(unittest.TestCase):
                 subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(installed)],
                                check=True, capture_output=True)
 
+    @unittest.skipUnless(platform.system() == "Darwin", "Requires native macOS tools")
+    def test_macos_helper_stops_orphan_sidecar_and_relaunches_on_second_instance(self):
+        for scenario in ("sidecar", "second_gui"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix="argusai-updater-macproc-") as directory:
+                root = Path(directory).resolve()
+                marker = root / "launched"
+
+                def bundle(path, version):
+                    executable = path / "Contents/MacOS/__main__"
+                    executable.parent.mkdir(parents=True)
+                    executable.write_text(
+                        "#!/bin/sh\n"
+                        "if [ \"${1:-}\" = version ]; then printf '%s\\n' '{\"version\":\"" + version + "\"}'; exit 0; fi\n"
+                        "if [ \"${1:-}\" = --channel-stream-sidecar ] || [ \"${1:-}\" = --hold-gui ]; then\n"
+                        "  /bin/sleep 30 &\n"
+                        "  spid=$!\n"
+                        "  trap 'kill \"$spid\" 2>/dev/null || true; exit 0' TERM INT\n"
+                        "  wait \"$spid\"\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "printf '" + version + "' > '" + str(marker) + "'\n"
+                    )
+                    executable.chmod(0o755)
+                    with (path / "Contents/Info.plist").open("wb") as stream:
+                        plistlib.dump({"CFBundleExecutable": "__main__", "CFBundleIdentifier": "com.argusai.update.test.proc",
+                                      "CFBundleName": "ArgusAI", "CFBundleVersion": version,
+                                      "CFBundlePackageType": "APPL"}, stream)
+                    subprocess.run(["/usr/bin/codesign", "--force", "--deep", "--sign", "-", str(path)],
+                                   check=True, capture_output=True)
+                    return executable
+
+                installed = root / "ArgusAI.app"
+                executable = bundle(installed, "1.0.0")
+                new = root / "image-source/ArgusAI.app"
+                bundle(new, "1.0.1")
+                package = root / "ArgusAI-1.0.1-macos-arm64.dmg"
+                subprocess.run(["/usr/bin/hdiutil", "create", "-volname", "ArgusAI-Updater-ProcFixture",
+                                "-srcfolder", str(new.parent), "-ov", "-format", "UDZO", str(package)],
+                               check=True, capture_output=True, timeout=120)
+                ready = self.prepare(root, "macos-arm64", executable, package)
+                arg = "--channel-stream-sidecar" if scenario == "sidecar" else "--hold-gui"
+                with executable.open("rb") as exe_fd:
+                    holder = subprocess.Popen([str(executable), arg], stdin=exe_fd)
+                try:
+                    time.sleep(0.3)
+                    self.assertTrue(
+                        subprocess.check_output(["/usr/sbin/lsof", "-t", "--", str(executable)], text=True).strip(),
+                        "fixture holder must be visible to lsof",
+                    )
+                    process = subprocess.run(ready["command"], capture_output=True, text=True, timeout=25)
+                    report = json.loads((root / "cache/install-result.json").read_text(encoding="utf-8"))
+                    log_text = (root / "cache/install.log").read_text(encoding="utf-8")
+                    self.assertFalse(list(root.glob(".argusai-update-*")))
+                    if scenario == "sidecar":
+                        self.assertEqual(process.returncode, 0, log_text)
+                        self.assertTrue(report["ok"])
+                        self.assertIn("stopping leftover helper", log_text)
+                        with (installed / "Contents/Info.plist").open("rb") as stream:
+                            self.assertEqual(plistlib.load(stream)["CFBundleVersion"], "1.0.1")
+                    else:
+                        self.assertNotEqual(process.returncode, 0)
+                        self.assertFalse(report["ok"])
+                        self.assertIn("Another application instance", report["error"])
+                        self.assertIn("launching ", log_text)
+                        with (installed / "Contents/Info.plist").open("rb") as stream:
+                            self.assertEqual(plistlib.load(stream)["CFBundleVersion"], "1.0.0")
+                finally:
+                    if holder.poll() is None:
+                        holder.kill()
+                        holder.wait(timeout=5)
+
 
 if __name__ == "__main__":
     unittest.main(argv=[sys.argv[0]], verbosity=2)
