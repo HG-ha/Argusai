@@ -5,3 +5,4 @@
 - ACP 渠道 `/model` 自动刷新最新模型：在渠道 `/model` 查询时按 5 分钟 TTL 自动向本地 Agent 重新拉取官方模型列表（失败时回退缓存并提示），模型卡片新增「刷新」按钮，不再必须回到桌面端重新检测。
 - 思考级别映射修复：修复 `/think none` 与 `effort="none"` 语义反转的问题；为 Gemini OpenAI 兼容层收敛不支持的 `max`/`xhigh` 档位；为 Anthropic 旧版 budget 模式补齐 `budget_tokens < max_tokens` 钳制防 400；对齐渠道/CLI `/think` 别名表；当本地 ACP Agent 未暴露或不支持思考选项时如实回显未同步提示。
 - 界面与 CI 优化：补齐侧边栏「技能」入口在暗色、激活与浅色主题下的绿色图标底框；将 `build-shell` 拆为独立 5 平台并行任务，并在推送 `main` 时自动跳过已有同 commit `v*` 标签的重复预发布构建（macOS 流水线耗时由约 `3h49m` 缩短至约 `2h03m`）。
+- 技能市场与滚动渐进加载：技能页左侧列表改为滚动渐进加载（初始 30 条，滚到底自动追加或点击「显示更多」，并支持路由/新建/安装后自动展开定位）；新增「技能市场」弹窗（支持 `skills.sh` 在线搜索与任意 GitHub `owner/repo` 仓库浏览，在线预览 `SKILL.md` 与伴随资源，自动把同级 `.md`/`.txt` 文档映射进 `references/`，复用安全 ZIP 流程安装且绝不自动执行脚本）；同时向主 Agent 注册 `skill_marketplace_search`、`skill_marketplace_preview`（只读）与 `skill_marketplace_install`（高风险确认、限制只读子 Agent，安装后热重载并刷新 UI）。
