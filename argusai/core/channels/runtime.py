@@ -298,7 +298,13 @@ class ChannelRuntimeManager:
                         or getattr(message, "attachments", ())
                     ):
                         continue
-                    adapter.send(message)
+                    try:
+                        adapter.send(message)
+                    except Exception:
+                        log.exception(
+                            "channel reply delivery failed channel_id=%s",
+                            event.channel_id,
+                        )
         except Exception:
             log.exception("channel event handling failed channel_id=%s", event.channel_id)
 
@@ -316,6 +322,8 @@ class ChannelRuntimeManager:
         now = time.monotonic()
         cutoff = now - 60
         with self._lock:
+            if len(self._rate_windows) > 256 or len(self._event_locks) > 256:
+                self._prune_event_state(now)
             window = self._rate_windows.setdefault(key, deque())
             while window and window[0] <= cutoff:
                 window.popleft()
@@ -323,6 +331,32 @@ class ChannelRuntimeManager:
                 return False
             window.append(now)
             return True
+
+    def _prune_event_state(self, now: float | None = None) -> None:
+        """Drop stale rate windows and idle event locks (caller holds ``_lock``)."""
+        current = time.monotonic() if now is None else now
+        cutoff = current - 60
+        for win_key in list(self._rate_windows):
+            window = self._rate_windows[win_key]
+            while window and window[0] <= cutoff:
+                window.popleft()
+            if not window:
+                self._rate_windows.pop(win_key, None)
+        while len(self._rate_windows) > 1024:
+            oldest_key = next(iter(self._rate_windows))
+            self._rate_windows.pop(oldest_key, None)
+        for lock_key in list(self._event_locks):
+            if lock_key in self._rate_windows:
+                continue
+            lock = self._event_locks[lock_key]
+            if not lock.locked():
+                self._event_locks.pop(lock_key, None)
+        if len(self._event_locks) > 1024:
+            for lock_key in list(self._event_locks):
+                if len(self._event_locks) <= 1024:
+                    break
+                if not self._event_locks[lock_key].locked():
+                    self._event_locks.pop(lock_key, None)
 
     def statuses(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -446,6 +480,8 @@ class ChannelRuntimeManager:
 
     def _watchdog_tick(self) -> None:
         """Retry failed starts and revive adapters whose worker thread died."""
+        with self._lock:
+            self._prune_event_state()
         self._restart_dead_workers()
         self.refresh()
 
@@ -595,6 +631,8 @@ class ChannelRuntimeManager:
                                 exc_info=True,
                             )
                     if not streamed:
+                        if self._outbox_stop.is_set():
+                            raise RuntimeError("channel host stopped before fallback delivery")
                         adapter.send(reply)
                     delivered = index + 1
                     self.store.record_outbound_progress(job_id, delivered)

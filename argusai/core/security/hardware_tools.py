@@ -418,7 +418,12 @@ def build_sigrok_offline_plan(
             "error": f"decoder is not in the offline allowlist: {decoder_key}",
             "allowed_decoders": sorted(_SIGROK_DECODERS),
         }
-    sigrok = shutil.which("sigrok-cli")
+    from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+    try:
+        sigrok = shutil.which("sigrok-cli", path=effective_runtime_path())
+    except TypeError:
+        sigrok = shutil.which("sigrok-cli")
     argv = [sigrok or "sigrok-cli", "--input-file", str(capture)]
     channel_list = _normalize_channels(channels)
     if channel_list:

@@ -11,8 +11,10 @@ from __future__ import annotations
 import json
 import re
 import shutil
+import ssl
 import subprocess
 from typing import Any, Callable
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
@@ -75,13 +77,13 @@ def _input_names(values: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _string_list(value: Any, *, limit: int = 30, cap: int = 100) -> list[str]:
+def _string_list(value: Any, *, limit: int = 30, cap: int = 100, dedupe: bool = True) -> list[str]:
     if not isinstance(value, list):
         return []
     out: list[str] = []
     for item in value[:limit]:
         text = _text(item, cap)
-        if text and text not in out:
+        if text and (not dedupe or text not in out):
             out.append(text)
     return out
 
@@ -292,6 +294,19 @@ def normalize_registry_entry(value: Any) -> dict[str, Any] | None:
     return row
 
 
+def _should_fallback_to_curl(exc: BaseException) -> bool:
+    if isinstance(exc, (HTTPError, TimeoutError)):
+        return False
+    if isinstance(exc, ssl.SSLError):
+        return True
+    if isinstance(exc, URLError):
+        return not isinstance(exc.reason, TimeoutError)
+    if isinstance(exc, OSError):
+        msg = str(exc).lower()
+        return any(token in msg for token in ("tls", "ssl", "certificate"))
+    return False
+
+
 def _request_json(
     url: str,
     *,
@@ -316,9 +331,13 @@ def _request_json(
         method=method,
     )
     try:
-        with urlopen(request, timeout=12) as response:
+        from argusai.core.infra.tls import create_tls_context
+
+        with urlopen(request, timeout=12, context=create_tls_context()) as response:
             raw = response.read(_MAX_RESPONSE_BYTES + 1)
     except Exception as primary_exc:
+        if not _should_fallback_to_curl(primary_exc):
+            raise
         # Some Windows Python/OpenSSL builds reject the Registry's otherwise
         # valid chain while Windows Schannel accepts it. Use the OS curl as a
         # strict-TLS fallback; never weaken verification with ``verify=False``.
@@ -343,6 +362,9 @@ def _request_json(
             str(_MAX_RESPONSE_BYTES),
             "--proto",
             "=https",
+            "-L",
+            "--proto-redir",
+            "=https",
             "-H",
             "Accept: application/json",
             "-H",
@@ -364,6 +386,7 @@ def _request_json(
             args,
             check=False,
             capture_output=True,
+            timeout=15,
             **kwargs,
         )
         if completed.returncode != 0:
@@ -528,7 +551,7 @@ def _modelscope_import_config(server: dict[str, Any]) -> dict[str, Any] | None:
             if not isinstance(raw, dict):
                 continue
             command = _text(raw.get("command"), 100).lower()
-            args = _string_list(raw.get("args"), limit=100, cap=1000)
+            args = _string_list(raw.get("args"), limit=100, cap=1000, dedupe=False)
             if (
                 command not in _MODELSCOPE_RUNNERS
                 or any(any(ch in arg for ch in ("\x00", "\n", "\r")) for arg in args)

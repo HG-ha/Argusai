@@ -63,9 +63,7 @@ def _terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
 
             try:
                 os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                proc.kill()
-            except AttributeError:
+            except (ProcessLookupError, AttributeError, PermissionError):
                 proc.kill()
     except (OSError, subprocess.TimeoutExpired):
         try:
@@ -76,8 +74,18 @@ def _terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         try:
-            proc.kill()
-        except OSError:
+            if sys.platform != "win32":
+                import os
+                import signal
+
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, AttributeError, PermissionError):
+                    proc.kill()
+            else:
+                proc.kill()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
             pass
 
 
@@ -113,7 +121,14 @@ def _run_cli(
         raw_out, raw_err = proc.communicate(timeout=max(1, int(timeout_seconds)))
     except subprocess.TimeoutExpired:
         _terminate_process_tree(proc)
-        raw_out, raw_err = proc.communicate(timeout=5)
+        try:
+            raw_out, raw_err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            raw_out, raw_err = b"", b""
         msg = f"command timed out after {timeout_seconds} seconds"
         return {
             "ok": False,
@@ -137,6 +152,22 @@ def _run_cli(
         "error": "" if ok else (stderr or stdout or f"exit code {proc.returncode}"),
         "timed_out": False,
     }
+
+
+def _redact_sign_command(cmd: list[str]) -> str:
+    redacted: list[str] = []
+    redact_next = False
+    for token in cmd:
+        if redact_next:
+            redacted.append("pass:***" if str(token).startswith("pass:") else "***")
+            redact_next = False
+            continue
+        if token in {"--ks-pass", "--key-pass", "-storepass", "-keypass"}:
+            redacted.append(token)
+            redact_next = True
+        else:
+            redacted.append(token)
+    return " ".join(redacted)
 
 
 def _apply_timeout_partial(
@@ -649,6 +680,7 @@ def run_apk_sign(
             str(work_apk),
         ]
         sign_run = _run_cli(sign_cmd, timeout_seconds=timeout_seconds)
+        sign_run = {**sign_run, "command": _redact_sign_command(sign_cmd)}
         steps.append({"step": "apksigner", **sign_run, "toolchain": apksigner_info})
     else:
         jarsigner_exe, jarsigner_info = _tool_executable("jarsigner")
@@ -677,6 +709,7 @@ def run_apk_sign(
             alias,
         ]
         sign_run = _run_cli(sign_cmd, timeout_seconds=timeout_seconds)
+        sign_run = {**sign_run, "command": _redact_sign_command(sign_cmd)}
         steps.append({"step": "jarsigner", **sign_run, "toolchain": jarsigner_info})
         if sign_run.get("ok"):
             __import__("shutil").copy2(unsigned_copy, output_apk)

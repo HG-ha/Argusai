@@ -276,7 +276,9 @@ def cdp_endpoint_alive(port: int, timeout: float = 1.0) -> dict[str, Any]:
     """Probe ``/json/version`` to see whether a CDP server is live on port."""
     url = f"{_cdp_endpoint(port)}/json/version"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        # Bypass HTTP(S)_PROXY env vars so loopback CDP probes never route through a proxy.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=timeout) as resp:
             import json as _json
 
             data = _json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -360,26 +362,42 @@ def launch_with_debug_port(
     argv += list(extra_args or [])
 
     creationflags = 0
+    fallback_creationflags = 0
     start_new_session = False
     if sys.platform.startswith("win"):
         DETACHED_PROCESS = 0x00000008
         CREATE_NEW_PROCESS_GROUP = 0x00000200
         CREATE_BREAKAWAY_FROM_JOB = 0x01000000
-        creationflags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+        fallback_creationflags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        creationflags = fallback_creationflags | CREATE_BREAKAWAY_FROM_JOB
     else:
         start_new_session = True
 
     try:
         ensure_valid_stdio()
-        proc = subprocess.Popen(
-            argv,
-            creationflags=creationflags,
-            start_new_session=start_new_session,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                argv,
+                creationflags=creationflags,
+                start_new_session=start_new_session,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+        except (PermissionError, OSError) as exc:
+            if not (sys.platform.startswith("win") and creationflags != fallback_creationflags):
+                raise
+            log.debug("CREATE_BREAKAWAY_FROM_JOB failed (%s); retrying without it", exc)
+            proc = subprocess.Popen(
+                argv,
+                creationflags=fallback_creationflags,
+                start_new_session=start_new_session,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
     except FileNotFoundError as e:
         return {"ok": False, "error": f"could not start browser: {e}", "argv": argv}
     except Exception as e:

@@ -26,7 +26,22 @@ from typing import Any
 
 from argusai.core.reverse.android_toolchain import _now_iso, _run_cli
 
-_SCRIPTS_DIR = Path(__file__).parent / "ghidra_scripts"
+def _resolve_scripts_dir() -> Path:
+    local = Path(__file__).parent / "ghidra_scripts"
+    if local.is_dir():
+        return local
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve().parent
+        for candidate in (
+            exe_dir / "argusai" / "core" / "reverse" / "ghidra_scripts",
+            exe_dir.parent / "Resources" / "argusai" / "core" / "reverse" / "ghidra_scripts",
+        ):
+            if candidate.is_dir():
+                return candidate
+    return local
+
+
+_SCRIPTS_DIR = _resolve_scripts_dir()
 _DECOMPILE_SCRIPT = "decompile_function.py"
 _LIST_FUNCTIONS_SCRIPT = "list_functions.py"
 _DISASSEMBLE_SCRIPT = "disassemble_function.py"
@@ -71,16 +86,19 @@ def ghidra_available(api: Any | None = None) -> bool:
 
 
 def _project_dir(api: Any | None) -> Path:
+    from argusai.core.paths import PathManager
     from argusai.core.reverse.toolchain_install import managed_reverse_root
 
-    data_root = None
+    tools_dir = None
     try:
         mgr = getattr(api, "settings_mgr", None)
         if mgr is not None:
             data_root = getattr(mgr.get(), "data_root", None)
+            if data_root:
+                tools_dir = PathManager(data_root=data_root).tools_dir
     except Exception:
-        data_root = None
-    root = managed_reverse_root(data_root) / "ghidra_projects"
+        tools_dir = None
+    root = managed_reverse_root(tools_dir) / "ghidra_projects"
     root.mkdir(parents=True, exist_ok=True)
     return root
 

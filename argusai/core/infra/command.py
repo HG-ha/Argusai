@@ -10,8 +10,12 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import os
 import platform
 import shutil
+import signal
+import subprocess
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -90,9 +94,53 @@ def in_scope(target: str, scope: list[str]) -> bool:
     return False
 
 
+def _runtime_path() -> str:
+    # Lazy import avoids circular import through agent_runtimes -> tools -> command.
+    from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+    return effective_runtime_path()
+
+
+def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+    """Terminate a timed-out subprocess and its descendants."""
+    pid = getattr(proc, "pid", None)
+    if sys.platform.startswith("win"):
+        if isinstance(pid, int) and pid > 0:
+            try:
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(pid)],
+                    check=False,
+                    capture_output=True,
+                    timeout=5,
+                    **quiet_subprocess_kwargs(),
+                )
+            except Exception:
+                pass
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
+        return
+    if isinstance(pid, int) and pid > 0:
+        try:
+            pgid = os.getpgid(pid)
+            if pgid != os.getpgrp():
+                os.killpg(pgid, signal.SIGKILL)
+                return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    if proc.returncode is None:
+        try:
+            proc.kill()
+        except (ProcessLookupError, OSError):
+            pass
+
+
 def discover_network_tools() -> dict[str, Any]:
     names = ["nmap", "mtr", "traceroute", "tracert", "ping", "nslookup", "dig", "curl", "whois"]
-    found = {name: shutil.which(name) for name in names}
+    search_path = _runtime_path()
+    found = {name: shutil.which(name, path=search_path) for name in names}
     return {
         "platform": platform.system().lower(),
         "tools": found,
@@ -104,7 +152,7 @@ class CommandRunner:
     """Execute a validated command without invoking a shell."""
 
     def validate(self, req: CommandRequest) -> dict[str, Any]:
-        command_path = shutil.which(req.command)
+        command_path = shutil.which(req.command, path=_runtime_path())
         if not command_path:
             return {"ok": False, "error": f"tool not found: {req.command}"}
         if not in_scope(req.target, req.scope):
@@ -151,24 +199,35 @@ class CommandRunner:
         except Exception:
             shim_root = Path(tempfile.gettempdir()) / "argusai-proxy-inject"
 
+        py_for_shim = resolve_shim_python_executable(shim_root)
+        base_env = dict(os.environ)
+        base_env["PATH"] = _runtime_path()
         injected_env, proxy_meta = apply_shell_proxy_injection(
-            None,
+            base_env,
             sandbox_root=shim_root,
-            python_executable=resolve_shim_python_executable(None),
+            python_executable=py_for_shim,
         )
-        exec_path = check["path"]
-        child_env: dict[str, str] | None = None
+        exec_argv = [check["path"], *req.args]
+        child_env: dict[str, str] | None = base_env
+        is_win = platform.system().lower().startswith("win")
         if proxy_meta.get("injected"):
             child_env = injected_env
             shim_dir = proxy_meta.get("shim_dir")
             cmd_lower = str(req.command or "").strip().lower()
             if shim_dir and cmd_lower in _SHIMMED_COMMANDS:
-                is_win = platform.system().lower().startswith("win")
-                candidate = Path(shim_dir) / (f"{cmd_lower}.cmd" if is_win else cmd_lower)
-                if candidate.is_file():
-                    exec_path = str(candidate)
-        spawn_argv = wrap_argv_with_strict_net_sandbox([exec_path, *req.args], proxy_meta)
+                if is_win:
+                    shim_py = Path(shim_dir).parent / "argusai_proxy_shim.py"
+                    if py_for_shim and shim_py.is_file():
+                        exec_argv = [py_for_shim, str(shim_py), cmd_lower, *req.args]
+                else:
+                    candidate = Path(shim_dir) / cmd_lower
+                    if candidate.is_file():
+                        exec_argv = [str(candidate), *req.args]
+        spawn_argv = wrap_argv_with_strict_net_sandbox(exec_argv, proxy_meta)
 
+        proc_kwargs = dict(quiet_subprocess_kwargs())
+        if not is_win:
+            proc_kwargs["start_new_session"] = True
         stdin_fd = devnull_stdin_fd()
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -177,21 +236,22 @@ class CommandRunner:
                 stdin=stdin_fd if stdin_fd is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                **quiet_subprocess_kwargs(),
+                **proc_kwargs,
             )
         finally:
             if stdin_fd is not None:
                 try:
-                    import os
-
                     os.close(stdin_fd)
                 except OSError:
                     pass
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=req.timeout)
         except asyncio.TimeoutError:
-            proc.kill()
-            stdout, stderr = await proc.communicate()
+            _kill_process_tree(proc)
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+            except asyncio.TimeoutError:
+                stdout, stderr = b"", b""
             timed_out = True
         else:
             timed_out = False

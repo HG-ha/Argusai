@@ -234,7 +234,19 @@ def _resolve_script_command(
 ) -> list[str]:
     suffix = target.suffix.lower()
     if suffix == ".py":
-        return [sys.executable, str(target), *args]
+        from argusai.core.infra.runtime_exec import is_frozen_runtime
+        from argusai.core.workspace.session_sandbox import _base_python_command
+
+        managed_cmd = _base_python_command("")
+        if managed_cmd:
+            return [*managed_cmd, str(target), *args]
+        if not is_frozen_runtime():
+            return [sys.executable, str(target), *args]
+        raise RuntimeError(
+            "Managed Python runtime is not installed. "
+            "Install the managed Python runtime in Settings -> Sandbox runtimes "
+            "(or via runtime_install(runtime='python')) before running .py skill scripts."
+        )
     if path_env is None:
         from argusai.core.agent_runtimes.discovery import effective_runtime_path
 
@@ -247,7 +259,13 @@ def _resolve_script_command(
             raise RuntimeError("node executable not found on PATH")
         return [node, str(target), *args]
     if suffix == ".sh":
-        shell = shutil.which("bash", path=search_path) or shutil.which("sh", path=search_path)
+        shell: str | None = None
+        if os.name == "nt":
+            from argusai.core.workspace.session_sandbox import find_bash_executable
+
+            shell = find_bash_executable()
+        if not shell:
+            shell = shutil.which("bash", path=search_path) or shutil.which("sh", path=search_path)
         if not shell:
             raise RuntimeError("bash/sh executable not found on PATH")
         return [shell, str(target), *args]
@@ -378,12 +396,12 @@ def _after_skill_mutation(api: Any, user_dir: Path) -> None:
 
     set_active_user_skills_dir(user_dir)
     reload_skills(user_dir=user_dir)
-    notify = getattr(api, "_emit_live_event", None)
-    if callable(notify):
-        try:
-            notify("skills", {"reason": "updated"})
-        except Exception:
-            pass
+    try:
+        from argusai.gui.live_push import push_ui
+
+        push_ui("skills", {"reason": "updated"})
+    except Exception:
+        pass
 
 
 def skill_save(

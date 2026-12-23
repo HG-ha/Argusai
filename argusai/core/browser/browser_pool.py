@@ -272,7 +272,7 @@ class BrowserHub:
         if not self._attached_endpoint:
             return
         try:
-            opener = page.opener
+            opener = await page.opener()
         except Exception:
             opener = None
         if opener is None:
@@ -360,6 +360,7 @@ class BrowserHub:
             # with DETACHED_PROCESS / its own session.
             if self._attached_endpoint:
                 self._context = None
+                self._page_listener_installed = False
                 self._browser = None
                 if self._pw is not None:
                     try:
@@ -374,6 +375,7 @@ class BrowserHub:
                 except Exception:
                     pass
                 self._context = None
+                self._page_listener_installed = False
             if self._browser is not None:
                 try:
                     await self._browser.close()
@@ -434,6 +436,7 @@ class BrowserHub:
                     except Exception:
                         pass
                     self._context = None
+                    self._page_listener_installed = False
                 try:
                     await self._browser.close()
                 except Exception:
@@ -469,6 +472,7 @@ class BrowserHub:
                     self._resolved_source = "attached_cdp"
                     self._resolved_label = self._attached_endpoint
                     self._context = None
+                    self._page_listener_installed = False
                     self._launched_proxy_gen = proxy_gen
                     self._launched_at = asyncio.get_event_loop().time()
                 else:
@@ -522,9 +526,11 @@ class BrowserHub:
                             ) from e
                         raise
                     self._context = None
+                    self._page_listener_installed = False
                     self._launched_proxy_gen = proxy_gen
                     self._launched_at = asyncio.get_event_loop().time()
             if self._context is None:
+                self._page_listener_installed = False
                 if self._attached_endpoint:
                     # Use the user's persistent context that already has
                     # their cookies + open tabs. Fall back to creating a
@@ -573,19 +579,6 @@ class BrowserHub:
         fresh_context: bool = False,
     ) -> Any:
         await self._ensure_browser_inside_loop()
-        # ``fresh_context`` would destroy the user's real cookies / open
-        # tabs in attach mode, so we silently ignore it there.
-        if fresh_context and not self._attached_endpoint:
-            assert self._init_lock is not None
-            async with self._init_lock:
-                self._idle_page = None
-                if self._context is not None:
-                    try:
-                        await self._context.close()
-                    except Exception:
-                        pass
-                self._context = await self._new_context_inside_loop()
-                self._context_resets += 1
         mark_hub_active(self)
         self._op_enter()
         try:
@@ -595,6 +588,23 @@ class BrowserHub:
             raise
         page = None
         try:
+            # ``fresh_context`` would destroy the user's real cookies / open
+            # tabs in attach mode, so we silently ignore it there.
+            # Running this after ``agent_enter`` ensures we never tear down a
+            # context the user is actively controlling.
+            if fresh_context and not self._attached_endpoint:
+                assert self._init_lock is not None
+                async with self._init_lock:
+                    self._idle_page = None
+                    if self._context is not None:
+                        try:
+                            await self._context.close()
+                        except Exception:
+                            pass
+                    self._context = await self._new_context_inside_loop()
+                    self._page_listener_installed = False
+                    self._install_page_listener_inside_loop()
+                    self._context_resets += 1
             page = await self._context.new_page()
             self._pages_served += 1
             notify_browser_ui({"reason": "page_open", "hub_id": self._hub_id})
@@ -677,8 +687,11 @@ class BrowserHub:
                     pass
             if self._browser is not None and self._browser.is_connected():
                 self._context = await self._new_context_inside_loop()
+                self._page_listener_installed = False
+                self._install_page_listener_inside_loop()
             else:
                 self._context = None
+                self._page_listener_installed = False
             self._context_resets += 1
 
     async def _list_pages_inside_loop(self) -> list[Any]:

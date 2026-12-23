@@ -386,6 +386,7 @@ def _apply_openai_thinking_preference(
         thinking_enabled,
         model=str(getattr(config, "model", "") or ""),
         effort=thinking_effort_from_config(config),
+        base_url=str(getattr(config, "base_url", "") or ""),
     )
 
 
@@ -2273,10 +2274,20 @@ class AnthropicProvider(AIProvider):
             # is replayed. Explicitly disable it when history cannot satisfy
             # that contract.
             body["thinking"] = {"type": "disabled"}
+            output_config = body.get("output_config")
+            if isinstance(output_config, dict):
+                output_config.pop("effort", None)
+                if not output_config:
+                    body.pop("output_config", None)
 
     def _disable_thinking_for_tools(self, body: dict[str, Any]) -> None:
         if body.get("tools"):
             body["thinking"] = {"type": "disabled"}
+            output_config = body.get("output_config")
+            if isinstance(output_config, dict):
+                output_config.pop("effort", None)
+                if not output_config:
+                    body.pop("output_config", None)
 
     def _convert_tools(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Convert OpenAI tool format to Anthropic tool format."""

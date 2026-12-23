@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import logging
 import re
 import threading
+import time
 from dataclasses import replace
 from typing import Any, Callable
+
+log = logging.getLogger(__name__)
 
 from argusai.core.token_usage_display import token_usage_status_rows
 
@@ -185,6 +191,24 @@ class ChannelGateway:
         )
 
     @staticmethod
+    def _call_handler(
+        handler: Callable[..., Any],
+        *args: Any,
+        fallback_error: str,
+    ) -> dict[str, Any]:
+        try:
+            result = handler(*args)
+        except Exception as exc:
+            log.warning("channel host handler failed: %s", exc, exc_info=True)
+            return {
+                "ok": False,
+                "error": f"{fallback_error} ({type(exc).__name__}: {exc})",
+            }
+        if isinstance(result, dict):
+            return result
+        return {"ok": False, "error": fallback_error}
+
+    @staticmethod
     def starts_turn(event: ChannelEvent) -> bool:
         """True when handling this event may occupy the session for minutes.
 
@@ -194,7 +218,7 @@ class ChannelGateway:
         """
         if str(getattr(event, "event_kind", "") or "") == "action":
             return False
-        return not str(event.text or "").strip().startswith("/")
+        return not _normalize_inbound_text(event.text).startswith("/")
 
     @staticmethod
     def _allowed(identity: ChannelIdentity, permission: str) -> bool:
@@ -1128,7 +1152,11 @@ class ChannelGateway:
         if text.lower() == "/cancel":
             if not self._allowed(identity, "cancel"):
                 return self._reply(event, self._t("cancel_not_allowed"))
-            result = self.cancel_handler(identity.bound_session_id)
+            result = self._call_handler(
+                self.cancel_handler,
+                identity.bound_session_id,
+                fallback_error=self._t("cancel_failed"),
+            )
             return self._reply(
                 event,
                 self._t("cancel_requested")
@@ -1195,10 +1223,12 @@ class ChannelGateway:
                     "call_id": str(selected.get("id") or ""),
                     "verdict": verdict,
                 }
-            result = self.confirmation_handler(
+            result = self._call_handler(
+                self.confirmation_handler,
                 identity.bound_session_id,
                 action,
                 event.provider,
+                fallback_error=self._t("confirmation_failed"),
             )
             return self._reply(
                 event,
@@ -1214,21 +1244,25 @@ class ChannelGateway:
         session_status = self.session_handler(identity.bound_session_id)
         # ``queued`` below: the session was mid-turn, so the host asked it to
         # wrap up the current step and will run this message next.
-        result = self.turn_handler({
-            "session_id": identity.bound_session_id,
-            "message": message,
-            "attachments": list(event.attachments),
-            "hide_user_message": self._has_pending_user_decision(session_status),
-            "message_source": "channel",
-            "message_source_ref": identity.id,
-            "channel": {
-                "channel_id": event.channel_id,
-                "provider": event.provider,
-                "streaming": self.store.get_channel(event.channel_id).settings.get("streaming") is not False,
-                "external_user_id": event.external_user_id,
-                "message_id": event.message_id,
+        result = self._call_handler(
+            self.turn_handler,
+            {
+                "session_id": identity.bound_session_id,
+                "message": message,
+                "attachments": list(event.attachments),
+                "hide_user_message": self._has_pending_user_decision(session_status),
+                "message_source": "channel",
+                "message_source_ref": identity.id,
+                "channel": {
+                    "channel_id": event.channel_id,
+                    "provider": event.provider,
+                    "streaming": self.store.get_channel(event.channel_id).settings.get("streaming") is not False,
+                    "external_user_id": event.external_user_id,
+                    "message_id": event.message_id,
+                },
             },
-        })
+            fallback_error=self._t("assistant_turn_failed"),
+        )
         if not result.get("ok"):
             return self._reply(
                 event,
@@ -1419,7 +1453,12 @@ class ChannelGateway:
     ) -> ChannelReply:
         if self.agent_runtime_handler is None:
             return self._reply(event, self._t("agent_unavailable"))
-        result = self.agent_runtime_handler("list", {})
+        result = self._call_handler(
+            self.agent_runtime_handler,
+            "list",
+            {},
+            fallback_error=self._t("agent_none"),
+        )
         if not result.get("ok"):
             return self._reply(
                 event,
@@ -1475,7 +1514,12 @@ class ChannelGateway:
             return self._reply(event, self._t("agent_not_allowed"))
         if self.agent_runtime_handler is None:
             return self._reply(event, self._t("agent_unavailable"))
-        created = self.agent_runtime_handler("create", target)
+        created = self._call_handler(
+            self.agent_runtime_handler,
+            "create",
+            target,
+            fallback_error=self._t("agent_create_failed"),
+        )
         if not created.get("ok"):
             return self._reply(
                 event,
@@ -1608,7 +1652,12 @@ class ChannelGateway:
         payload = dict(target or {})
         if identity.bound_session_id and "session_id" not in payload:
             payload["session_id"] = identity.bound_session_id
-        result = self.endpoint_handler("list", payload)
+        result = self._call_handler(
+            self.endpoint_handler,
+            "list",
+            payload,
+            fallback_error=self._t("endpoint_failed"),
+        )
         if not result.get("ok"):
             return self._reply(event, self._handler_error_text(result))
         kind = str(result.get("kind") or "endpoint")
@@ -1689,7 +1738,12 @@ class ChannelGateway:
         payload = dict(target)
         if identity.bound_session_id and "session_id" not in payload:
             payload["session_id"] = identity.bound_session_id
-        resolved = self.endpoint_handler("resolve", payload)
+        resolved = self._call_handler(
+            self.endpoint_handler,
+            "resolve",
+            payload,
+            fallback_error=self._t("endpoint_failed"),
+        )
         if not resolved.get("ok"):
             return self._reply(event, self._handler_error_text(resolved))
         kind = str(resolved.get("kind") or "endpoint")
@@ -2169,12 +2223,137 @@ class ChannelGateway:
             "Done!",
         }
 
+    def _peek_action(
+        self,
+        token: str,
+        *,
+        channel_id: str,
+        identity_id: str,
+    ) -> dict[str, Any] | None:
+        """Non-destructively read a valid action token so callers can check
+        session and permission rules before burning the one-time token."""
+        raw_token = str(token or "").strip()
+        if not raw_token.startswith("ca_") or len(raw_token) > 64:
+            return None
+        read_state = getattr(self.store, "_read_action_state", None)
+        lock = getattr(self.store, "_lock", None)
+        if not callable(read_state) or lock is None:
+            return None
+        digest = hashlib.sha256(raw_token.encode("ascii", errors="ignore")).hexdigest()
+        now = time.time()
+        try:
+            with lock:
+                state = read_state()
+                for row in list(state.get("actions") or []):
+                    if not isinstance(row, dict):
+                        continue
+                    if float(row.get("expires_at") or 0) <= now:
+                        continue
+                    if not hmac.compare_digest(str(row.get("digest") or ""), digest):
+                        continue
+                    if (
+                        str(row.get("channel_id") or "") != str(channel_id or "")
+                        or str(row.get("identity_id") or "") != str(identity_id or "")
+                    ):
+                        return None
+                    preview = dict(row.get("payload") or {})
+                    preview["session_id"] = str(row.get("session_id") or "")
+                    return preview
+        except Exception:
+            return None
+        return None
+
+    def _action_rejection_key(
+        self,
+        identity: ChannelIdentity,
+        action: dict[str, Any],
+    ) -> str:
+        """Return an i18n error key if ``action`` must not be consumed yet."""
+        session_id = str(action.get("session_id") or "")
+        kind = str(action.get("kind") or "")
+        if kind in {"switch_session", "sessions_page"}:
+            if session_id != identity.bound_session_id:
+                return "action_other_conversation"
+            if not self._allowed(identity, "configure"):
+                return "switch_not_allowed"
+            return ""
+        if kind in {"files_page", "download_file"}:
+            if session_id != identity.bound_session_id:
+                return "action_other_conversation"
+            if not self._allowed(identity, "send"):
+                return "file_not_allowed"
+            return ""
+        if kind == "help_shortcut":
+            shortcut = str(action.get("shortcut") or "")
+            if shortcut == "status":
+                if not identity.bound_session_id:
+                    return "no_conversation_bound"
+                return "" if self._allowed(identity, "status") else "status_not_allowed"
+            if shortcut == "agent":
+                return "" if self._allowed(identity, "configure") else "agent_not_allowed"
+            if shortcut == "model":
+                return "" if self._allowed(identity, "configure") else "endpoint_not_allowed"
+            if shortcut == "sessions":
+                return "" if self._allowed(identity, "configure") else "switch_not_allowed"
+            if shortcut == "new":
+                return "" if self._allowed(identity, "chat") else "create_not_allowed"
+            return "action_invalid"
+        if kind == "new_agent_session":
+            return "" if self._allowed(identity, "configure") else "agent_not_allowed"
+        if kind == "endpoint_refresh":
+            return "" if self._allowed(identity, "configure") else "endpoint_not_allowed"
+        if kind in {"endpoint_prompt", "switch_endpoint"}:
+            if not self._allowed(identity, "configure"):
+                return "endpoint_not_allowed"
+            if action.get("config_id") and session_id and session_id != identity.bound_session_id:
+                return "action_other_conversation"
+            return ""
+        if not session_id or session_id != identity.bound_session_id:
+            return "action_other_conversation"
+        if kind == "dismiss":
+            return ""
+        if kind == "session_ready_mode":
+            if not self._allowed(identity, "configure"):
+                return "ready_mode_not_allowed"
+            scope = "all" if str(action.get("scope") or "") == "all" else "standard"
+            if scope == "all" and not self._allowed(identity, "confirm"):
+                return "ready_mode_not_allowed"
+            return ""
+        if kind == "session_auto_approve":
+            if str(action.get("mode") or "") == "standard":
+                return "" if self._allowed(identity, "configure") else "ready_mode_not_allowed"
+            return (
+                ""
+                if self._allowed(identity, "confirm") and self._allowed(identity, "configure")
+                else "autoapprove_not_allowed"
+            )
+        if kind == "session_auto_allow":
+            return (
+                ""
+                if self._allowed(identity, "confirm") and self._allowed(identity, "configure")
+                else "auto_allow_not_allowed"
+            )
+        if kind == "tool_confirmation":
+            return "" if self._allowed(identity, "confirm") else "confirm_not_allowed"
+        if kind in {"user_decision", "batch_select", "batch_submit"}:
+            return "" if self._allowed(identity, "chat") else "chat_not_allowed"
+        return ""
+
     def _handle_action(
         self,
         event: ChannelEvent,
         identity: ChannelIdentity,
         token: str,
     ) -> ChannelReply:
+        preview = self._peek_action(
+            token,
+            channel_id=event.channel_id,
+            identity_id=identity.id,
+        )
+        if preview is not None:
+            rejection = self._action_rejection_key(identity, preview)
+            if rejection:
+                return self._reply(event, self._t(rejection))
         try:
             action = self.store.consume_action(
                 token,
@@ -2319,7 +2498,12 @@ class ChannelGateway:
                 target["config_id"] = str(action.get("config_id") or "")
             if kind == "endpoint_prompt":
                 return self._endpoint_prompt(event, identity, target)
-            applied = self.endpoint_handler("activate", target)
+            applied = self._call_handler(
+                self.endpoint_handler,
+                "activate",
+                target,
+                fallback_error=self._t("endpoint_failed"),
+            )
             if not applied.get("ok"):
                 return self._reply(event, self._handler_error_text(applied))
             endpoint = dict(applied.get("endpoint") or {})
@@ -2451,7 +2635,13 @@ class ChannelGateway:
                 "call_id": str(action.get("call_id") or ""),
                 "verdict": str(action.get("verdict") or "deny"),
             }
-            result = self.confirmation_handler(session_id, rpc, event.provider)
+            result = self._call_handler(
+                self.confirmation_handler,
+                session_id,
+                rpc,
+                event.provider,
+                fallback_error=self._t("confirmation_failed"),
+            )
             return self._reply(
                 event,
                 self._t("decision_forwarded")
@@ -2542,21 +2732,25 @@ class ChannelGateway:
         identity: ChannelIdentity,
         response: str,
     ) -> ChannelReply:
-        result = self.turn_handler({
-            "session_id": identity.bound_session_id,
-            "message": response,
-            "attachments": [],
-            "hide_user_message": True,
-            "message_source": "channel_decision",
-            "message_source_ref": identity.id,
-            "channel": {
-                "channel_id": event.channel_id,
-                "provider": event.provider,
-                "streaming": self.store.get_channel(event.channel_id).settings.get("streaming") is not False,
-                "external_user_id": event.external_user_id,
-                "message_id": event.message_id,
+        result = self._call_handler(
+            self.turn_handler,
+            {
+                "session_id": identity.bound_session_id,
+                "message": response,
+                "attachments": [],
+                "hide_user_message": True,
+                "message_source": "channel_decision",
+                "message_source_ref": identity.id,
+                "channel": {
+                    "channel_id": event.channel_id,
+                    "provider": event.provider,
+                    "streaming": self.store.get_channel(event.channel_id).settings.get("streaming") is not False,
+                    "external_user_id": event.external_user_id,
+                    "message_id": event.message_id,
+                },
             },
-        })
+            fallback_error=self._t("assistant_turn_failed"),
+        )
         if not result.get("ok"):
             return self._reply(
                 event,

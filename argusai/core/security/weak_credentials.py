@@ -9,12 +9,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import ftplib
-import socket
 import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 from argusai.core.security.network_recon import host_in_scope, normalize_host, normalize_scope
 
@@ -93,11 +93,55 @@ def _password_label(password: str) -> str:
     return f"len={len(password)},prefix={password[:1]}***"
 
 
+def _encode_redis_auth(username: str, password: str) -> bytes:
+    pass_bytes = password.encode("utf-8")
+    if username:
+        user_bytes = username.encode("utf-8")
+        return (
+            b"*3\r\n$4\r\nAUTH\r\n$"
+            + str(len(user_bytes)).encode("ascii")
+            + b"\r\n"
+            + user_bytes
+            + b"\r\n$"
+            + str(len(pass_bytes)).encode("ascii")
+            + b"\r\n"
+            + pass_bytes
+            + b"\r\n"
+        )
+    return (
+        b"*2\r\n$4\r\nAUTH\r\n$"
+        + str(len(pass_bytes)).encode("ascii")
+        + b"\r\n"
+        + pass_bytes
+        + b"\r\n"
+    )
+
+
 def _check_http_basic(url: str, username: str, password: str, timeout: float) -> tuple[bool, str, dict[str, Any]]:
     token = base64.b64encode(f"{username}:{password}".encode("utf-8", errors="ignore")).decode("ascii")
     req = urllib.request.Request(url, headers={"Authorization": f"Basic {token}", "User-Agent": "ArgusAI-Credential-Audit/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        from argusai.core.infra.outbound_proxy import (
+            get_target_proxy_http_url,
+            host_matches_bypass,
+            resolve_target_upstream_url,
+        )
+        from argusai.core.infra.tls import create_tls_context
+
+        host = urlparse(url).hostname or ""
+        upstream, bypass = resolve_target_upstream_url()
+        handlers: list[urllib.request.BaseHandler] = [urllib.request.HTTPSHandler(context=create_tls_context())]
+        if upstream:
+            if host_matches_bypass(host, bypass):
+                handlers.append(urllib.request.ProxyHandler({}))
+            else:
+                proxy_url = get_target_proxy_http_url()
+                if proxy_url:
+                    handlers.append(urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
+                else:
+                    handlers.append(urllib.request.ProxyHandler({}))
+        opener = urllib.request.build_opener(*handlers)
+        with opener.open(req, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 0) or 0)
             return 200 <= status < 400, f"http:{status}", {"status": status, "url": url}
     except urllib.error.HTTPError as exc:
@@ -121,14 +165,12 @@ def _check_ftp(host: str, port: int, username: str, password: str, timeout: floa
 
 def _check_redis(host: str, port: int, username: str, password: str, timeout: float) -> tuple[bool, str, dict[str, Any]]:
     try:
-        with socket.create_connection((host, int(port or 6379)), timeout=timeout) as sock:
+        from argusai.core.infra.outbound_proxy import create_proxied_socket
+
+        with create_proxied_socket(host, int(port or 6379), timeout=timeout) as sock:
             sock.settimeout(timeout)
             if password:
-                if username:
-                    cmd = f"*3\r\n$4\r\nAUTH\r\n${len(username)}\r\n{username}\r\n${len(password)}\r\n{password}\r\n".encode()
-                else:
-                    cmd = f"*2\r\n$4\r\nAUTH\r\n${len(password)}\r\n{password}\r\n".encode()
-                sock.sendall(cmd)
+                sock.sendall(_encode_redis_auth(username, password))
                 auth = sock.recv(256).decode("utf-8", errors="replace")
                 if not auth.startswith("+OK"):
                     return False, "redis:auth-denied", {"reply": auth[:120], "port": port or 6379}

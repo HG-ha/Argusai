@@ -22,9 +22,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import random
 import re
 import string
+import tempfile
 import time as _time
 from pathlib import Path
 from typing import Any, Iterable
@@ -54,8 +56,8 @@ def _slug_tags(tags: Iterable[Any]) -> list[str]:
         t = str(raw or "").strip().lower()
         if not t:
             continue
-        # Keep tag values URL/filename safe.
-        t = re.sub(r"[^a-z0-9._-]+", "-", t).strip("-")
+        # Keep tag values safe while preserving Unicode (e.g. CJK) words.
+        t = re.sub(r"[^\w._-]+", "-", t, flags=re.UNICODE).strip("-")
         if not t or t in seen:
             continue
         seen.add(t)
@@ -109,6 +111,35 @@ def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     except yaml.YAMLError:
         meta = {}
     return meta, body
+
+
+def _validate_entry_id(entry_id: Any) -> str:
+    safe_id = str(entry_id or "").strip()
+    if not safe_id:
+        raise ValueError("empty knowledge entry_id")
+    if safe_id in {".", ".."} or ".." in safe_id:
+        raise ValueError(f"invalid knowledge entry_id: {safe_id!r}")
+    if "/" in safe_id or "\\" in safe_id:
+        raise ValueError(f"path separator in knowledge entry_id: {safe_id!r}")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in safe_id):
+        raise ValueError(f"control character in knowledge entry_id: {safe_id!r}")
+    return safe_id
+
+
+def _atomic_write_text(dest: Path, text: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _build_file_text(meta: dict[str, Any], body: str) -> str:
@@ -178,9 +209,10 @@ class KnowledgeBase:
         self._save_index()
 
     def _save_index(self) -> None:
-        tmp = self._index_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self._index, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
-        tmp.replace(self._index_path)
+        _atomic_write_text(
+            self._index_path,
+            json.dumps(self._index, ensure_ascii=False, indent=2, default=str),
+        )
         try:
             self._index_mtime = self._index_path.stat().st_mtime
         except OSError:
@@ -222,14 +254,33 @@ class KnowledgeBase:
     # -- file IO -----------------------------------------------------------
 
     def _entry_path(self, entry_id: str) -> Path:
-        # Always derive filename from id — keeps file/url/index in sync.
-        return self.root / f"{entry_id}.md"
+        # Always derive filename from validated id — keeps file/url/index in sync.
+        safe_id = _validate_entry_id(entry_id)
+        root_resolved = self.root.resolve()
+        cand = (root_resolved / f"{safe_id}.md").resolve()
+        if not cand.is_relative_to(root_resolved):
+            raise ValueError(f"knowledge entry path escapes root: {entry_id!r}")
+        return cand
+
+    def _trash_path(self, entry_id: str) -> Path:
+        safe_id = _validate_entry_id(entry_id)
+        trash_root = (self.root / self.TRASH_DIR).resolve()
+        cand = (trash_root / f"{safe_id}.md").resolve()
+        if not cand.is_relative_to(trash_root):
+            raise ValueError(f"knowledge trash path escapes trash dir: {entry_id!r}")
+        return cand
 
     def _read_entry(self, entry_id: str, *, include_trashed: bool = False) -> tuple[dict[str, Any], str, Path] | None:
-        p = self._entry_path(entry_id)
+        try:
+            p = self._entry_path(entry_id)
+        except ValueError:
+            return None
         if not p.exists():
             if include_trashed:
-                tp = self.root / self.TRASH_DIR / f"{entry_id}.md"
+                try:
+                    tp = self._trash_path(entry_id)
+                except ValueError:
+                    return None
                 if tp.exists():
                     p = tp
                 else:
@@ -239,15 +290,13 @@ class KnowledgeBase:
         text = p.read_text(encoding="utf-8")
         meta, body = _split_frontmatter(text)
         if not meta.get("id"):
-            meta["id"] = entry_id
+            meta["id"] = _validate_entry_id(entry_id)
         return meta, body, p
 
     def _write_entry(self, meta: dict[str, Any], body: str, path: Path | None = None) -> Path:
         out = path or self._entry_path(str(meta.get("id")))
         text = _build_file_text(meta, body)
-        tmp = out.with_suffix(".md.tmp")
-        tmp.write_text(text, encoding="utf-8")
-        tmp.replace(out)
+        _atomic_write_text(out, text)
         return out
 
     # -- public API --------------------------------------------------------
@@ -274,6 +323,7 @@ class KnowledgeBase:
         return out
 
     def get(self, entry_id: str, *, include_trashed: bool = True) -> dict[str, Any] | None:
+        self._maybe_reload()
         rec = self._read_entry(entry_id, include_trashed=include_trashed)
         if rec is None:
             return None
@@ -360,6 +410,7 @@ class KnowledgeBase:
         supersedes: str = "",
         reason: str = "初次沉淀",
     ) -> dict[str, Any]:
+        self._maybe_reload()
         clean_title = (title or "").strip()[:200] or "(untitled)"
         clean_body = (body or "").strip() or "_(no content)_"
         kid = _new_id()
@@ -421,6 +472,7 @@ class KnowledgeBase:
         session_id: str = "",
         reason: str = "",
     ) -> dict[str, Any] | None:
+        self._maybe_reload()
         rec = self._read_entry(entry_id)
         if rec is None:
             return None
@@ -464,6 +516,7 @@ class KnowledgeBase:
         return self.get(entry_id)
 
     def supersede(self, old_id: str, new_id: str, *, reason: str = "") -> bool:
+        self._maybe_reload()
         old_rec = self._read_entry(old_id)
         new_rec = self._read_entry(new_id)
         if old_rec is None or new_rec is None:
@@ -489,6 +542,7 @@ class KnowledgeBase:
         return True
 
     def delete(self, entry_id: str, *, reason: str = "") -> bool:
+        self._maybe_reload()
         rec = self._read_entry(entry_id)
         if rec is None:
             return False
@@ -500,37 +554,43 @@ class KnowledgeBase:
         meta.setdefault("changelog", []).append(
             {"v": int(meta.get("version") or 1), "at": now, "action": "deleted", "reason": str(reason or "")[:300]}
         )
-        trash_path = self.root / self.TRASH_DIR / f"{entry_id}.md"
+        safe_id = _validate_entry_id(entry_id)
+        trash_path = self._trash_path(safe_id)
         self._write_entry(meta, body, trash_path)
         try:
             path.unlink()
         except OSError:
             pass
-        self._index.pop(entry_id, None)
+        self._index.pop(safe_id, None)
         self._save_index()
         return True
 
     def restore(self, entry_id: str) -> dict[str, Any] | None:
-        trash_path = self.root / self.TRASH_DIR / f"{entry_id}.md"
+        self._maybe_reload()
+        try:
+            safe_id = _validate_entry_id(entry_id)
+            trash_path = self._trash_path(safe_id)
+            new_path = self._entry_path(safe_id)
+        except ValueError:
+            return None
         if not trash_path.exists():
             return None
         text = trash_path.read_text(encoding="utf-8")
         meta, body = _split_frontmatter(text)
-        meta["id"] = entry_id
+        meta["id"] = safe_id
         now = _now_iso()
         meta["updated_at"] = now
         meta.setdefault("changelog", []).append(
             {"v": int(meta.get("version") or 1), "at": now, "action": "restored", "reason": ""}
         )
-        new_path = self._entry_path(entry_id)
         self._write_entry(meta, body, new_path)
         try:
             trash_path.unlink()
         except OSError:
             pass
-        self._index[entry_id] = self._summary_from_meta(meta, new_path.name)
+        self._index[safe_id] = self._summary_from_meta(meta, new_path.name)
         self._save_index()
-        return self.get(entry_id)
+        return self.get(safe_id)
 
     # -- trash maintenance (hard delete + purge) ---------------------------
 
@@ -585,10 +645,11 @@ class KnowledgeBase:
         target file existed and was unlinked. Designed to be called from
         explicit user actions (UI button / settings purge), NOT from AI.
         """
-        safe_id = str(entry_id or "").strip()
-        if not safe_id:
+        try:
+            safe_id = _validate_entry_id(entry_id)
+            trash_path = self._trash_path(safe_id)
+        except ValueError:
             return False
-        trash_path = self.root / self.TRASH_DIR / f"{safe_id}.md"
         if not trash_path.exists():
             return False
         try:

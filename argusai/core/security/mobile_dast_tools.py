@@ -54,11 +54,20 @@ def _blocked(reason: str, error: str, **extra: Any) -> dict[str, Any]:
     }
 
 
+def _which(command: str) -> str | None:
+    from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+    try:
+        return shutil.which(command, path=effective_runtime_path())
+    except TypeError:
+        return shutil.which(command)
+
+
 def mobile_dast_tool_inventory() -> dict[str, Any]:
     """Probe executable availability without starting a server or device."""
     tools = {}
     for name in ("appium", "adb", "idevice_id"):
-        path = str(shutil.which(name) or "")
+        path = str(_which(name) or "")
         tools[name] = {"installed": bool(path), "path": path}
     return {
         "ok": True,

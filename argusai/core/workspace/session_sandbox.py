@@ -1241,15 +1241,17 @@ def discover_python_environments() -> dict[str, Any]:
     if vendored:
         commands.append(("bundled", [vendored, "--version"]))
     if platform.system().lower().startswith("win"):
+        if _looks_like_python_executable(sys.executable):
+            commands.append(("current", [sys.executable, "--version"]))
         commands.extend([
-            ("current", [sys.executable, "--version"]),
             ("python", ["python", "--version"]),
             ("python3", ["python3", "--version"]),
         ])
         commands.append(("py-3", ["py", "-3", "--version"]))
     else:
+        if _looks_like_python_executable(sys.executable):
+            commands.append(("current", [sys.executable, "--version"]))
         commands.extend([
-            ("current", [sys.executable, "--version"]),
             ("python3", ["python3", "--version"]),
             ("python", ["python", "--version"]),
         ])

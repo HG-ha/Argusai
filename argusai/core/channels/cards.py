@@ -9,6 +9,7 @@ from argusai.core.assistant.ui_protocol import normalize_block
 
 from .i18n import DEFAULT_LOCALE, channel_text
 from .markdown import (
+    DIALECTS,
     DINGTALK,
     DISCORD,
     FEISHU,
@@ -17,6 +18,8 @@ from .markdown import (
     TELEGRAM_HTML,
     WECOM,
     QQ,
+    _split_long,
+    _table_lines,
     feishu_markdown_parts,
     markdown_table_parts,
     render_markdown,
@@ -627,7 +630,7 @@ def card_text(
     locale: str = DEFAULT_LOCALE,
 ) -> str:
     """Return a deterministic text representation used by every provider."""
-    base = _text(text, 8000)
+    base = str(text or "").strip()[:200_000]
     if base.startswith("[Waiting for your decision]"):
         base = base.removeprefix("[Waiting for your decision]").strip()
     sections = [base] if base else []
@@ -719,11 +722,43 @@ def _truncate_bytes(value: str, limit: int) -> str:
     return encoded[:limit].decode("utf-8", errors="ignore")
 
 
+def _chunk_utf8_bytes(value: str, limit: int = 2000) -> list[str]:
+    """Split text into UTF-8 byte-bounded chunks without cutting mid-character."""
+    safe_limit = max(1, int(limit))
+    text = str(value or "")
+    if len(text.encode("utf-8")) <= safe_limit:
+        return [text]
+    chunks: list[str] = []
+    remaining = text
+    while remaining:
+        raw = remaining.encode("utf-8")
+        if len(raw) <= safe_limit:
+            chunks.append(remaining)
+            break
+        prefix = raw[:safe_limit].decode("utf-8", errors="ignore")
+        if not prefix:
+            # Single character wider than safe_limit: advance by one char.
+            prefix = remaining[0]
+        cut = len(prefix)
+        for marker in ("\n\n", "\n", " "):
+            found = prefix.rfind(marker)
+            if found > 0:
+                cut = found
+                break
+        chunk = remaining[:cut]
+        if not chunk:
+            chunk = prefix
+            cut = len(prefix)
+        chunks.append(chunk)
+        remaining = remaining[cut:].lstrip("\n ") if cut < len(remaining) else ""
+    return chunks or [""]
+
+
 #: How many actions each provider can turn into buttons before the rest are
 #: dropped by its own API limits.
 _BUTTON_BUDGET = {
     "qq": 10,
-    "telegram": 40,
+    "telegram": 16,
     "discord": 25,
     "slack": 25,
     "feishu": 20,
@@ -770,6 +805,7 @@ def _button_label(action: dict[str, Any], provider: str) -> str:
 
 _FEISHU_TABLE_BUDGET = 5
 _FEISHU_MARKDOWN_LIMIT = 4000
+_FEISHU_CARD_MAX_BYTES = 28_000
 
 
 def feishu_card_elements(content: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -1148,6 +1184,59 @@ def _render_feishu_card(
     }
 
 
+def _chunk_feishu_card(card: dict[str, Any]) -> list[dict[str, Any]]:
+    """Split an oversized Feishu Card JSON 2.0 payload under the 30 KB limit."""
+    encoded_size = len(json.dumps(card, ensure_ascii=False).encode("utf-8"))
+    if encoded_size <= _FEISHU_CARD_MAX_BYTES:
+        return [card]
+    header = dict(card.get("header") or {})
+    config = dict(card.get("config") or {})
+    elements = list(dict(card.get("body") or {}).get("elements") or [])
+    expanded: list[dict[str, Any]] = []
+    md_budget = max(2000, _FEISHU_CARD_MAX_BYTES - 6000)
+    for elem in elements:
+        if (
+            isinstance(elem, dict)
+            and elem.get("tag") == "markdown"
+            and len(json.dumps(elem, ensure_ascii=False).encode("utf-8")) > md_budget
+        ):
+            for part in _chunk_utf8_bytes(str(elem.get("content") or ""), max(1000, md_budget // 2)):
+                expanded.append({**elem, "content": part})
+        else:
+            expanded.append(elem)
+
+    def _build_card(body_elems: list[dict[str, Any]], title_text: str) -> dict[str, Any]:
+        return {
+            "schema": "2.0",
+            "config": dict(config),
+            "header": {
+                **header,
+                "title": {"tag": "plain_text", "content": title_text[:100]},
+            },
+            "body": {"elements": body_elems},
+        }
+
+    base_title = str(dict(header.get("title") or {}).get("content") or "ArgusAI")
+    groups: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for elem in expanded:
+        candidate = current + [elem]
+        if current and len(json.dumps(_build_card(candidate, base_title), ensure_ascii=False).encode("utf-8")) > _FEISHU_CARD_MAX_BYTES:
+            groups.append(current)
+            current = [elem]
+        else:
+            current = candidate
+    if current:
+        groups.append(current)
+    total = len(groups)
+    if total <= 1:
+        return [card]
+    return [
+        _build_card(group, f"{base_title[:90]} ({idx + 1}/{total})")
+        for idx, group in enumerate(groups)
+    ]
+
+
 def _slack_table_block(rows: list[list[str]]) -> dict[str, Any]:
     width = min(max((len(row) for row in rows), default=0), 20)
     slack_rows = []
@@ -1166,39 +1255,69 @@ def _slack_table_block(rows: list[list[str]]) -> dict[str, Any]:
     }
 
 
+def _slack_section_block(text: str) -> dict[str, Any]:
+    return {
+        "type": "section",
+        "text": {"type": "mrkdwn", "text": text},
+    }
+
+
 def _render_slack_blocks(
     source: str,
     actions: list[dict[str, Any]],
     *,
     promoted_title: str,
-) -> tuple[str, list[dict[str, Any]]]:
+) -> tuple[str, list[dict[str, Any]], list[list[dict[str, Any]]]]:
     mrkdwn = render_markdown(source, SLACK)
-    blocks: list[dict[str, Any]] = []
+    header_blocks: list[dict[str, Any]] = []
     if promoted_title:
-        blocks.append({
+        header_blocks.append({
             "type": "header",
             "text": {"type": "plain_text", "text": promoted_title[:150]},
         })
+    content_blocks: list[dict[str, Any]] = []
+    table_count = 0
     for part in markdown_table_parts(source, SLACK):
         kind = str(part.get("kind") or "")
         if kind == "table":
             rows = [list(row) for row in list(part.get("rows") or [])]
-            if rows:
-                blocks.append(_slack_table_block(rows))
+            if not rows:
+                continue
+            if table_count < 1:
+                content_blocks.append(_slack_table_block(rows))
+                table_count += 1
+            else:
+                table_text = "\n".join(_table_lines(rows, DIALECTS[PLAIN]))
+                for piece in _split_long(table_text, 2880, preserve_html_tags=False):
+                    content_blocks.append(_slack_section_block(f"```\n{piece}\n```"))
             continue
         content = str(part.get("content") or "").strip()
         if content:
-            blocks.append({
-                "type": "section",
-                "text": {"type": "mrkdwn", "text": content[:2900]},
-            })
-    if not any(block.get("type") != "header" for block in blocks) and mrkdwn:
-        blocks.append({
-            "type": "section",
-            "text": {"type": "mrkdwn", "text": mrkdwn[:2900]},
-        })
+            for piece in _split_long(content, 2900, preserve_html_tags=False):
+                content_blocks.append(_slack_section_block(piece))
+    if not content_blocks and mrkdwn:
+        for piece in _split_long(mrkdwn, 2900, preserve_html_tags=False):
+            content_blocks.append(_slack_section_block(piece))
+
+    # Merge adjacent mrkdwn section blocks within 2900 chars to stay compact
+    # and fit Slack's 50-block message cap without dropping content.
+    merged: list[dict[str, Any]] = []
+    for block in content_blocks:
+        if (
+            merged
+            and merged[-1].get("type") == "section"
+            and block.get("type") == "section"
+            and len(merged[-1]["text"]["text"]) + 2 + len(block["text"]["text"]) <= 2900
+        ):
+            merged[-1]["text"]["text"] = (
+                f"{merged[-1]['text']['text']}\n\n{block['text']['text']}"
+            )
+        else:
+            merged.append(block)
+
+    action_blocks: list[dict[str, Any]] = []
     for start in range(0, min(len(actions), 25), 5):
-        blocks.append({
+        action_blocks.append({
             "type": "actions",
             "elements": [
                 {
@@ -1214,7 +1333,37 @@ def _render_slack_blocks(
                 for action in actions[start:start + 5]
             ],
         })
-    return mrkdwn, blocks
+
+    # Partition into messages of at most 50 blocks each.
+    chunks: list[list[dict[str, Any]]] = []
+    limit = 50
+    first_cap = max(1, limit - len(header_blocks))
+    tail_reserve = len(action_blocks)
+    if len(merged) + len(header_blocks) + tail_reserve <= limit:
+        chunks.append(header_blocks + merged + action_blocks)
+    else:
+        cursor = 0
+        page_index = 0
+        while cursor < len(merged):
+            prefix = header_blocks if page_index == 0 else []
+            cap = first_cap if page_index == 0 else limit
+            remaining = len(merged) - cursor
+            if remaining + tail_reserve <= cap:
+                chunks.append(prefix + merged[cursor:] + action_blocks)
+                cursor = len(merged)
+                break
+            take = max(1, cap)
+            if remaining - take <= 0:
+                take = max(1, cap - tail_reserve)
+            chunks.append(prefix + merged[cursor:cursor + take])
+            cursor += take
+            page_index += 1
+        if action_blocks and (not chunks or chunks[-1][-len(action_blocks):] != action_blocks):
+            if chunks and len(chunks[-1]) + len(action_blocks) <= limit:
+                chunks[-1].extend(action_blocks)
+            else:
+                chunks.append(list(action_blocks))
+    return mrkdwn, chunks[0], chunks
 
 
 def render_channel_reply(provider: str, reply: ChannelReply) -> dict[str, Any]:
@@ -1343,43 +1492,50 @@ def render_channel_reply(provider: str, reply: ChannelReply) -> dict[str, Any]:
             "components": components,
         }
     if provider_key == "slack":
-        mrkdwn, blocks = _render_slack_blocks(
+        mrkdwn, blocks, blocks_chunks = _render_slack_blocks(
             headed,
             actions,
             promoted_title=promoted_title,
         )
-        return {"text": mrkdwn, "blocks": blocks}
+        return {"text": mrkdwn, "blocks": blocks, "blocks_chunks": blocks_chunks}
     if provider_key == "feishu":
+        card = _render_feishu_card(
+            reply,
+            cards,
+            actions,
+            promoted_title=promoted_title,
+            include_actions=(
+                not actions
+                or len(actions) > budget
+                or labels_truncated
+            ),
+            labels_truncated=labels_truncated,
+        )
+        card_chunks = _chunk_feishu_card(card)
         return {
             "msg_type": "interactive",
-            "content": _render_feishu_card(
-                reply,
-                cards,
-                actions,
-                promoted_title=promoted_title,
-                include_actions=(
-                    not actions
-                    or len(actions) > budget
-                    or labels_truncated
-                ),
-                labels_truncated=labels_truncated,
-            ),
+            "content": card_chunks[0],
+            "content_chunks": card_chunks,
         }
     if provider_key == "wecom":
         if not actions:
             # App messages only accept the v1 subset; markdown_v2 is webhook-only.
+            wecom_chunks = _chunk_utf8_bytes(render_markdown(text, WECOM), 2000)
             return {
                 "msgtype": "markdown",
-                "markdown": {"content": _truncate_bytes(render_markdown(text, WECOM), 2000)},
+                "markdown": {"content": wecom_chunks[0]},
+                "markdown_chunks": wecom_chunks,
             }
         plain = render_markdown(text, PLAIN)
+        desc_text = f"{plain[:79]}…" if len(plain) > 80 else plain
+        body_text = f"{plain[:999]}…" if len(plain) > 1000 else plain
         return {
             "msgtype": "template_card",
             "template_card": {
                 "card_type": "button_interaction",
                 "source": {"desc": "ArgusAI"},
-                "main_title": {"title": "ArgusAI", "desc": plain[:80]},
-                "sub_title_text": plain[:1000],
+                "main_title": {"title": "ArgusAI", "desc": desc_text},
+                "sub_title_text": body_text,
                 "button_list": [
                     {
                         "text": _button_label(action, provider_key),
@@ -1395,14 +1551,16 @@ def render_channel_reply(provider: str, reply: ChannelReply) -> dict[str, Any]:
         # markdown would reach the user as literal asterisks and backticks.
         return {"text": _wechat_hard_breaks(render_markdown(text, PLAIN))}
     if provider_key == "dingtalk":
+        chunks = render_markdown_chunks(text, DINGTALK)
         return {
             "msgtype": "actionCard",
             "actionCard": {
                 "title": promoted_title[:60] or "ArgusAI",
-                "text": render_markdown(text, DINGTALK),
+                "text": chunks[0],
                 "btnOrientation": "0",
                 "btns": [],
             },
+            "text_chunks": chunks,
         }
     return {
         "text": text,

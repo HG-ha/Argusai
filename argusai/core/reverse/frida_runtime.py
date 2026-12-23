@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -42,6 +45,7 @@ class FridaSession:
     returncode: int | None = None
     error: str = ""
     _log_handle: Any = field(default=None, repr=False)
+    _temp_script: str = field(default="", repr=False)
 
 
 class FridaSessionManager:
@@ -122,6 +126,26 @@ def _device_args(device: str) -> list[str]:
     return ["-D", d]
 
 
+def _frida_major_version(frida_path: str, info: dict[str, Any] | None = None) -> int | None:
+    raw = str((info or {}).get("version") or "").strip()
+    if not raw:
+        try:
+            if Path(frida_path).is_file():
+                proc = subprocess.run(
+                    [frida_path, "--version"],
+                    capture_output=True,
+                    text=False,
+                    timeout=5,
+                    check=False,
+                    **quiet_subprocess_kwargs(),
+                )
+                raw = (proc.stdout or proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    m = re.search(r"\b(\d+)\.\d+", raw)
+    return int(m.group(1)) if m else None
+
+
 def _build_command(
     *,
     mode: str,
@@ -131,7 +155,7 @@ def _build_command(
     eval_script: str = "",
     extra_args: list[str] | None = None,
 ) -> list[str]:
-    frida, _info = _frida_path()
+    frida, info = _frida_path()
     if not frida:
         raise RuntimeError("frida not found on PATH; install frida-tools")
 
@@ -142,7 +166,10 @@ def _build_command(
     if mode_norm == "spawn":
         if not target_text:
             raise ValueError("package is required for spawn mode")
-        cmd.extend(["-f", target_text, "--no-pause"])
+        major = _frida_major_version(frida, info)
+        cmd.extend(["-f", target_text])
+        if major is None or major < 16:
+            cmd.append("--no-pause")
     elif mode_norm == "attach_name":
         if not target_text:
             raise ValueError("process_name is required for attach_name mode")
@@ -171,10 +198,33 @@ def _stop_session(session: FridaSession) -> dict[str, Any]:
     proc = session.proc
     if proc is not None and proc.poll() is None:
         try:
-            proc.terminate()
+            if sys.platform == "win32":
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    text=False,
+                    timeout=10,
+                    check=False,
+                    **quiet_subprocess_kwargs(),
+                )
+            else:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except (ProcessLookupError, AttributeError, PermissionError):
+                    proc.terminate()
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            try:
+                if sys.platform != "win32":
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, AttributeError, PermissionError):
+                        proc.kill()
+                else:
+                    proc.kill()
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                session.error = str(exc)
         except OSError as exc:
             session.error = str(exc)
     if session._log_handle:
@@ -182,6 +232,13 @@ def _stop_session(session: FridaSession) -> dict[str, Any]:
             session._log_handle.close()
         except OSError:
             pass
+        session._log_handle = None
+    if session._temp_script:
+        try:
+            Path(session._temp_script).unlink(missing_ok=True)
+        except OSError:
+            pass
+        session._temp_script = ""
     session.state = "stopped"
     session.returncode = proc.returncode if proc is not None else session.returncode
     return {"ok": True, "session_id": session.session_id, "state": session.state, "returncode": session.returncode}
@@ -267,18 +324,30 @@ def run_frida(
 
     from argusai.core.infra.win_stdio import decode_os_subprocess_bytes
 
+    def _to_text(value: Any) -> str:
+        if isinstance(value, (bytes, bytearray)):
+            return decode_os_subprocess_bytes(bytes(value), prefer_utf8=True)
+        return str(value or "")
+
+    keep_temp_script = False
     try:
         if background:
             log_handle = log_file.open("wb")
             session._log_handle = log_handle
+            popen_kwargs = dict(quiet_subprocess_kwargs())
+            if sys.platform != "win32":
+                popen_kwargs["start_new_session"] = True
             proc = subprocess.Popen(
                 cmd,
                 stdout=log_handle,
                 stderr=subprocess.STDOUT,
                 text=False,
-                **quiet_subprocess_kwargs(),
+                **popen_kwargs,
             )
             session.proc = proc
+            if temp_script is not None:
+                session._temp_script = str(temp_script)
+                keep_temp_script = True
             _MANAGER.register(session)
             if on_session_start:
                 on_session_start(session)
@@ -301,8 +370,8 @@ def run_frida(
             check=False,
             **quiet_subprocess_kwargs(),
         )
-        out_text = decode_os_subprocess_bytes(proc.stdout, prefer_utf8=True)
-        err_text = decode_os_subprocess_bytes(proc.stderr, prefer_utf8=True)
+        out_text = _to_text(proc.stdout)
+        err_text = _to_text(proc.stderr)
         log_handle.write(out_text)
         if err_text:
             log_handle.write("\n--- stderr ---\n")
@@ -324,7 +393,8 @@ def run_frida(
             "toolchain": toolchain,
         }
         if proc.returncode != 0:
-            out["error"] = (proc.stderr or proc.stdout or "frida exited with error")[:2000]
+            err_msg = (err_text or out_text or "frida exited with error")[:2000]
+            out["error"] = err_msg
         _MANAGER.register(session)
         if on_session_start:
             on_session_start(session)
@@ -332,10 +402,18 @@ def run_frida(
     except subprocess.TimeoutExpired:
         if session.proc and session.proc.poll() is None:
             _stop_session(session)
+        session.state = "timeout"
+        session.error = f"frida timed out after {timeout}s"
+        if session._log_handle:
+            try:
+                session._log_handle.close()
+            except OSError:
+                pass
+            session._log_handle = None
         preview, truncated = _read_log_file(log_file)
         return {
             "ok": False,
-            "error": f"frida timed out after {timeout}s",
+            "error": session.error,
             "session_id": session_id,
             "command": cmd,
             "log_preview": preview,
@@ -343,8 +421,22 @@ def run_frida(
             "log_path": str(log_file),
             "toolchain": toolchain,
         }
+    except Exception:
+        if not keep_temp_script and session._log_handle:
+            try:
+                session._log_handle.close()
+            except OSError:
+                pass
+            session._log_handle = None
+        raise
     finally:
-        if temp_script:
+        if not background and session._log_handle:
+            try:
+                session._log_handle.close()
+            except OSError:
+                pass
+            session._log_handle = None
+        if temp_script and not keep_temp_script:
             temp_script.unlink(missing_ok=True)
 
 

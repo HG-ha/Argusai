@@ -7,9 +7,12 @@ import base64
 import contextlib
 import hashlib
 import hmac
+import html
 import json
 import logging
 import os
+import re
+import socket
 import ssl
 import subprocess
 import sys
@@ -18,6 +21,7 @@ import threading
 import time
 import uuid
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from abc import ABC, abstractmethod
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -107,6 +111,34 @@ def delivery_error(action: str, detail: str, status: int = 0) -> ChannelDelivery
     return ChannelDeliveryError(f"{action}: {detail}"[:900], permanent=permanent)
 
 
+_BOUNDED_DICT_MAX = 512
+_BOUNDED_DICT_TTL = 86400.0
+
+
+def _put_bounded_ttl(
+    mapping: dict[str, str],
+    timestamps: dict[str, float],
+    key: str,
+    value: str,
+    *,
+    max_size: int = _BOUNDED_DICT_MAX,
+    ttl: float = _BOUNDED_DICT_TTL,
+) -> None:
+    now = time.monotonic()
+    cutoff = now - ttl
+    for old_key in [k for k, ts in timestamps.items() if ts <= cutoff]:
+        timestamps.pop(old_key, None)
+        mapping.pop(old_key, None)
+    mapping.pop(key, None)
+    timestamps.pop(key, None)
+    while len(mapping) >= max_size:
+        oldest = next(iter(mapping))
+        mapping.pop(oldest, None)
+        timestamps.pop(oldest, None)
+    mapping[key] = value
+    timestamps[key] = now
+
+
 def check_api_response(response: httpx.Response, action: str) -> dict[str, Any]:
     """Return the decoded body, or raise an error that names the real cause.
 
@@ -115,10 +147,18 @@ def check_api_response(response: httpx.Response, action: str) -> dict[str, Any]:
     """
 
     snippet, payload = _api_payload(response)
-    try:
-        code = int(payload.get("code", payload.get("errcode", 0)) or 0)
-    except (TypeError, ValueError):
+    raw_code = payload.get("code")
+    if raw_code in (None, 0, "0", ""):
+        raw_code = payload.get("errcode")
+    if isinstance(raw_code, bool):
+        code: Any = int(raw_code)
+    elif raw_code in (None, 0, "0", ""):
         code = 0
+    else:
+        try:
+            code = int(raw_code)
+        except (TypeError, ValueError):
+            code = str(raw_code).strip() or 0
     status = int(getattr(response, "status_code", 200) or 200)
     http_failed = status >= 400
     if not http_failed and code == 0 and payload.get("ok") is not False:
@@ -500,6 +540,7 @@ class TelegramAdapter(ChannelAdapter):
         super().__init__(config, credentials)
         self._thread: threading.Thread | None = None
         self._offset = 0
+        self._poll_client: httpx.Client | None = None
 
     def _setting(self, key: str, default: str = "") -> str:
         settings = self.config.settings if isinstance(self.config.settings, dict) else {}
@@ -520,6 +561,11 @@ class TelegramAdapter(ChannelAdapter):
     def _base(self) -> str:
         token = self.credentials.get("bot_token", "")
         return f"{self._api_root}/bot{token}"
+
+    @property
+    def _file_base(self) -> str:
+        token = self.credentials.get("bot_token", "")
+        return f"{self._api_root}/file/bot{token}"
 
     def _httpx_kwargs(self, **extra: Any) -> dict[str, Any]:
         kwargs = dict(extra)
@@ -579,104 +625,118 @@ class TelegramAdapter(ChannelAdapter):
         self._thread.start()
 
     def _loop(self) -> None:
-        self._connected = True
         with httpx.Client(
             **self._httpx_kwargs(timeout=httpx.Timeout(35, connect=10)),
         ) as client:
-            while not self._stop.is_set():
-                try:
-                    response = client.get(
-                        f"{self._base}/getUpdates",
-                        params={
-                            "offset": self._offset,
-                            "timeout": 25,
-                            "allowed_updates": json.dumps([
-                                "message",
-                                "edited_message",
-                                "callback_query",
-                            ]),
-                        },
-                    )
-                    payload = response.json()
-                    if not payload.get("ok"):
-                        raise RuntimeError(str(payload.get("description") or "Telegram polling failed"))
-                    for update in payload.get("result") or []:
-                        self._offset = max(self._offset, int(update.get("update_id") or 0) + 1)
-                        callback = update.get("callback_query") or {}
-                        if callback:
-                            callback_id = str(callback.get("id") or "")
-                            if callback_id:
-                                try:
-                                    client.post(
-                                        f"{self._base}/answerCallbackQuery",
-                                        json={"callback_query_id": callback_id},
-                                    )
-                                except Exception:
-                                    log.warning("Telegram callback ACK failed", exc_info=True)
-                            data = str(callback.get("data") or "")
-                            message = callback.get("message") or {}
-                            sender = callback.get("from") or {}
-                            chat = message.get("chat") or {}
-                            if data.startswith("act:"):
-                                # Dedup on the callback id, never the chat message
-                                # id: several buttons share one message. Prefix so
-                                # send() does not treat it as reply_to_message_id
-                                # (callback ids are numeric and Telegram 400s them).
+            self._poll_client = client
+            try:
+                while not self._stop.is_set():
+                    try:
+                        response = client.get(
+                            f"{self._base}/getUpdates",
+                            params={
+                                "offset": self._offset,
+                                "timeout": 25,
+                                "allowed_updates": json.dumps([
+                                    "message",
+                                    "edited_message",
+                                    "callback_query",
+                                ]),
+                            },
+                        )
+                        payload = response.json()
+                        if not payload.get("ok"):
+                            raise RuntimeError(str(payload.get("description") or "Telegram polling failed"))
+                        self._connected = True
+                        self._last_error = ""
+                        for update in payload.get("result") or []:
+                            try:
+                                callback = update.get("callback_query") or {}
+                                if callback:
+                                    callback_id = str(callback.get("id") or "")
+                                    if callback_id:
+                                        try:
+                                            client.post(
+                                                f"{self._base}/answerCallbackQuery",
+                                                json={"callback_query_id": callback_id},
+                                            )
+                                        except Exception:
+                                            log.warning("Telegram callback ACK failed", exc_info=True)
+                                    data = str(callback.get("data") or "")
+                                    message = callback.get("message") or {}
+                                    sender = callback.get("from") or {}
+                                    chat = message.get("chat") or {}
+                                    if data.startswith("act:"):
+                                        # Dedup on the callback id, never the chat message
+                                        # id: several buttons share one message. Prefix so
+                                        # send() does not treat it as reply_to_message_id
+                                        # (callback ids are numeric and Telegram 400s them).
+                                        self._emit(ChannelEvent(
+                                            channel_id=self.config.id,
+                                            provider="telegram",
+                                            external_user_id=str(sender.get("id") or ""),
+                                            external_chat_id=str(chat.get("id") or ""),
+                                            message_id=(
+                                                f"cb:{callback_id}"
+                                                if callback_id
+                                                else uuid.uuid4().hex
+                                            ),
+                                            text="",
+                                            external_thread_id=str(
+                                                message.get("message_thread_id") or ""
+                                            ),
+                                            display_name=" ".join(
+                                                str(sender.get(key) or "")
+                                                for key in ("first_name", "last_name")
+                                            ).strip(),
+                                            timestamp=time.time(),
+                                            raw=callback,
+                                            event_kind="action",
+                                            action_token=data.removeprefix("act:"),
+                                        ))
+                                    continue
+                                message = (
+                                    update.get("message")
+                                    or update.get("edited_message")
+                                    or {}
+                                )
+                                sender = message.get("from") or {}
+                                chat = message.get("chat") or {}
+                                text = _telegram_inbound_text(message)
+                                attachments = self._message_attachments(client, message)
+                                if not text and not attachments:
+                                    continue
                                 self._emit(ChannelEvent(
                                     channel_id=self.config.id,
                                     provider="telegram",
                                     external_user_id=str(sender.get("id") or ""),
                                     external_chat_id=str(chat.get("id") or ""),
-                                    message_id=(
-                                        f"cb:{callback_id}"
-                                        if callback_id
-                                        else uuid.uuid4().hex
-                                    ),
-                                    text="",
-                                    external_thread_id=str(
-                                        message.get("message_thread_id") or ""
-                                    ),
+                                    message_id=str(message.get("message_id") or ""),
+                                    text=text,
+                                    external_thread_id=str(message.get("message_thread_id") or ""),
+                                    attachments=tuple(attachments),
                                     display_name=" ".join(
                                         str(sender.get(key) or "")
                                         for key in ("first_name", "last_name")
                                     ).strip(),
-                                    timestamp=time.time(),
-                                    raw=callback,
-                                    event_kind="action",
-                                    action_token=data.removeprefix("act:"),
+                                    timestamp=float(message.get("date") or time.time()),
+                                    raw=message,
                                 ))
-                            continue
-                        message = (
-                            update.get("message")
-                            or update.get("edited_message")
-                            or {}
-                        )
-                        sender = message.get("from") or {}
-                        chat = message.get("chat") or {}
-                        text = _telegram_inbound_text(message)
-                        attachments = self._message_attachments(client, message)
-                        if not text and not attachments:
-                            continue
-                        self._emit(ChannelEvent(
-                            channel_id=self.config.id,
-                            provider="telegram",
-                            external_user_id=str(sender.get("id") or ""),
-                            external_chat_id=str(chat.get("id") or ""),
-                            message_id=str(message.get("message_id") or ""),
-                            text=text,
-                            external_thread_id=str(message.get("message_thread_id") or ""),
-                            attachments=tuple(attachments),
-                            display_name=" ".join(
-                                str(sender.get(key) or "")
-                                for key in ("first_name", "last_name")
-                            ).strip(),
-                            timestamp=float(message.get("date") or time.time()),
-                            raw=message,
-                        ))
-                    self._last_error = ""
-                except Exception as exc:
-                    self._last_error = f"{type(exc).__name__}: {exc}"
-                    self._stop.wait(3)
+                            except Exception:
+                                log.warning("Telegram update handling failed", exc_info=True)
+                            finally:
+                                try:
+                                    self._offset = max(self._offset, int(update.get("update_id") or 0) + 1)
+                                except (TypeError, ValueError):
+                                    pass
+                    except Exception as exc:
+                        self._connected = False
+                        if self._stop.is_set():
+                            break
+                        self._last_error = f"{type(exc).__name__}: {exc}"
+                        self._stop.wait(3)
+            finally:
+                self._poll_client = None
         self._connected = False
 
     def _message_attachments(
@@ -746,7 +806,7 @@ class TelegramAdapter(ChannelAdapter):
                     raise ChannelMediaError("Telegram getFile did not return a downloadable file path")
                 attachment = self._download_with_deadline(
                     client,
-                    f"{self._base.replace('/bot', '/file/bot')}/{file_path}",
+                    f"{self._file_base}/{file_path}",
                     mime=mime,
                     name=name,
                     deadline=deadline,
@@ -763,9 +823,12 @@ class TelegramAdapter(ChannelAdapter):
                 attachments.append(_attachment_error(name, reason))
                 log.debug("Telegram attachment download failed", exc_info=True)
         if len(attachments) > MAX_ATTACHMENTS:
-            return [pack_forwarded_media(
-                attachments, provider="telegram", message_id=str(message.get("message_id") or ""),
-            )]
+            try:
+                return [pack_forwarded_media(
+                    attachments, provider="telegram", message_id=str(message.get("message_id") or ""),
+                )]
+            except ChannelMediaError as exc:
+                return [_attachment_error("telegram-media", f"archive unavailable: {exc}")]
         return attachments
 
     @staticmethod
@@ -883,18 +946,26 @@ class TelegramAdapter(ChannelAdapter):
                 error = response.text
             if response.status_code == 400:
                 # Telegram rejects the whole message when one entity is malformed.
-                # Resend as marker-free text, and with /act tokens so the user can
-                # still act on a card whose keyboard was refused.
-                fallback = render_markdown(
-                    card_text(reply.text, reply.blocks, include_tokens=True),
-                    PLAIN,
-                )
+                # Retry only the failing chunk as plain text (preserving thread),
+                # except when chunk 0 carried a rejected reply_markup keyboard,
+                # where resending full card text keeps /act tokens actionable.
+                resend_all = index == 0 and bool(rendered.get("reply_markup"))
+                if resend_all or (index == 0 and len(chunks) == 1):
+                    fallback = render_markdown(
+                        card_text(reply.text, reply.blocks, include_tokens=True),
+                        PLAIN,
+                    )
+                else:
+                    fallback = html.unescape(re.sub(r"<[^>]+>", "", text))
                 fallback_ok = True
                 for fallback_start in range(0, len(fallback) or 1, 4000):
-                    retry = self._post_message({
+                    fallback_payload: dict[str, Any] = {
                         "chat_id": reply.external_chat_id,
                         "text": fallback[fallback_start:fallback_start + 4000],
-                    })
+                    }
+                    if reply.external_thread_id.isdigit():
+                        fallback_payload["message_thread_id"] = int(reply.external_thread_id)
+                    retry = self._post_message(fallback_payload)
                     if retry.is_success:
                         continue
                     fallback_ok = False
@@ -904,7 +975,9 @@ class TelegramAdapter(ChannelAdapter):
                         error = retry.text
                     break
                 if fallback_ok:
-                    break
+                    if resend_all:
+                        break
+                    continue
             raise delivery_error(
                 "Telegram send failed",
                 str(error or response.status_code),
@@ -948,9 +1021,14 @@ class TelegramAdapter(ChannelAdapter):
 
     def stop(self) -> None:
         self._stop.set()
+        client = self._poll_client
+        if client is not None:
+            with contextlib.suppress(Exception):
+                client.close()
         if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=3)
+            self._thread.join(timeout=1.5)
         self._thread = None
+        self._connected = False
 
 
 class DiscordAdapter(ChannelAdapter):
@@ -960,6 +1038,9 @@ class DiscordAdapter(ChannelAdapter):
     def __init__(self, config: ChannelConfig, credentials: dict[str, str]) -> None:
         super().__init__(config, credentials)
         self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._run_task: asyncio.Task[Any] | None = None
+        self._ws: Any = None
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bot {self.credentials.get('bot_token', '')}"}
@@ -991,16 +1072,35 @@ class DiscordAdapter(ChannelAdapter):
         self._thread.start()
 
     async def _run_forever(self) -> None:
-        while not self._stop.is_set():
-            try:
-                await self._gateway_once()
-            except Exception as exc:
-                self._last_error = f"{type(exc).__name__}: {exc}"
-                await asyncio.sleep(3)
-        self._connected = False
+        self._loop = asyncio.get_running_loop()
+        self._run_task = asyncio.current_task()
+        try:
+            while not self._stop.is_set():
+                try:
+                    await self._gateway_once()
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    self._connected = False
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+                    if not self._stop.is_set():
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await asyncio.sleep(3)
+        finally:
+            self._ws = None
+            self._run_task = None
+            self._loop = None
+            self._connected = False
 
     async def _gateway_once(self) -> None:
-        async with websockets.connect(self.GATEWAY_URL, open_timeout=20) as socket:
+        from argusai.core.infra.tls import create_tls_context
+
+        async with websockets.connect(
+            self.GATEWAY_URL,
+            open_timeout=20,
+            ssl=create_tls_context(),
+        ) as socket:
+            self._ws = socket
             hello = json.loads(await socket.recv())
             interval = float(hello["d"]["heartbeat_interval"]) / 1000
             token = self.credentials.get("bot_token", "")
@@ -1087,6 +1187,8 @@ class DiscordAdapter(ChannelAdapter):
                     ))
             finally:
                 heartbeat_task.cancel()
+                self._ws = None
+                self._connected = False
 
     @staticmethod
     def _message_parts(message: dict[str, Any]) -> tuple[list[tuple[dict[str, Any], str]], list[str]]:
@@ -1244,13 +1346,48 @@ class DiscordAdapter(ChannelAdapter):
                 f"{self.API_BASE}/channels/{reply.external_chat_id}/messages",
                 **request,
             )
+            if (
+                response.status_code == 400
+                and payload.get("message_reference") is not None
+                and any(
+                    marker in (response.text or "").lower()
+                    for marker in ("message_reference", "unknown message", "50035", "10008")
+                )
+            ):
+                payload.pop("message_reference", None)
+                if "data" in request:
+                    request["data"] = {
+                        "payload_json": json.dumps(payload, ensure_ascii=False)
+                    }
+                else:
+                    request["json"] = payload
+                response = httpx.post(
+                    f"{self.API_BASE}/channels/{reply.external_chat_id}/messages",
+                    **request,
+                )
+            if response.status_code == 413:
+                raise ChannelDeliveryError(
+                    "Discord send failed: HTTP 413 attachment exceeds server upload limit",
+                    permanent=True,
+                )
             check_api_response(response, "Discord send failed")
 
     def stop(self) -> None:
         self._stop.set()
+        loop = self._loop
+        ws = self._ws
+        task = self._run_task
+        if loop is not None and not loop.is_closed():
+            if ws is not None:
+                with contextlib.suppress(RuntimeError):
+                    asyncio.run_coroutine_threadsafe(ws.close(), loop)
+            if task is not None:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(task.cancel)
         if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=4)
+            self._thread.join(timeout=1.5)
         self._thread = None
+        self._connected = False
 
 
 class SlackAdapter(ChannelAdapter):
@@ -1259,6 +1396,9 @@ class SlackAdapter(ChannelAdapter):
     def __init__(self, config: ChannelConfig, credentials: dict[str, str]) -> None:
         super().__init__(config, credentials)
         self._thread: threading.Thread | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._run_task: asyncio.Task[Any] | None = None
+        self._ws: Any = None
 
     def _bot_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.credentials.get('bot_token', '')}"}
@@ -1293,88 +1433,128 @@ class SlackAdapter(ChannelAdapter):
         )
         self._thread.start()
 
-    async def _run_forever(self) -> None:
-        while not self._stop.is_set():
+    async def _dispatch_message_event(
+        self,
+        event: dict[str, Any],
+        semaphore: asyncio.Semaphore,
+    ) -> None:
+        async with semaphore:
             try:
-                response = httpx.post(
-                    f"{self.API_BASE}/apps.connections.open",
-                    headers={"Authorization": f"Bearer {self.credentials.get('app_token', '')}"},
-                    timeout=15,
-                )
-                payload = response.json()
-                if not payload.get("ok"):
-                    raise RuntimeError(str(payload.get("error") or "Socket Mode connection failed"))
-                async with websockets.connect(str(payload["url"]), open_timeout=20) as socket:
-                    self._connected = True
-                    self._last_error = ""
-                    async for raw in socket:
-                        envelope = json.loads(raw)
-                        envelope_id = str(envelope.get("envelope_id") or "")
-                        if envelope_id:
-                            await socket.send(json.dumps({"envelope_id": envelope_id}))
-                        socket_payload = envelope.get("payload") or {}
-                        if socket_payload.get("type") == "interactive":
-                            interaction = socket_payload.get("payload") or {}
-                            actions = list(interaction.get("actions") or [])
-                            action = actions[0] if actions else {}
-                            token = str(action.get("value") or "")
-                            user = interaction.get("user") or {}
-                            channel = interaction.get("channel") or {}
-                            container = interaction.get("container") or {}
-                            message = interaction.get("message") or {}
-                            if token:
-                                self._emit(ChannelEvent(
-                                    channel_id=self.config.id,
-                                    provider="slack",
-                                    external_user_id=str(user.get("id") or ""),
-                                    external_chat_id=str(channel.get("id") or ""),
-                                    # Prefix Socket Mode envelope ids so send() never
-                                    # passes a UUID as Slack thread_ts outside a thread.
-                                    message_id=(
-                                        f"cb:{envelope_id}"
-                                        if envelope_id
-                                        else str(container.get("message_ts") or uuid.uuid4().hex)
-                                    ),
-                                    text="",
-                                    external_thread_id=str(
-                                        container.get("thread_ts")
-                                        or message.get("thread_ts")
-                                        or ""
-                                    ),
-                                    display_name=str(user.get("username") or user.get("name") or ""),
-                                    timestamp=time.time(),
-                                    raw=interaction,
-                                    event_kind="action",
-                                    action_token=token,
-                                    action_value=str(action.get("selected_option") or ""),
-                                ))
-                            continue
-                        event = socket_payload.get("event") or {}
-                        if event.get("type") not in {"message", "app_mention"} or event.get("bot_id"):
-                            continue
-                        if event.get("hidden") or str(event.get("subtype") or "") in _SLACK_SKIP_SUBTYPES:
-                            continue
-                        text, records = self._message_content(event)
-                        attachments = await self._message_attachments(event)
-                        attachments = records + attachments
-                        if not text and not attachments:
-                            continue
-                        self._emit(ChannelEvent(
-                            channel_id=self.config.id,
-                            provider="slack",
-                            external_user_id=str(event.get("user") or ""),
-                            external_chat_id=str(event.get("channel") or ""),
-                            message_id=str(event.get("ts") or uuid.uuid4().hex),
-                            text=text,
-                            external_thread_id=str(event.get("thread_ts") or ""),
-                            attachments=tuple(attachments),
-                            timestamp=time.time(),
-                            raw=event,
-                        ))
-            except Exception as exc:
-                self._last_error = f"{type(exc).__name__}: {exc}"
-                await asyncio.sleep(3)
-        self._connected = False
+                text, records = self._message_content(event)
+                attachments = await self._message_attachments(event)
+                attachments = records + attachments
+                if not text and not attachments:
+                    return
+                self._emit(ChannelEvent(
+                    channel_id=self.config.id,
+                    provider="slack",
+                    external_user_id=str(event.get("user") or ""),
+                    external_chat_id=str(event.get("channel") or ""),
+                    message_id=str(event.get("ts") or uuid.uuid4().hex),
+                    text=text,
+                    external_thread_id=str(event.get("thread_ts") or ""),
+                    attachments=tuple(attachments),
+                    timestamp=time.time(),
+                    raw=event,
+                ))
+            except Exception:
+                log.warning("Slack message processing failed", exc_info=True)
+
+    async def _run_forever(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._run_task = asyncio.current_task()
+        semaphore = asyncio.Semaphore(4)
+        pending_tasks: set[asyncio.Task[Any]] = set()
+        try:
+            while not self._stop.is_set():
+                try:
+                    response = await asyncio.to_thread(
+                        httpx.post,
+                        f"{self.API_BASE}/apps.connections.open",
+                        headers={"Authorization": f"Bearer {self.credentials.get('app_token', '')}"},
+                        timeout=15,
+                    )
+                    payload = response.json()
+                    if not payload.get("ok"):
+                        raise RuntimeError(str(payload.get("error") or "Socket Mode connection failed"))
+                    from argusai.core.infra.tls import create_tls_context
+
+                    async with websockets.connect(
+                        str(payload["url"]),
+                        open_timeout=20,
+                        ssl=create_tls_context(),
+                    ) as socket:
+                        self._ws = socket
+                        self._connected = True
+                        self._last_error = ""
+                        async for raw in socket:
+                            envelope = json.loads(raw)
+                            envelope_id = str(envelope.get("envelope_id") or "")
+                            if envelope_id:
+                                await socket.send(json.dumps({"envelope_id": envelope_id}))
+                            socket_payload = envelope.get("payload") or {}
+                            if socket_payload.get("type") == "interactive":
+                                interaction = socket_payload.get("payload") or {}
+                                actions = list(interaction.get("actions") or [])
+                                action = actions[0] if actions else {}
+                                token = str(action.get("value") or "")
+                                user = interaction.get("user") or {}
+                                channel = interaction.get("channel") or {}
+                                container = interaction.get("container") or {}
+                                message = interaction.get("message") or {}
+                                if token:
+                                    self._emit(ChannelEvent(
+                                        channel_id=self.config.id,
+                                        provider="slack",
+                                        external_user_id=str(user.get("id") or ""),
+                                        external_chat_id=str(channel.get("id") or ""),
+                                        # Prefix Socket Mode envelope ids so send() never
+                                        # passes a UUID as Slack thread_ts outside a thread.
+                                        message_id=(
+                                            f"cb:{envelope_id}"
+                                            if envelope_id
+                                            else str(container.get("message_ts") or uuid.uuid4().hex)
+                                        ),
+                                        text="",
+                                        external_thread_id=str(
+                                            container.get("thread_ts")
+                                            or message.get("thread_ts")
+                                            or ""
+                                        ),
+                                        display_name=str(user.get("username") or user.get("name") or ""),
+                                        timestamp=time.time(),
+                                        raw=interaction,
+                                        event_kind="action",
+                                        action_token=token,
+                                        action_value=str(action.get("selected_option") or ""),
+                                    ))
+                                continue
+                            event = socket_payload.get("event") or {}
+                            if event.get("type") not in {"message", "app_mention"} or event.get("bot_id"):
+                                continue
+                            if event.get("hidden") or str(event.get("subtype") or "") in _SLACK_SKIP_SUBTYPES:
+                                continue
+                            task = asyncio.create_task(self._dispatch_message_event(event, semaphore))
+                            pending_tasks.add(task)
+                            task.add_done_callback(pending_tasks.discard)
+                except asyncio.CancelledError:
+                    break
+                except Exception as exc:
+                    self._connected = False
+                    self._last_error = f"{type(exc).__name__}: {exc}"
+                    if not self._stop.is_set():
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await asyncio.sleep(3)
+                finally:
+                    self._ws = None
+                    self._connected = False
+        finally:
+            for task in list(pending_tasks):
+                task.cancel()
+            self._ws = None
+            self._run_task = None
+            self._loop = None
+            self._connected = False
 
     @staticmethod
     def _message_parts(event: dict[str, Any]) -> tuple[list[tuple[dict[str, Any], str]], list[str]]:
@@ -1495,18 +1675,25 @@ class SlackAdapter(ChannelAdapter):
             else ""
         )
         if reply.text or reply.blocks:
-            response = httpx.post(
-                f"{self.API_BASE}/chat.postMessage",
-                headers=self._bot_headers(),
-                json={
-                    "channel": reply.external_chat_id,
-                    "text": rendered.get("text") or reply.text,
-                    "blocks": rendered.get("blocks") or [],
-                    "thread_ts": thread_ts or None,
-                },
-                timeout=20,
-            )
-            check_api_response(response, "Slack send failed")
+            blocks_chunks = list(rendered.get("blocks_chunks") or [rendered.get("blocks") or []])
+            total_pages = len(blocks_chunks)
+            for page_index, page_blocks in enumerate(blocks_chunks):
+                response = httpx.post(
+                    f"{self.API_BASE}/chat.postMessage",
+                    headers=self._bot_headers(),
+                    json={
+                        "channel": reply.external_chat_id,
+                        "text": (
+                            (rendered.get("text") or reply.text)
+                            if page_index == 0
+                            else f"({page_index + 1}/{total_pages})"
+                        ),
+                        "blocks": page_blocks,
+                        "thread_ts": thread_ts or None,
+                    },
+                    timeout=20,
+                )
+                check_api_response(response, "Slack send failed")
         uploaded: list[dict[str, str]] = []
         captions: list[str] = []
         for attachment, data in prepared:
@@ -1553,9 +1740,20 @@ class SlackAdapter(ChannelAdapter):
 
     def stop(self) -> None:
         self._stop.set()
+        loop = self._loop
+        ws = self._ws
+        task = self._run_task
+        if loop is not None and not loop.is_closed():
+            if ws is not None:
+                with contextlib.suppress(RuntimeError):
+                    asyncio.run_coroutine_threadsafe(ws.close(), loop)
+            if task is not None:
+                with contextlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(task.cancel)
         if self._thread is not None and self._thread.is_alive():
-            self._thread.join(timeout=4)
+            self._thread.join(timeout=1.5)
         self._thread = None
+        self._connected = False
 
 
 class StreamSDKAdapter(ChannelAdapter):
@@ -1569,8 +1767,12 @@ class StreamSDKAdapter(ChannelAdapter):
         self._thread: threading.Thread | None = None
         self._process: subprocess.Popen[bytes] | None = None
         self._process_lock = threading.RLock()
+        self._state_lock = threading.Lock()
         self._reply_urls: dict[str, str] = {}
+        self._reply_url_times: dict[str, float] = {}
         self._dingtalk_robot_codes: dict[str, str] = {}
+        self._dingtalk_robot_code_times: dict[str, float] = {}
+        self._event_executor: ThreadPoolExecutor | None = None
         self._feishu_token = ""
         self._feishu_token_expires_at = 0.0
         self._dingtalk_token = ""
@@ -1687,10 +1889,23 @@ class StreamSDKAdapter(ChannelAdapter):
                 )
                 stderr_thread.start()
                 assert process.stdout is not None
-                for raw in iter(process.stdout.readline, b""):
-                    self._handle_sidecar_line(raw.rstrip(b"\r\n"))
-                    if self._stop.is_set():
-                        break
+                executor = ThreadPoolExecutor(
+                    max_workers=4,
+                    thread_name_prefix=f"argusai-{self.config.provider}-event",
+                )
+                self._event_executor = executor
+                try:
+                    for raw in iter(process.stdout.readline, b""):
+                        line = raw.rstrip(b"\r\n")
+                        if line.startswith(self._EVENT_PREFIX):
+                            executor.submit(self._handle_sidecar_line, line)
+                        else:
+                            self._handle_sidecar_line(line)
+                        if self._stop.is_set():
+                            break
+                finally:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                    self._event_executor = None
                 reap_timeout = 0.2 if self._stop.is_set() else 3
                 return_code = process.wait(timeout=reap_timeout)
                 stderr_thread.join(timeout=0.2 if self._stop.is_set() else 1)
@@ -1776,15 +1991,20 @@ class StreamSDKAdapter(ChannelAdapter):
                     if incomplete and forward_attachments:
                         event_text += "\n【部分转发内容未能展开；附件中注明了读取缺失，不能视为完整记录。】"
                     if attachments:
-                        media_archive = pack_forwarded_media(
-                            attachments, provider="feishu",
-                            message_id=str(payload.get("message_id") or ""),
-                        )
-                        event_text += (
-                            f"\n【转发媒体文件已打包为 {media_archive['name']}，内含 manifest.json；"
-                            "可在会话沙盒按需解压，读取图片或文件。】"
-                        )
-                        attachments = [media_archive]
+                        try:
+                            media_archive = pack_forwarded_media(
+                                attachments, provider="feishu",
+                                message_id=str(payload.get("message_id") or ""),
+                            )
+                        except ChannelMediaError as exc:
+                            media_warnings.append(f"转发媒体打包失败：{exc}")
+                            attachments = [_attachment_error("feishu-media", f"archive unavailable: {exc}")]
+                        else:
+                            event_text += (
+                                f"\n【转发媒体文件已打包为 {media_archive['name']}，内含 manifest.json；"
+                                "可在会话沙盒按需解压，读取图片或文件。】"
+                            )
+                            attachments = [media_archive]
                     attachments = forward_attachments + attachments
                 else:
                     attachments = self._feishu_attachments(payload, raw_event, warnings=media_warnings)
@@ -1796,25 +2016,40 @@ class StreamSDKAdapter(ChannelAdapter):
                 attachments = []
                 event_text = str(payload.get("text") or "")
             if len(attachments) > MAX_ATTACHMENTS:
-                media_archive = pack_forwarded_media(
-                    attachments, provider=self.config.provider,
-                    message_id=str(payload.get("message_id") or ""),
-                )
-                event_text += (
-                    f"\n【本条消息的 {len(attachments)} 个媒体文件已打包为 {media_archive['name']}，"
-                    "内含 manifest.json；可在会话沙盒按需解压读取。】"
-                )
-                attachments = [media_archive]
+                try:
+                    media_archive = pack_forwarded_media(
+                        attachments, provider=self.config.provider,
+                        message_id=str(payload.get("message_id") or ""),
+                    )
+                except ChannelMediaError as exc:
+                    media_warnings.append(f"媒体文件打包失败：{exc}")
+                    attachments = [_attachment_error(
+                        f"{self.config.provider}-media", f"archive unavailable: {exc}",
+                    )]
+                else:
+                    event_text += (
+                        f"\n【本条消息的 {len(attachments)} 个媒体文件已打包为 {media_archive['name']}，"
+                        "内含 manifest.json；可在会话沙盒按需解压读取。】"
+                    )
+                    attachments = [media_archive]
             if media_warnings:
                 event_text += "\n" + "\n".join(f"【{warning}】" for warning in dict.fromkeys(media_warnings))
             if self.config.provider == "dingtalk":
                 callback_url = str(raw_event.get("sessionWebhook") or "")
                 chat_id = str(payload.get("external_chat_id") or "")
-                if callback_url and chat_id:
-                    self._reply_urls[chat_id] = callback_url
                 robot_code = str(raw_event.get("robotCode") or "")
-                if robot_code and chat_id:
-                    self._dingtalk_robot_codes[chat_id] = robot_code
+                with self._state_lock:
+                    if callback_url and chat_id:
+                        _put_bounded_ttl(
+                            self._reply_urls, self._reply_url_times, chat_id, callback_url,
+                        )
+                    if robot_code and chat_id:
+                        _put_bounded_ttl(
+                            self._dingtalk_robot_codes,
+                            self._dingtalk_robot_code_times,
+                            chat_id,
+                            robot_code,
+                        )
             event = ChannelEvent(
                 channel_id=self.config.id,
                 provider=self.config.provider,
@@ -2266,30 +2501,64 @@ class StreamSDKAdapter(ChannelAdapter):
                     warnings.append(f"钉钉附件 {name} 下载失败")
         return attachments
 
+    def _feishu_send_message(
+        self,
+        *,
+        token: str,
+        reply: ChannelReply,
+        msg_type: str,
+        content_json: str,
+        action: str,
+    ) -> None:
+        headers = {"Authorization": f"Bearer {token}"}
+        source = str(reply.reply_to_message_id or "").strip()
+        if reply.external_thread_id and source and not source.startswith("card-"):
+            response = httpx.post(
+                f"https://open.feishu.cn/open-apis/im/v1/messages/{quote(source, safe='')}/reply",
+                headers=headers,
+                json={
+                    "msg_type": msg_type,
+                    "content": content_json,
+                    "reply_in_thread": True,
+                },
+                timeout=20,
+            )
+        else:
+            response = httpx.post(
+                "https://open.feishu.cn/open-apis/im/v1/messages",
+                params={"receive_id_type": "chat_id"},
+                headers=headers,
+                json={
+                    "receive_id": reply.external_chat_id,
+                    "msg_type": msg_type,
+                    "content": content_json,
+                },
+                timeout=20,
+            )
+        check_api_response(response, action)
+
     def send(self, reply: ChannelReply) -> None:
         prepared = _prepared_attachments(reply)
         if self.config.provider == "feishu":
             rendered = render_channel_reply("feishu", reply)
             token = self._get_feishu_token()
-            content = rendered.get("content") if isinstance(rendered.get("content"), dict) else {}
-            if (reply.text or reply.blocks) and (
-                feishu_card_has_body(content) or prepared
-            ):
-                response = httpx.post(
-                    "https://open.feishu.cn/open-apis/im/v1/messages",
-                    params={"receive_id_type": "chat_id"},
-                    headers={"Authorization": f"Bearer {token}"},
-                    json={
-                        "receive_id": reply.external_chat_id,
-                        "msg_type": rendered.get("msg_type") or "text",
-                        "content": json.dumps(
-                            rendered.get("content") or {"text": reply.text},
-                            ensure_ascii=False,
-                        ),
-                    },
-                    timeout=20,
-                )
-                check_api_response(response, "Feishu send failed")
+            content_chunks = list(
+                rendered.get("content_chunks")
+                or [rendered.get("content") or {"text": reply.text}]
+            )
+            if reply.text or reply.blocks:
+                for card_index, card in enumerate(content_chunks):
+                    if not isinstance(card, dict):
+                        card = {"text": reply.text}
+                    if not (feishu_card_has_body(card) or (card_index == 0 and prepared)):
+                        continue
+                    self._feishu_send_message(
+                        token=token,
+                        reply=reply,
+                        msg_type=rendered.get("msg_type") or "text",
+                        content_json=json.dumps(card, ensure_ascii=False),
+                        action="Feishu send failed",
+                    )
             for attachment, data in prepared:
                 headers = {"Authorization": f"Bearer {token}"}
                 if attachment.kind == "image":
@@ -2354,51 +2623,58 @@ class StreamSDKAdapter(ChannelAdapter):
                 send_content = dict(content)
                 if attachment.caption and message_type == "media":
                     send_content["file_name"] = attachment.caption[:255]
-                response = httpx.post(
-                    "https://open.feishu.cn/open-apis/im/v1/messages",
-                    params={"receive_id_type": "chat_id"},
-                    headers=headers,
-                    json={
-                        "receive_id": reply.external_chat_id,
-                        "msg_type": message_type,
-                        "content": json.dumps(send_content, ensure_ascii=False),
-                    },
-                    timeout=20,
+                self._feishu_send_message(
+                    token=token,
+                    reply=reply,
+                    msg_type=message_type,
+                    content_json=json.dumps(send_content, ensure_ascii=False),
+                    action="Feishu attachment send failed",
                 )
-                check_api_response(response, "Feishu attachment send failed")
                 if attachment.caption and message_type != "media":
-                    caption_response = httpx.post(
-                        "https://open.feishu.cn/open-apis/im/v1/messages",
-                        params={"receive_id_type": "chat_id"},
-                        headers=headers,
-                        json={
-                            "receive_id": reply.external_chat_id,
-                            "msg_type": "text",
-                            "content": json.dumps(
-                                {"text": attachment.caption},
-                                ensure_ascii=False,
-                            ),
-                        },
-                        timeout=20,
+                    self._feishu_send_message(
+                        token=token,
+                        reply=reply,
+                        msg_type="text",
+                        content_json=json.dumps({"text": attachment.caption}, ensure_ascii=False),
+                        action="Feishu caption send failed",
                     )
-                    check_api_response(caption_response, "Feishu caption send failed")
             return
-        callback_url = self._reply_urls.get(reply.external_chat_id) or str(
-            self.config.settings.get("outbound_url") or ""
-        )
+        with self._state_lock:
+            callback_url = self._reply_urls.get(reply.external_chat_id)
+            cached_robot_code = self._dingtalk_robot_codes.get(reply.external_chat_id)
+        callback_url = callback_url or str(self.config.settings.get("outbound_url") or "")
         if not callback_url and not prepared:
             raise RuntimeError("No DingTalk session webhook is available for this conversation")
         if callback_url and (reply.text or reply.blocks):
-            response = httpx.post(
-                callback_url,
-                json=render_channel_reply("dingtalk", reply),
-                timeout=20,
-            )
-            check_api_response(response, "DingTalk send failed")
+            rendered_dt = render_channel_reply("dingtalk", reply)
+            base_card = dict(rendered_dt.get("actionCard") or {})
+            dt_chunks = list(rendered_dt.get("text_chunks") or [str(base_card.get("text") or "")])
+            total_dt = len(dt_chunks)
+            base_title = str(base_card.get("title") or "ArgusAI")
+            for dt_index, dt_text in enumerate(dt_chunks):
+                card_payload = {
+                    **rendered_dt,
+                    "actionCard": {
+                        **base_card,
+                        "title": (
+                            f"{base_title[:52]} ({dt_index + 1}/{total_dt})"
+                            if total_dt > 1
+                            else base_title
+                        ),
+                        "text": dt_text,
+                    },
+                }
+                card_payload.pop("text_chunks", None)
+                response = httpx.post(
+                    callback_url,
+                    json=card_payload,
+                    timeout=20,
+                )
+                check_api_response(response, "DingTalk send failed")
         if prepared:
             token = self._get_dingtalk_token()
             robot_code = (
-                self._dingtalk_robot_codes.get(reply.external_chat_id)
+                cached_robot_code
                 or str(self.config.settings.get("robot_code") or "")
                 or str(self.credentials.get("client_id") or "")
             )
@@ -2496,10 +2772,20 @@ class StreamSDKAdapter(ChannelAdapter):
                             json={"msgtype": "text", "text": {"content": attachment.caption}},
                             timeout=20,
                         )
-                    check_api_response(caption, "DingTalk caption send failed")
+                    caption_result = check_api_response(caption, "DingTalk caption send failed")
+                    if str(caption_result.get("code") or ""):
+                        # v1.0 robot endpoints report failures as a string code.
+                        raise ChannelDeliveryError(
+                            "DingTalk caption send failed: "
+                            f"[{caption_result.get('code')}] {caption_result.get('message') or ''}"
+                        )
 
     def stop(self) -> None:
         self._stop.set()
+        executor = self._event_executor
+        self._event_executor = None
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
         with self._process_lock:
             process = self._process
         if process is not None:
@@ -2521,7 +2807,9 @@ class WebhookPlatformAdapter(ChannelAdapter):
         super().__init__(config, credentials)
         self._server: _WebhookHTTPServer | None = None
         self._thread: threading.Thread | None = None
+        self._state_lock = threading.Lock()
         self._reply_urls: dict[str, str] = {}
+        self._reply_url_times: dict[str, float] = {}
         self._wecom_token = ""
         self._wecom_token_expires_at = 0.0
 
@@ -2529,7 +2817,8 @@ class WebhookPlatformAdapter(ChannelAdapter):
         result = super().status()
         if self._server is not None:
             host, port = self._server.server_address[:2]
-            result["listen"] = f"http://{host}:{port}{self._path()}"
+            formatted_host = f"[{host}]" if ":" in str(host) else str(host)
+            result["listen"] = f"http://{formatted_host}:{port}{self._path()}"
         return result
 
     def test(self) -> dict[str, Any]:
@@ -2638,11 +2927,12 @@ class WebhookPlatformAdapter(ChannelAdapter):
                     self.send_error(413)
                     return
                 body = self.rfile.read(length)
-                if not adapter._verify(body, dict(self.headers), query):
+                lower_headers = {k.lower(): v for k, v in self.headers.items()}
+                if not adapter._verify(body, lower_headers, query):
                     self.send_error(401)
                     return
                 try:
-                    payload = adapter._decode(body, dict(self.headers), query)
+                    payload = adapter._decode(body, lower_headers, query)
                     challenge = payload.get("challenge") if isinstance(payload, dict) else None
                     if challenge:
                         self._json(200, {"challenge": challenge})
@@ -2677,7 +2967,12 @@ class WebhookPlatformAdapter(ChannelAdapter):
 
         host = str(self.config.settings.get("host") or "127.0.0.1")
         port = int(self.config.settings.get("port") or 0)
-        self._server = _WebhookHTTPServer((host, port), Handler)
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+        class _BoundWebhookHTTPServer(_WebhookHTTPServer):
+            address_family = family
+
+        self._server = _BoundWebhookHTTPServer((host, port), Handler)
         self._thread = threading.Thread(
             target=self._server.serve_forever,
             daemon=True,
@@ -2696,7 +2991,8 @@ class WebhookPlatformAdapter(ChannelAdapter):
         if self.config.provider == "webhook":
             if not secret:
                 return False
-            received = headers.get("X-ArgusAI-Signature", "").removeprefix("sha256=")
+            lower_headers = {k.lower(): v for k, v in headers.items()}
+            received = lower_headers.get("x-argusai-signature", "").removeprefix("sha256=")
             expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
             return hmac.compare_digest(received, expected)
         if self.config.provider == "feishu" and secret:
@@ -2729,7 +3025,8 @@ class WebhookPlatformAdapter(ChannelAdapter):
             root = ET.fromstring(body)
             encrypted = str(root.findtext("Encrypt") or "")
             body = self._decrypt_wecom(encrypted)
-        content_type = headers.get("Content-Type", "")
+        lower_headers = {k.lower(): v for k, v in headers.items()}
+        content_type = lower_headers.get("content-type", "")
         if "xml" in content_type or body.lstrip().startswith(b"<"):
             root = ET.fromstring(body)
             return {child.tag: child.text or "" for child in root}
@@ -2894,7 +3191,13 @@ class WebhookPlatformAdapter(ChannelAdapter):
             chat_id = str(payload.get("conversationId") or user_id)
             message_id = str(payload.get("msgId") or uuid.uuid4().hex)
             if payload.get("sessionWebhook"):
-                self._reply_urls[chat_id] = str(payload["sessionWebhook"])
+                with self._state_lock:
+                    _put_bounded_ttl(
+                        self._reply_urls,
+                        self._reply_url_times,
+                        chat_id,
+                        str(payload["sessionWebhook"]),
+                    )
         elif provider == "wecom":
             text = _wecom_inbound_text(payload)
             user_id = str(payload.get("FromUserName") or payload.get("from_user") or "")
@@ -2991,38 +3294,56 @@ class WebhookPlatformAdapter(ChannelAdapter):
                     "Feishu authentication failed",
                     "the tenant access token response carried no token",
                 )
-            response = httpx.post(
-                "https://open.feishu.cn/open-apis/im/v1/messages",
-                params={"receive_id_type": "chat_id"},
-                headers={"Authorization": f"Bearer {token}"},
-                json={
-                    "receive_id": reply.external_chat_id,
-                    "msg_type": rendered.get("msg_type") or "text",
-                    "content": json.dumps(
-                        rendered.get("content") or {"text": reply.text},
-                        ensure_ascii=False,
-                    ),
-                },
-                timeout=20,
+            content_chunks = list(
+                rendered.get("content_chunks")
+                or [rendered.get("content") or {"text": reply.text}]
             )
-            check_api_response(response, "Feishu send failed")
+            for card in content_chunks:
+                response = httpx.post(
+                    "https://open.feishu.cn/open-apis/im/v1/messages",
+                    params={"receive_id_type": "chat_id"},
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={
+                        "receive_id": reply.external_chat_id,
+                        "msg_type": rendered.get("msg_type") or "text",
+                        "content": json.dumps(card, ensure_ascii=False),
+                    },
+                    timeout=20,
+                )
+                check_api_response(response, "Feishu send failed")
             return
         if self.config.provider == "wecom":
             rendered = render_channel_reply("wecom", reply)
             token = self._get_wecom_token()
             if reply.text or reply.blocks:
-                response = httpx.post(
-                    "https://qyapi.weixin.qq.com/cgi-bin/message/send",
-                    params={"access_token": token},
-                    json={
-                        "touser": reply.external_chat_id,
-                        "agentid": int(self.credentials.get("agent_id") or 0),
-                        "safe": 0,
-                        **rendered,
-                    },
-                    timeout=20,
-                )
-                check_api_response(response, "WeCom send failed")
+                if rendered.get("msgtype") == "markdown" and rendered.get("markdown_chunks"):
+                    for md_chunk in rendered["markdown_chunks"]:
+                        response = httpx.post(
+                            "https://qyapi.weixin.qq.com/cgi-bin/message/send",
+                            params={"access_token": token},
+                            json={
+                                "touser": reply.external_chat_id,
+                                "agentid": int(self.credentials.get("agent_id") or 0),
+                                "safe": 0,
+                                "msgtype": "markdown",
+                                "markdown": {"content": md_chunk},
+                            },
+                            timeout=20,
+                        )
+                        check_api_response(response, "WeCom send failed")
+                else:
+                    response = httpx.post(
+                        "https://qyapi.weixin.qq.com/cgi-bin/message/send",
+                        params={"access_token": token},
+                        json={
+                            "touser": reply.external_chat_id,
+                            "agentid": int(self.credentials.get("agent_id") or 0),
+                            "safe": 0,
+                            **rendered,
+                        },
+                        timeout=20,
+                    )
+                    check_api_response(response, "WeCom send failed")
             for attachment, data in prepared:
                 media_type = {
                     "image": "image",
@@ -3083,9 +3404,9 @@ class WebhookPlatformAdapter(ChannelAdapter):
                     )
                     check_api_response(caption_response, "WeCom caption send failed")
             return
-        callback_url = self._reply_urls.get(reply.external_chat_id) or str(
-            self.config.settings.get("outbound_url") or ""
-        )
+        with self._state_lock:
+            callback_url = self._reply_urls.get(reply.external_chat_id)
+        callback_url = callback_url or str(self.config.settings.get("outbound_url") or "")
         if not callback_url:
             raise RuntimeError("outbound_url is not configured for this channel")
         outbound_payload = render_channel_reply(self.config.provider, reply)
@@ -3118,11 +3439,27 @@ class WebhookPlatformAdapter(ChannelAdapter):
                 }
                 for attachment, data in prepared
             ]
-        response = httpx.post(
-            callback_url,
-            json=outbound_payload,
-            timeout=20,
-        )
+        secret = str(self.credentials.get("signing_secret") or "")
+        if secret:
+            body_bytes = json.dumps(
+                outbound_payload,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+            sig = hmac.new(secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+            response = httpx.post(
+                callback_url,
+                json=outbound_payload,
+                headers={"X-ArgusAI-Signature": f"sha256={sig}"},
+                timeout=20,
+            )
+        else:
+            response = httpx.post(
+                callback_url,
+                json=outbound_payload,
+                timeout=20,
+            )
         check_api_response(response, "Webhook delivery failed")
 
     def stop(self) -> None:
@@ -3149,8 +3486,11 @@ _ILINK_ITEM_TYPES = {"image": 2, "voice": 3, "audio": 3, "file": 4, "video": 5}
 _ILINK_MEDIA_TYPES = {"image": 1, "video": 2, "file": 3, "voice": 4, "audio": 4}
 
 
-class ILinkSessionExpired(RuntimeError):
+class ILinkSessionExpired(ChannelDeliveryError):
     """The bot token is dead; only a fresh QR scan can revive it."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, permanent=True)
 
 
 def ilink_uin() -> str:
@@ -3475,12 +3815,15 @@ class WeChatILinkAdapter(ChannelAdapter):
                 failures = 0
                 self._last_error = ""
                 self._connected = True
+                for message in payload.get("msgs") or []:
+                    if isinstance(message, dict):
+                        try:
+                            self._emit_message(client, message)
+                        except Exception:
+                            log.warning("WeChat iLink message handling failed", exc_info=True)
                 cursor = str(payload.get("get_updates_buf") or "")
                 if cursor:
                     self._cursor = cursor
-                for message in payload.get("msgs") or []:
-                    if isinstance(message, dict):
-                        self._emit_message(client, message)
         self._connected = False
 
     def _emit_message(self, client: httpx.Client, message: dict[str, Any]) -> None:
@@ -3657,30 +4000,46 @@ class WeChatILinkAdapter(ChannelAdapter):
         chunks = ilink_split_text(body)
         if prepared and not reply.text and not reply.blocks:
             chunks = []
-        with httpx.Client(timeout=20) as client:
-            for chunk in chunks:
-                self._send_items(
-                    client,
-                    chat,
-                    context_token,
-                    [{"type": 1, "text_item": {"text": chunk}}],
-                )
-            for attachment, data in prepared:
-                if attachment.kind == "text":
-                    for chunk in ilink_split_text(attachment.text):
+        try:
+            with httpx.Client(timeout=20) as client:
+                for chunk in chunks:
+                    self._send_items(
+                        client,
+                        chat,
+                        context_token,
+                        [{"type": 1, "text_item": {"text": chunk}}],
+                    )
+                for attachment, data in prepared:
+                    if attachment.kind == "text":
+                        for chunk in ilink_split_text(attachment.text):
+                            self._send_items(
+                                client,
+                                chat,
+                                context_token,
+                                [{"type": 1, "text_item": {"text": chunk}}],
+                            )
+                    else:
                         self._send_items(
                             client,
                             chat,
                             context_token,
-                            [{"type": 1, "text_item": {"text": chunk}}],
+                            [self._upload_media(client, chat, attachment, data)],
                         )
-                    continue
-                self._send_items(
-                    client,
-                    chat,
-                    context_token,
-                    [self._upload_media(client, chat, attachment, data)],
-                )
+                    if attachment.caption:
+                        for caption_chunk in ilink_split_text(attachment.caption):
+                            self._send_items(
+                                client,
+                                chat,
+                                context_token,
+                                [{"type": 1, "text_item": {"text": caption_chunk}}],
+                            )
+        except ILinkSessionExpired as exc:
+            self._connected = False
+            self._last_error = f"{exc}. Scan the QR code again to reconnect."
+            raise ChannelDeliveryError(
+                f"{exc}. Scan the QR code again to reconnect.",
+                permanent=True,
+            ) from exc
 
     def _send_items(
         self,
@@ -3972,13 +4331,12 @@ class QQAdapter(ChannelAdapter):
 
     def _create_websocket(self, callbacks: Any) -> Any:
         from qqbot_agent_sdk import QQWebSocket
-        import certifi
+        from argusai.core.infra.tls import create_tls_context
 
         # Keep system/operator trust and add the CA bundle shipped with the
         # app. Frozen Python's build-machine OpenSSL paths may not exist on
         # the user's Mac, while httpx still works through its certifi default.
-        context = ssl.create_default_context()
-        context.load_verify_locations(cafile=certifi.where())
+        context = create_tls_context()
         owner = self
 
         class VerifiedSession:
@@ -4153,14 +4511,19 @@ class QQAdapter(ChannelAdapter):
         elif candidates:
             text += "\n【媒体下载连接不可用，图片或文件未留存。】"
         if forwarded_media:
-            archive = pack_forwarded_media(
-                forwarded_media, provider="qq", message_id=str(parsed.message_id or ""),
-            )
-            attachments.append(archive)
-            text += (
-                f"\n【转发媒体文件已打包为 {archive['name']}，内含 manifest.json；"
-                "可在会话沙盒中按需解压读取图片或文件。】"
-            )
+            try:
+                archive = pack_forwarded_media(
+                    forwarded_media, provider="qq", message_id=str(parsed.message_id or ""),
+                )
+            except ChannelMediaError as exc:
+                attachments.append(_attachment_error("qq-media", f"archive unavailable: {exc}"))
+                text += f"\n【转发媒体归档失败：{exc}】"
+            else:
+                attachments.append(archive)
+                text += (
+                    f"\n【转发媒体文件已打包为 {archive['name']}，内含 manifest.json；"
+                    "可在会话沙盒中按需解压读取图片或文件。】"
+                )
         raw_payload = dict(raw or {})
         raw_payload["chat_scope"] = "c2c"
         raw_payload["chat_type"] = "c2c"
@@ -4406,8 +4769,9 @@ class QQAdapter(ChannelAdapter):
             await _post_markdown(msg_id)
             return
         except Exception as exc:
-            if used_cache and self._qq_msg_id_rejected(exc):
-                self._last_user_msg.pop(chat_id, None)
+            if msg_id and self._qq_msg_id_rejected(exc):
+                if used_cache:
+                    self._last_user_msg.pop(chat_id, None)
                 msg_id = ""
                 used_cache = False
                 try:
@@ -4491,8 +4855,18 @@ class QQAdapter(ChannelAdapter):
             raise RuntimeError("QQ channel is not connected")
         if source_message_id in self._stream_failures:
             raise RuntimeError("QQ native stream was already rejected for this message")
+        now_mono = time.monotonic()
+        for old_key, old_state in list(self._stream_states.items()):
+            if (
+                old_key != source_message_id
+                and now_mono - float(old_state.get("touched") or 0.0) > 3600.0
+            ):
+                self._stream_states.pop(old_key, None)
         state = self._stream_states.get(source_message_id)
         if state is None:
+            while len(self._stream_states) >= 256:
+                oldest_key = next(iter(self._stream_states))
+                self._stream_states.pop(oldest_key, None)
             resolved_msg_id, used_cache = self._resolve_qq_reply_msg_id(
                 chat_id,
                 source_message_id,
@@ -4505,9 +4879,12 @@ class QQAdapter(ChannelAdapter):
                 "index": 0,
                 "stream_msg_id": "",
                 "last_text": "",
+                "touched": now_mono,
                 "lock": asyncio.Lock(),
             }
             self._stream_states[source_message_id] = state
+        else:
+            state["touched"] = now_mono
         lock = state["lock"]
         async with lock:
             if text == state.get("last_text") and not final:
@@ -4623,16 +5000,29 @@ class QQAdapter(ChannelAdapter):
                     media_types.get(attachment.kind, MEDIA_TYPE_FILE),
                     file_name=attachment.name or None,
                 )
-                media_msg_id, _ = self._resolve_qq_reply_msg_id(
+                media_msg_id, media_used_cache = self._resolve_qq_reply_msg_id(
                     chat_id,
                     reply.reply_to_message_id,
                 )
-                await api.post_c2c_message(chat_id, MessageToCreate(
-                    msg_type=QQMessageType.RICH_MEDIA,
-                    msg_id=media_msg_id,
-                    msg_seq=api.next_msg_seq(chat_id),
-                    media=MediaInfo(file_info=file_info),
-                ))
+                try:
+                    await api.post_c2c_message(chat_id, MessageToCreate(
+                        msg_type=QQMessageType.RICH_MEDIA,
+                        msg_id=media_msg_id,
+                        msg_seq=api.next_msg_seq(chat_id),
+                        media=MediaInfo(file_info=file_info),
+                    ))
+                except Exception as exc:
+                    if media_msg_id and self._qq_msg_id_rejected(exc):
+                        if media_used_cache:
+                            self._last_user_msg.pop(chat_id, None)
+                        await api.post_c2c_message(chat_id, MessageToCreate(
+                            msg_type=QQMessageType.RICH_MEDIA,
+                            msg_id="",
+                            msg_seq=api.next_msg_seq(chat_id),
+                            media=MediaInfo(file_info=file_info),
+                        ))
+                    else:
+                        raise
             finally:
                 if tmp_path:
                     with contextlib.suppress(OSError):

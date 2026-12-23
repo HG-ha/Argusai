@@ -206,13 +206,13 @@ def nuitka_args(args: argparse.Namespace, *, win32_helper: Path | None = None) -
         "--include-package=argusai", "--include-package=websockets",
         "--include-package=lark_oapi.core", "--include-package=lark_oapi.ws",
         "--include-package=dingtalk_stream", "--include-package=qqbot_agent_sdk",
-        "--include-package=segno", "--include-package-data=certifi",
+        "--include-package=segno", "--include-package=ddgs", "--include-package-data=certifi",
         "--include-data-files=argusai/core/reverse/ghidra_scripts/*.py=argusai/core/reverse/ghidra_scripts/",
         "--no-deployment-flag=excluded-module-usage",
     ]
     for package in ("argusai.vendor.sqlmap", "argusai.vendor.sqlmap.*", "lark_oapi.api", "lark_oapi.api.*"):
         flags.append(f"--nofollow-import-to={package}")
-    data = ["argusai/gui/pet_assets", "argusai/webui/dist", "argusai/report/templates", "argusai/skills"]
+    data = ["argusai/gui/pet_assets", "argusai/webui/dist", "argusai/report/templates", "argusai/skills", "argusai/core/security/wordlists"]
     raw_data: list[str] = []
     flags.append(f"--include-data-dir=build/release-licenses/{args.runtime_arch}=argusai/legal")
     if args.mode != "app":
@@ -266,8 +266,10 @@ def nuitka_args(args: argparse.Namespace, *, win32_helper: Path | None = None) -
         if args.mode == "app":
             flags += ["--macos-create-app-bundle", f"--macos-app-name={args.app_name}",
                       f"--macos-app-version={args.version}", f"--macos-signed-app-name={args.bundle_id}"]
-        if args.sign_identity not in {"", "-", "adhoc"}:
-            flags += [f"--macos-sign-identity={args.sign_identity}", "--macos-sign-notarization"]
+        # Final Developer ID signing, hardened runtime, entitlements, and
+        # timestamping happen once in finish() via sign() with transient retry;
+        # passing --macos-sign-notarization into Nuitka signs every data file
+        # with zero retry and can fail a 2-hour build on a brief timestamp blip.
     if args.mode == "onefile":
         flags += ["--onefile", "--onefile-tempdir-spec={CACHE_DIR}/{COMPANY}/{PRODUCT}/{VERSION}"]
         if args.fast:
@@ -495,7 +497,31 @@ def verify_payload(path: Path, args: argparse.Namespace, *other_roots: Path) -> 
         raise ValueError("Build contains excluded runtimes, frontend sources or bytecode")
 
 
-def sign(path: Path, args: argparse.Namespace) -> None:
+_CODESIGN_TRANSIENT_MARKERS = (
+    "timestamp service is not available",
+    "could not contact timestamp server",
+    "timestamp server",
+    "the request timed out",
+    "errsecnetworkfailure",
+    "nsurlerrordomain",
+)
+
+
+def _is_transient_codesign_error(text: str) -> bool:
+    lowered = (text or "").lower()
+    return (
+        any(marker in lowered for marker in _CODESIGN_TRANSIENT_MARKERS)
+        or _is_transient_notary_error(lowered)
+    )
+
+
+def sign(
+    path: Path,
+    args: argparse.Namespace,
+    *,
+    max_attempts: int = 5,
+    retry_base_seconds: float = 10.0,
+) -> None:
     command = ["codesign", "--force", "--sign", args.sign_identity]
     if path.suffix != ".dmg":
         command += ["--deep", "-i", args.bundle_id]
@@ -503,7 +529,20 @@ def sign(path: Path, args: argparse.Namespace) -> None:
         command += ["--timestamp"]
         if path.suffix != ".dmg":
             command += ["--options", "runtime", "--entitlements", str(ROOT / "scripts/macos/argusai.entitlements")]
-    run([*command, path])
+    sign_cmd = [*command, path]
+    for attempt in range(1, max(1, max_attempts) + 1):
+        proc = run_capture(sign_cmd, timeout=600.0)
+        if proc.returncode == 0:
+            break
+        combined = f"{proc.stdout}\n{proc.stderr}".strip()
+        if attempt >= max_attempts or not _is_transient_codesign_error(combined):
+            raise subprocess.CalledProcessError(proc.returncode, sign_cmd, output=proc.stdout, stderr=proc.stderr)
+        delay = min(60.0, retry_base_seconds * attempt)
+        print(
+            f"codesign hit transient error (attempt {attempt}/{max_attempts}), retrying in {delay:.0f}s:\n{combined}",
+            flush=True,
+        )
+        time.sleep(delay)
     run(["codesign", "--verify", "--deep", "--strict", path])
 
 

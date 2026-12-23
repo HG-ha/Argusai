@@ -73,9 +73,18 @@ def _missing_tool(tool: str = "tshark") -> dict[str, Any]:
     }
 
 
+def _which(command: str) -> str | None:
+    from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+    try:
+        return shutil.which(command, path=effective_runtime_path())
+    except TypeError:
+        return shutil.which(command)
+
+
 def pcap_tool_inventory() -> dict[str, Any]:
     """Report host TShark availability without running or installing it."""
-    path = shutil.which("tshark")
+    path = _which("tshark")
     return {
         "ok": True,
         "offline_only": True,

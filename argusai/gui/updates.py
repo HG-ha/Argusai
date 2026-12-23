@@ -143,11 +143,26 @@ class UpdatesMixin:
                         raise RuntimeError("Update helper exited before the application closed.")
                     result = self.quit_application() if not reasons else {"ok": False}
                     if not result.get("ok"):
+                        # Give the helper a moment to run its cleanup_stage trap before force-kill.
                         helper.terminate()
+                        try:
+                            helper.wait(timeout=3)
+                        except (subprocess.TimeoutExpired, OSError):
+                            try:
+                                helper.kill()
+                            except OSError:
+                                pass
                         manager.installation_aborted()
                         self._update_handoff_error = {"ok": False, "error_code": "busy" if reasons else "install_failed", "error": "Application was kept open; retry installation after finishing active work."}
                 except Exception as exc:
                     helper.terminate()
+                    try:
+                        helper.wait(timeout=3)
+                    except (subprocess.TimeoutExpired, OSError):
+                        try:
+                            helper.kill()
+                        except OSError:
+                            pass
                     manager.installation_aborted(str(exc))
                     self._update_handoff_error = {"ok": False, "error_code": "install_failed", "error": str(exc)}
                     log.exception("Update handoff failed; application left running")

@@ -551,7 +551,12 @@ class NodeScriptRunner:
                     return path
             except Exception as exc:
                 log.debug("managed node unavailable: %s", exc)
-        path = shutil.which("node")
+        from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+        try:
+            path = shutil.which("node", path=effective_runtime_path())
+        except TypeError:
+            path = shutil.which("node")
         if not path:
             raise StepError("找不到 Node.js：请在 设置 → 运行时 安装托管 Node 环境后再用脚本解密")
         return path

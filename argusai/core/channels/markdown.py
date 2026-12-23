@@ -96,6 +96,7 @@ def _html_escape(value: str) -> str:
         value.replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
+        .replace('"', "&quot;")
     )
 
 
@@ -466,13 +467,132 @@ def feishu_markdown_parts(text: str) -> list[dict[str, Any]]:
     return markdown_table_parts(text, FEISHU)
 
 
-def _split_long(value: str, limit: int) -> list[str]:
+_TG_HTML_TAG_RE = re.compile(
+    r"<(?P<close>/)?(?P<name>b|i|s|a|code|pre|blockquote)(?P<attrs>\s[^<>]*)?>"
+)
+
+
+def _unit_len(value: str, utf16: bool) -> int:
+    if not utf16:
+        return len(value)
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in value)
+
+
+def _prefix_index(value: str, max_units: int, utf16: bool) -> int:
+    if max_units <= 0:
+        return 0
+    if not utf16:
+        return min(len(value), max_units)
+    units = 0
+    for idx, ch in enumerate(value):
+        width = 2 if ord(ch) > 0xFFFF else 1
+        if units + width > max_units:
+            return idx or 1
+        units += width
+    return len(value)
+
+
+def _open_html_tags(fragment: str) -> list[tuple[str, str]]:
+    stack: list[tuple[str, str]] = []
+    for match in _TG_HTML_TAG_RE.finditer(fragment):
+        name = match.group("name")
+        if match.group("close"):
+            for idx in range(len(stack) - 1, -1, -1):
+                if stack[idx][0] == name:
+                    del stack[idx:]
+                    break
+        else:
+            attrs = match.group("attrs") or ""
+            stack.append((name, f"<{name}{attrs}>"))
+    return stack
+
+
+def _avoid_html_token_cut(text: str, cut: int) -> int:
+    """Move ``cut`` outside any partial ``<tag>`` or ``&entity;`` token."""
+    if cut <= 0 or cut >= len(text):
+        return cut
+    lt = text.rfind("<", 0, cut)
+    gt = text.rfind(">", 0, cut)
+    if lt > gt:
+        if lt > 0:
+            cut = lt
+        else:
+            close_gt = text.find(">", cut)
+            if close_gt != -1:
+                cut = close_gt + 1
+    amp = text.rfind("&", 0, cut)
+    if amp != -1:
+        semi = text.rfind(";", amp, cut)
+        space = max(text.rfind(" ", amp, cut), text.rfind("\n", amp, cut), text.rfind(">", amp, cut))
+        if semi == -1 and space == -1 and (cut - amp) < 12:
+            if amp > 0:
+                cut = amp
+            else:
+                close_semi = text.find(";", cut)
+                if close_semi != -1 and (close_semi - amp) < 12:
+                    cut = close_semi + 1
+    return cut
+
+
+def _split_long(
+    value: str,
+    limit: int,
+    *,
+    utf16: bool = False,
+    preserve_html_tags: bool | None = None,
+) -> list[str]:
+    safe_limit = max(1, int(limit or 4000))
+    if preserve_html_tags is None:
+        tags = list(_TG_HTML_TAG_RE.finditer(value))
+        preserve_html_tags = bool(tags) and not _open_html_tags(value)
     parts: list[str] = []
     remainder = value
-    while len(remainder) > limit:
-        cut = remainder.rfind("\n", 0, limit)
+    while _unit_len(remainder, utf16) > safe_limit:
+        raw_cut = _prefix_index(remainder, safe_limit, utf16)
+        cut = remainder.rfind("\n", 0, raw_cut)
         if cut <= 0:
-            cut = limit
+            cut = raw_cut
+        if preserve_html_tags:
+            cut = _avoid_html_token_cut(remainder, cut)
+            if cut <= 0:
+                cut = raw_cut or 1
+            head = remainder[:cut]
+            open_stack = _open_html_tags(head)
+            if open_stack:
+                closing = "".join(f"</{name}>" for name, _open in reversed(open_stack))
+                reopen = "".join(open_tag for _name, open_tag in open_stack)
+                budget = safe_limit - _unit_len(closing, utf16)
+                if budget > 0 and _unit_len(head, utf16) > budget:
+                    adjusted = _prefix_index(remainder, budget, utf16)
+                    nl = remainder.rfind("\n", 0, adjusted)
+                    if nl > 0:
+                        adjusted = nl
+                    adjusted = _avoid_html_token_cut(remainder, adjusted)
+                    if adjusted > 0:
+                        cut = adjusted
+                        head = remainder[:cut]
+                        open_stack = _open_html_tags(head)
+                        closing = "".join(f"</{name}>" for name, _open in reversed(open_stack))
+                        reopen = "".join(open_tag for _name, open_tag in open_stack)
+                if head.strip() or not parts:
+                    parts.append(head + closing)
+                remainder = reopen + remainder[cut:].lstrip("\n")
+                # Guard against degenerate limits too small for the tag wrapper.
+                if _unit_len(remainder, utf16) >= _unit_len(value, utf16) and len(parts) > 1024:
+                    parts.append(remainder)
+                    remainder = ""
+                    break
+                if remainder == reopen:
+                    # Only empty reopening tags left; discard them.
+                    remainder = ""
+                    break
+                # Avoid looping forever when remainder starts with a wrapper that
+                # alone fills or exceeds safe_limit.
+                if _unit_len(reopen, utf16) >= safe_limit:
+                    parts.append(remainder)
+                    remainder = ""
+                    break
+                continue
         parts.append(remainder[:cut])
         remainder = remainder[cut:].lstrip("\n")
     if remainder:
@@ -491,9 +611,10 @@ def render_markdown_chunks(
     HTML tag or an unbalanced code fence, which providers reject outright.
     """
     dialect = DIALECTS.get(dialect_name)
+    is_telegram = dialect_name == TELEGRAM_HTML
     size = limit or (dialect.chunk_limit if dialect else 0) or 4000
     if dialect is None or dialect_name == RAW:
-        return _split_long(str(text or ""), size) or [""]
+        return _split_long(str(text or ""), size, utf16=False, preserve_html_tags=False) or [""]
     rendered = [
         chunk for chunk in (
             _render_block(block, dialect) for block in _blocks(text)
@@ -502,10 +623,20 @@ def render_markdown_chunks(
     chunks: list[str] = []
     current = ""
     for piece in rendered:
-        for part in ([piece] if len(piece) <= size else _split_long(piece, size)):
+        piece_parts = (
+            [piece]
+            if _unit_len(piece, is_telegram) <= size
+            else _split_long(
+                piece,
+                size,
+                utf16=is_telegram,
+                preserve_html_tags=is_telegram,
+            )
+        )
+        for part in piece_parts:
             if not current:
                 current = part
-            elif len(current) + 2 + len(part) <= size:
+            elif _unit_len(current, is_telegram) + 2 + _unit_len(part, is_telegram) <= size:
                 current = f"{current}\n\n{part}"
             else:
                 chunks.append(current)

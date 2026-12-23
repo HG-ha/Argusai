@@ -475,6 +475,12 @@ class _ApiBase:
         except Exception:
             pass
         try:
+            from argusai.core.reverse.frida_runtime import get_frida_manager
+
+            get_frida_manager().clear_all()
+        except Exception:
+            pass
+        try:
             from argusai.core.assistant.agent_threads import shutdown_agent_executor
             from argusai.core.assistant.background_jobs import shutdown_background_executor
 

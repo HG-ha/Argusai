@@ -27,15 +27,25 @@ def test_normalize_thinking_effort_aliases() -> None:
 def test_openai_default_matches_previous_high() -> None:
     body: dict = {}
     apply_openai_thinking(body, True, model="gpt-5.4", effort="high")
-    assert body["thinking"] == {"type": "enabled"}
+    assert "thinking" not in body
     assert body["reasoning_effort"] == "high"
+
+    ds_body: dict = {}
+    apply_openai_thinking(ds_body, True, model="deepseek-v4-pro", effort="high")
+    assert ds_body["thinking"] == {"type": "enabled"}
+    assert ds_body["reasoning_effort"] == "high"
 
 
 def test_openai_auto_omits_effort() -> None:
     body: dict = {}
     apply_openai_thinking(body, True, model="gpt-5.4", effort="auto")
-    assert body["thinking"] == {"type": "enabled"}
+    assert "thinking" not in body
     assert "reasoning_effort" not in body
+
+    ds_body: dict = {}
+    apply_openai_thinking(ds_body, True, model="deepseek-v4-pro", effort="auto")
+    assert ds_body["thinking"] == {"type": "enabled"}
+    assert "reasoning_effort" not in ds_body
 
 
 def test_openai_extra_body_wins() -> None:
@@ -47,8 +57,13 @@ def test_openai_extra_body_wins() -> None:
 def test_openai_off_clears_effort() -> None:
     body = {"reasoning_effort": "high"}
     apply_openai_thinking(body, False, model="gpt-5.4", effort="max")
-    assert body["thinking"] == {"type": "disabled"}
+    assert "thinking" not in body
     assert "reasoning_effort" not in body
+
+    ds_body = {"reasoning_effort": "high"}
+    apply_openai_thinking(ds_body, False, model="deepseek-v4-pro", effort="max")
+    assert ds_body["thinking"] == {"type": "disabled"}
+    assert "reasoning_effort" not in ds_body
 
 
 def test_deepseek_and_o_series_remap() -> None:
@@ -123,8 +138,13 @@ def test_thinking_scale_line_marks_current() -> None:
 def test_effort_none_disables_thinking_and_gemini_caps_max() -> None:
     oai: dict = {"reasoning_effort": "high"}
     apply_openai_thinking(oai, True, model="gpt-5.4", effort="none")
-    assert oai["thinking"] == {"type": "disabled"}
+    assert "thinking" not in oai
     assert "reasoning_effort" not in oai
+
+    ds: dict = {"reasoning_effort": "high"}
+    apply_openai_thinking(ds, True, model="deepseek-v4-pro", effort="none")
+    assert ds["thinking"] == {"type": "disabled"}
+    assert "reasoning_effort" not in ds
 
     claude: dict = {}
     apply_anthropic_thinking(claude, True, model="claude-sonnet-4-6", effort="none")
@@ -145,7 +165,7 @@ def test_anthropic_budget_clamped_below_max_tokens() -> None:
 
     small: dict = {"max_tokens": 1000}
     apply_anthropic_thinking(small, True, model="claude-3-7-sonnet", effort="medium", budget_tokens=1024)
-    assert small["thinking"]["budget_tokens"] == 999
+    assert small["thinking"] == {"type": "disabled"}
 
 
 def test_slash_think_aliases_stay_aligned_with_ai_thinking() -> None:

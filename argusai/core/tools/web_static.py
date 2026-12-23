@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .browser_reverse import _resolve_reverse_store, browser_evaluate
 from .common import *
 
 def browser_profile_list(api: Any, **kwargs: Any) -> dict[str, Any]:

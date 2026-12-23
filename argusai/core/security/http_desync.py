@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import ssl
 import time
 from typing import Any
@@ -34,12 +35,15 @@ async def raw_http_send(
     if not raw_request:
         raw_request = f"GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
     started = time.time()
+    writer = None
     try:
         from argusai.core.infra.outbound_proxy import open_proxied_connection
 
         ssl_ctx = None
         if use_tls:
-            ssl_ctx = ssl.create_default_context() if verify else ssl._create_unverified_context()
+            from argusai.core.infra.tls import create_tls_context
+
+            ssl_ctx = create_tls_context() if verify else ssl._create_unverified_context()
         reader, writer = await open_proxied_connection(
             host,
             port,
@@ -65,11 +69,22 @@ async def raw_http_send(
             chunks.append(part)
             total += len(part)
         data = b"".join(chunks)
-        writer.close()
-        await writer.wait_closed()
     except Exception as e:
         return {"ok": False, "url": url, "error": str(e)}
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
     return {"ok": True, "url": url, "elapsed_ms": int((time.time() - started) * 1000), "response_excerpt": data.decode("iso-8859-1", errors="replace")[:24000]}
+
+
+def _parse_http_status_code(excerpt: str) -> int | None:
+    first_line = (excerpt or "").splitlines()[0].strip() if excerpt else ""
+    match = re.match(r"^HTTP/\d(?:\.\d)?\s+(\d{3})(?:\s|$)", first_line)
+    return int(match.group(1)) if match else None
 
 
 def _desync_templates(host: str, path: str) -> dict[str, str]:
@@ -93,8 +108,13 @@ async def http_desync_probe(url: str, *, scope: str | list[str] | None = None) -
     for name, raw in _desync_templates(host, path).items():
         r = await raw_http_send(url, raw, scope=scope, timeout=6)
         r["variant"] = name
+        if r.get("ok"):
+            r["status_code"] = _parse_http_status_code(r.get("response_excerpt", ""))
         results.append(r)
-    suspected = any(r.get("ok") and ("400" not in r.get("response_excerpt", "")[:80]) for r in results)
+    suspected = any(
+        r.get("ok") and r.get("status_code") is not None and r.get("status_code") != 400
+        for r in results
+    )
     return {
         "ok": True,
         "url": url,

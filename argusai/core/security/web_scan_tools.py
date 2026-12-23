@@ -65,9 +65,18 @@ def _validate_extra_args(args: list[str], *, blocked: frozenset[str]) -> dict[st
     return {"ok": not blocked_found, "blocked": blocked_found}
 
 
+def _which(command: str) -> str | None:
+    from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+    try:
+        return shutil.which(command, path=effective_runtime_path())
+    except TypeError:
+        return shutil.which(command)
+
+
 def web_scan_tool_inventory() -> dict[str, Any]:
-    nuclei = shutil.which("nuclei")
-    ffuf = shutil.which("ffuf")
+    nuclei = _which("nuclei")
+    ffuf = _which("ffuf")
     wordlist = _bundled_wordlist()
     return {
         "ok": True,

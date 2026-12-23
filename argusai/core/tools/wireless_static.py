@@ -32,8 +32,6 @@ def wireless_wlan_inventory(
     )
 
 
-wlan_inventory = wireless_wlan_inventory
-
 
 def wireless_parse_netsh_interfaces(api: Any, text: str = "", **kwargs: Any) -> dict[str, Any]:
     """Parse saved ``netsh wlan show interfaces`` text offline."""
@@ -87,5 +85,4 @@ __all__ = [
     "wireless_pcap_plan",
     "wireless_preflight",
     "wireless_wlan_inventory",
-    "wlan_inventory",
 ]

@@ -5,6 +5,7 @@ checks and orderly shutdown; this module only prepares an external installer.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -250,8 +251,9 @@ class UpdateManager:
         self.edition = BUILD_EDITION
         if self.edition == "shell":
             cache_dir = Path(cache_dir) / "shell"
-        self._cache_cleanup_root = Path(cache_dir).absolute()
-        self.cache_dir = Path(cache_dir).resolve()
+        self._cache_dir_is_symlink = Path(cache_dir).absolute().is_symlink()
+        self._cache_cleanup_root = Path(cache_dir).resolve()
+        self.cache_dir = self._cache_cleanup_root
         self.current_version = current_version
         self.packaged = packaged if packaged is not None else bool(getattr(sys, "frozen", False) or "__compiled__" in globals())
         if executable is None and self.packaged:
@@ -297,7 +299,7 @@ class UpdateManager:
         directories remain untouched. No recursive deletion or report-supplied
         path is accepted, and cleanup failures must never block app startup.
         """
-        if not self.packaged or self._cache_cleanup_root != self.cache_dir:
+        if not self.packaged or self._cache_dir_is_symlink or self._cache_cleanup_root != self.cache_dir:
             return
         import stat
 
@@ -350,7 +352,7 @@ class UpdateManager:
                 if entry.name == "verified-update.json":
                     if entry.stat().st_size > MAX_MANIFEST_BYTES:
                         continue
-                    record = validate_manifest(json.loads(entry.read_text(encoding="utf-8")))
+                    record = validate_manifest(json.loads(entry.read_text(encoding="utf-8")), edition=self.edition)
                     candidate_version = record["version"]
                 else:
                     for pattern in patterns:
@@ -375,6 +377,7 @@ class UpdateManager:
             return
         parent = target.parent
         backup_re = re.compile(rf"^{re.escape(target.name)}\.previous-((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-[0-9]+)?$")
+        failed_re = re.compile(rf"^{re.escape(target.name)}\.failed-((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:-[0-9]+)?$")
         try:
             entries = list(parent.iterdir())
         except OSError:
@@ -388,6 +391,10 @@ class UpdateManager:
                     continue
                 match = backup_re.fullmatch(entry.name)
                 if match and _version(match.group(1)) < _version(self.current_version) and entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                    continue
+                failed_match = failed_re.fullmatch(entry.name)
+                if failed_match and _version(failed_match.group(1)) <= _version(self.current_version) and entry.is_dir():
                     shutil.rmtree(entry, ignore_errors=True)
             except (OSError, ValueError):
                 continue
@@ -620,8 +627,12 @@ class UpdateManager:
                 return {"ok": True, "command": command, "cwd": str(self.cache_dir),
                         "helper_path": str(helper), "package_path": str(self._package)}
             except Exception as exc:
-                manual = isinstance(exc, PermissionError) or any(text in str(exc) for text in (
-                    "not writable", "outside the installation", "packaged ArgusAI", "installed ArgusAI.app"))
+                manual = (
+                    isinstance(exc, PermissionError)
+                    or (isinstance(exc, OSError) and exc.errno == errno.EROFS)
+                    or any(text in str(exc) for text in (
+                        "not writable", "outside the installation", "packaged ArgusAI", "installed ArgusAI.app"))
+                )
                 self._set(error=str(exc), install_stage="", error_code="manual_install_required" if manual else "install_prepare_failed",
                           install_mode="manual" if manual else self._state["install_mode"])
                 return {"ok": False, "error": str(exc), "error_code": self._state["error_code"],
@@ -647,7 +658,29 @@ $backup = {_ps_quote(backup)}
 $failed = {_ps_quote(failed)}
 $moved = $false
 try {{
-  $running = @(Get-CimInstance Win32_Process -Filter "Name='ArgusAI.exe'" | Where-Object {{ $_.ExecutablePath -and ([IO.Path]::GetFullPath($_.ExecutablePath) -ieq {_ps_quote(self.executable)}) }})
+  $attempt = 0
+  $running = @()
+  while ($attempt -lt 20) {{
+    $allTarget = @(Get-CimInstance Win32_Process -Filter "Name='ArgusAI.exe'" | Where-Object {{ $_.ExecutablePath -and ([IO.Path]::GetFullPath($_.ExecutablePath) -ieq {_ps_quote(self.executable)}) }})
+    $running = @()
+    foreach ($proc in $allTarget) {{
+      $cmd = ' ' + [string]$proc.CommandLine + ' '
+      if ($cmd -match ' --channel-stream-sidecar | --mcp-tool-proxy ') {{
+        try {{
+          if ($attempt -ge 4) {{
+            Stop-Process -Id $proc.ProcessId -Force -ErrorAction SilentlyContinue
+          }} else {{
+            Stop-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue
+          }}
+        }} catch {{}}
+      }} else {{
+        $running += $proc
+      }}
+    }}
+    if ($allTarget.Count -eq 0) {{ break }}
+    $attempt++
+    Start-Sleep -Milliseconds 250
+  }}
   if ($running.Count -gt 0) {{ throw 'Another ArgusAI instance is using this installation; close it before updating' }}
   $hashAlgorithm = [Security.Cryptography.SHA256]::Create()
   $packageStream = [IO.File]::OpenRead({_ps_quote(self._package)})
@@ -737,9 +770,22 @@ try {{
                                    check=True, capture_output=True, timeout=120)
                     payload = stage / "ArgusAI.app"
                     subprocess.run(["/usr/bin/ditto", str(app), str(payload)], check=True, capture_output=True, timeout=120)
-                finally:
+                except BaseException:
                     if attached:
-                        _run_hdiutil(["detach", str(mount)], timeout=30)
+                        try:
+                            _run_hdiutil(["detach", str(mount)], timeout=30)
+                        except Exception:
+                            try:
+                                _run_hdiutil(["detach", "-force", str(mount)], timeout=30)
+                            except Exception:
+                                pass
+                    raise
+                else:
+                    if attached:
+                        try:
+                            _run_hdiutil(["detach", str(mount)], timeout=30)
+                        except Exception:
+                            _run_hdiutil(["detach", "-force", str(mount)], timeout=30)
             launcher = _macos_launcher(payload) if self.platform_key.startswith("macos-") else payload / "ArgusAI"
             self._set(install_stage="checking")
             # Preflight another onefile binary as a fresh process, not a child
@@ -854,6 +900,8 @@ relaunch_app() {{
   log "launching $target"
   {launch} >/dev/null 2>&1 &
 }}
+trap cleanup_stage EXIT
+trap 'cleanup_stage; exit 1' HUP INT TERM
 log "updater start version={self._manifest['version']} current={self.current_version}"
 count=0
 while {wait_condition}; do
@@ -882,7 +930,7 @@ printf '%s\\n' '{{"ok":true}}' > "$report"
 log "update replacement succeeded"
 # Keep the prior installation for recovery until the new version launches cleanly.
 relaunch_app
-trap - HUP INT TERM
+trap - EXIT HUP INT TERM
 """
             result_prefix = (f'{{"version":"{self._manifest["version"]}",'
                              f'"current_version":"{self.current_version}","ok":')

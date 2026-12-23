@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import platform
 import socket
 import subprocess
@@ -145,7 +146,58 @@ def _parse_posix_netstat_output(out: str) -> list[dict[str, Any]]:
     return rows
 
 
+def _parse_lsof_output(out: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 9 or parts[0] == "COMMAND":
+            continue
+        pid = parts[1] if parts[1].isdigit() else ""
+        proto_idx = -1
+        for idx in range(min(7, len(parts) - 1), len(parts)):
+            if parts[idx] in {"TCP", "UDP"}:
+                proto_idx = idx
+                break
+        if proto_idx < 0 or proto_idx + 1 >= len(parts):
+            continue
+        proto = parts[proto_idx]
+        name = parts[proto_idx + 1]
+        if proto == "TCP":
+            if parts[-1] != "(LISTEN)":
+                continue
+        else:
+            if "->" in name or name == "*:*":
+                continue
+        endpoint = _split_endpoint(name)
+        if endpoint is None:
+            continue
+        host, port = endpoint
+        rows.append({
+            "proto": proto,
+            "address": host,
+            "port": port,
+            "state": "LISTEN",
+            "pid": pid,
+        })
+    return rows
+
+
+def _listening_darwin() -> list[dict[str, Any]]:
+    lsof_bin = "/usr/sbin/lsof" if os.path.isfile("/usr/sbin/lsof") else "lsof"
+    rows: list[dict[str, Any]] = []
+    for args in (
+        [lsof_bin, "-nP", "-iTCP", "-sTCP:LISTEN"],
+        [lsof_bin, "-nP", "-iUDP"],
+    ):
+        ok, out = _run(args, timeout=20)
+        if ok or out:
+            rows.extend(_parse_lsof_output(out))
+    return rows
+
+
 def _listening_posix() -> list[dict[str, Any]]:
+    if platform.system().lower() == "darwin":
+        return _listening_darwin()
     ok, out = _run(["ss", "-tuln"], timeout=20)
     if ok:
         return _parse_ss_output(out)
@@ -213,6 +265,14 @@ def collect_local_attack_surface(*, include_firewall: bool = True) -> dict[str, 
             }
             if not firewall["ok"]:
                 firewall["error"] = "failed to query Windows firewall profiles"
+        elif system.lower() == "darwin":
+            ok, out = _run(
+                ["/usr/libexec/ApplicationFirewall/socketfilterfw", "--getglobalstate"],
+                timeout=15,
+            )
+            firewall = {"ok": ok, "summary": (out or "")[:1500]}
+            if not ok:
+                firewall["error"] = "failed to query macOS Application Firewall"
         else:
             ok, out = _run(["ufw", "status"], timeout=15)
             if not ok:

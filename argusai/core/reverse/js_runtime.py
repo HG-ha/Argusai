@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import contextlib
 import logging
+import queue
 import subprocess
 import threading
 import time
@@ -45,6 +46,8 @@ class HostedJSRuntime:
         self.name = name
         self.sandbox_root = sandbox_root
         self._proc: subprocess.Popen[str] | None = None
+        self._stdout_queue: queue.Queue[str | None] | None = None
+        self._reader_thread: threading.Thread | None = None
         self._lock = threading.RLock()
         self._next_id = 0
         self._started_at = 0.0
@@ -81,6 +84,7 @@ class HostedJSRuntime:
                     **runtime_manager.quiet_subprocess_kwargs(),
                 )
                 self._started_at = time.time()
+                self._start_stdout_reader(self._proc)
                 ping = self.request({"op": "ping"}, timeout_seconds=10)
                 if not ping.get("ok"):
                     self.close()
@@ -88,7 +92,34 @@ class HostedJSRuntime:
                 return {"ok": True, "running": True, "reused": False, **self.status()}
             except Exception as e:
                 self._proc = None
+                self._stdout_queue = None
+                self._reader_thread = None
                 return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    def _start_stdout_reader(self, proc: subprocess.Popen[str]) -> None:
+        out_q: queue.Queue[str | None] = queue.Queue()
+        self._stdout_queue = out_q
+        stdout = proc.stdout
+        if stdout is None:
+            out_q.put(None)
+            self._reader_thread = None
+            return
+
+        def _pump() -> None:
+            try:
+                while True:
+                    line = stdout.readline()
+                    if not line:
+                        break
+                    out_q.put(line)
+            except Exception:
+                pass
+            finally:
+                out_q.put(None)
+
+        t = threading.Thread(target=_pump, name=f"argusai-jsrt-{self.name}", daemon=True)
+        self._reader_thread = t
+        t.start()
 
     def status(self) -> dict[str, Any]:
         proc = self._proc
@@ -107,6 +138,8 @@ class HostedJSRuntime:
         with self._lock:
             proc = self._proc
             self._proc = None
+            self._stdout_queue = None
+            self._reader_thread = None
             if proc is None:
                 return {"ok": True, "closed": False}
             try:
@@ -147,23 +180,32 @@ class HostedJSRuntime:
             except Exception as e:
                 return {"ok": False, "error": f"write to runtime failed: {e}"}
 
-            deadline = time.time() + timeout_seconds
-            while time.time() < deadline:
+            if self._stdout_queue is None:
+                self._start_stdout_reader(self._proc)
+            stdout_q = self._stdout_queue
+            assert stdout_q is not None
+            deadline = time.monotonic() + max(0.01, float(timeout_seconds))
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 try:
-                    out = self._proc.stdout.readline()
-                except Exception as e:
-                    return {"ok": False, "error": f"read from runtime failed: {e}"}
-                if not out:
-                    if self._proc.poll() is not None:
-                        return {
-                            "ok": False,
-                            "error": f"runtime exited with code {self._proc.returncode}",
-                            "stderr": self._read_stderr_preview(),
-                            "last_op": self._last_op,
-                            "last_session_summary": self._last_session_summary,
-                        }
-                    time.sleep(0.01)
-                    continue
+                    out = stdout_q.get(timeout=remaining)
+                except queue.Empty:
+                    break
+                if out is None:
+                    proc = self._proc
+                    if proc is not None:
+                        with contextlib.suppress(subprocess.TimeoutExpired):
+                            proc.wait(timeout=0.5)
+                    code = proc.returncode if proc is not None else None
+                    return {
+                        "ok": False,
+                        "error": f"runtime exited with code {code}",
+                        "stderr": self._read_stderr_preview(),
+                        "last_op": self._last_op,
+                        "last_session_summary": self._last_session_summary,
+                    }
                 try:
                     res = json.loads(out)
                 except json.JSONDecodeError:

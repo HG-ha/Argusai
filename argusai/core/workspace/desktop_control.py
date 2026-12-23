@@ -303,6 +303,83 @@ def _window_monitor_index(win: dict[str, Any], monitors: list[dict[str, Any]]) -
     return monitor_at_point(cx, cy, monitors)
 
 
+def _configure_win32_handles(ctypes: Any, wintypes: Any) -> None:
+    """Declare Win64-safe argtypes/restype so HANDLE/HWND pointers never truncate."""
+    try:
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        if getattr(kernel32, "_argusai_typed", False):
+            return
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wintypes.BOOL
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
+        user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        user32.GetWindowRect.restype = wintypes.BOOL
+        user32.GetDC.argtypes = [wintypes.HWND]
+        user32.GetDC.restype = wintypes.HDC
+        user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+        user32.ReleaseDC.restype = ctypes.c_int
+        gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+        gdi32.CreateCompatibleDC.restype = wintypes.HDC
+        gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+        gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+        gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+        gdi32.SelectObject.restype = wintypes.HGDIOBJ
+        gdi32.BitBlt.argtypes = [
+            wintypes.HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.HDC,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.DWORD,
+        ]
+        gdi32.BitBlt.restype = wintypes.BOOL
+        gdi32.GetDIBits.argtypes = [
+            wintypes.HDC,
+            wintypes.HBITMAP,
+            wintypes.UINT,
+            wintypes.UINT,
+            wintypes.LPVOID,
+            ctypes.c_void_p,
+            wintypes.UINT,
+        ]
+        gdi32.GetDIBits.restype = ctypes.c_int
+        gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+        gdi32.DeleteObject.restype = wintypes.BOOL
+        gdi32.DeleteDC.argtypes = [wintypes.HDC]
+        gdi32.DeleteDC.restype = wintypes.BOOL
+        kernel32._argusai_typed = True
+    except (AttributeError, TypeError):
+        pass
+
+
 def _win_pid_alive(pid: int) -> bool:
     """True when the process id still refers to a live process."""
     if pid <= 0:
@@ -310,6 +387,7 @@ def _win_pid_alive(pid: int) -> bool:
     ctypes, wintypes, ok = _win_imports()
     if not ok:
         return False
+    _configure_win32_handles(ctypes, wintypes)
     kernel32 = ctypes.windll.kernel32
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
@@ -388,6 +466,7 @@ def focus_window(hwnd: int) -> dict[str, Any]:
     ctypes, wintypes, ok = _win_imports()
     if not ok:
         return {"ok": False, "error": "focus_window is only implemented on Windows"}
+    _configure_win32_handles(ctypes, wintypes)
     user32 = ctypes.windll.user32
     target = int(hwnd or 0)
     if target <= 0 or not user32.IsWindow(target):
@@ -468,6 +547,7 @@ def capture_window_screenshot(
     ctypes, wintypes, ok = _win_imports()
     if not ok:
         return {"ok": False, "error": "window screenshot is only implemented on Windows"}
+    _configure_win32_handles(ctypes, wintypes)
     user32 = ctypes.windll.user32
     target = int(hwnd or 0)
     if target <= 0 or not user32.IsWindow(target):
@@ -555,6 +635,7 @@ def foreground_window() -> dict[str, Any]:
     ctypes, wintypes, ok = _win_imports()
     if not ok:
         return {"ok": False, "error": "foreground window unavailable on this OS"}
+    _configure_win32_handles(ctypes, wintypes)
     user32 = ctypes.windll.user32
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
@@ -672,6 +753,7 @@ def _capture_bbox_win_gdi(bbox: tuple[int, int, int, int]) -> Any:
     ctypes, wintypes, ok = _win_imports()
     if not ok:
         return None
+    _configure_win32_handles(ctypes, wintypes)
 
     from PIL import Image
 
@@ -1068,7 +1150,7 @@ for _i in range(1, 13):
     _WIN_KEY_CODES[f"f{_i}"] = 0x70 + _i - 1
 
 
-_WIN_KEY_ALIASES: dict[str, str] = {
+_COMMON_KEY_ALIASES: dict[str, str] = {
     "return": "enter",
     "ret": "enter",
     "arrowdown": "down",
@@ -1076,10 +1158,18 @@ _WIN_KEY_ALIASES: dict[str, str] = {
     "arrowleft": "left",
     "arrowright": "right",
     "del": "delete",
+}
+
+_WIN_KEY_ALIASES: dict[str, str] = {
+    **_COMMON_KEY_ALIASES,
     "cmd": "win",
     "meta": "win",
     "super": "win",
 }
+
+_DARWIN_KNOWN_MODIFIERS: frozenset[str] = frozenset({
+    "cmd", "command", "meta", "super", "ctrl", "control", "alt", "option", "opt", "shift",
+})
 
 
 def _win_key_code(name: str) -> int | None:
@@ -1088,7 +1178,7 @@ def _win_key_code(name: str) -> int | None:
     return _WIN_KEY_CODES.get(token)
 
 
-def normalize_hotkey_keys(keys: Any) -> list[str]:
+def normalize_hotkey_keys(keys: Any, *, target_platform: str | None = None) -> list[str]:
     """Normalize model-provided hotkey args into a chord list.
 
     LLMs often pass ``keys=\"enter\"`` or ``keys=\"ctrl+a\"``. ``list(\"enter\")``
@@ -1097,10 +1187,19 @@ def normalize_hotkey_keys(keys: Any) -> list[str]:
     """
     if keys is None:
         return []
+    is_darwin = (target_platform if target_platform is not None else sys.platform) == "darwin"
+    aliases = _COMMON_KEY_ALIASES if is_darwin else _WIN_KEY_ALIASES
 
     def _canon(token: str) -> str:
         t = str(token or "").strip().lower().replace(" ", "")
-        return _WIN_KEY_ALIASES.get(t, t)
+        return aliases.get(t, t)
+
+    def _is_known(token: str) -> bool:
+        if _win_key_code(token) is not None:
+            return True
+        if is_darwin and token in _DARWIN_KNOWN_MODIFIERS:
+            return True
+        return False
 
     def _parse_spec(spec: str) -> list[str]:
         s = str(spec or "").strip()
@@ -1113,11 +1212,11 @@ def normalize_hotkey_keys(keys: Any) -> list[str]:
         # Space-separated chord: "ctrl a"
         if " " in s:
             parts = [_canon(p) for p in s.split() if str(p).strip()]
-            if parts and all(_win_key_code(p) is not None for p in parts):
+            if parts and all(_is_known(p) for p in parts):
                 return parts
         token = _canon(s)
         # Named multi-char key (enter/down/escape/…) or single character.
-        if _win_key_code(token) is not None:
+        if _is_known(token):
             return [token]
         # Unknown token — keep as one key so caller gets "unsupported", not char spam.
         return [token]
@@ -1201,7 +1300,7 @@ def type_text(session_id: str, *, text: str) -> dict[str, Any]:
 
 def hotkey(session_id: str, *, keys: Any) -> dict[str, Any]:
     _require_action_session(session_id)
-    clean = normalize_hotkey_keys(keys)
+    clean = normalize_hotkey_keys(keys, target_platform=sys.platform)
     if sys.platform == "darwin":
         from argusai.core.workspace import darwin_input as di
 

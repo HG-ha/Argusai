@@ -29,10 +29,19 @@ def _blocked(tool: str, reason: str, error: str, **extra: Any) -> dict[str, Any]
     }
 
 
+def _which(command: str) -> str | None:
+    from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+    try:
+        return shutil.which(command, path=effective_runtime_path())
+    except TypeError:
+        return shutil.which(command)
+
+
 def iac_tool_inventory() -> dict[str, Any]:
     tools = {}
     for name in ("trivy", "checkov"):
-        path = str(shutil.which(name) or "")
+        path = str(_which(name) or "")
         tools[name] = {"installed": bool(path), "path": path}
     return {
         "ok": True,
@@ -43,7 +52,7 @@ def iac_tool_inventory() -> dict[str, Any]:
 
 
 def _require_tool(tool: str) -> dict[str, Any] | None:
-    if shutil.which(tool):
+    if _which(tool):
         return None
     return _blocked(
         tool,

@@ -211,6 +211,8 @@ def resource_root() -> Path:
         for candidate in (
             exe_dir / "argusai" / "webui",
             exe_dir / "argusai" / "webui" / "dist",
+            exe_dir.parent / "Resources" / "argusai" / "webui",
+            exe_dir.parent / "Resources" / "argusai" / "webui" / "dist",
         ):
             if candidate.exists():
                 return candidate

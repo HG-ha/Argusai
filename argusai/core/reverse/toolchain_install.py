@@ -7,19 +7,21 @@ every subsequent launch.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import time
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -116,9 +118,19 @@ def installable_tools() -> tuple[str, ...]:
     )
 
 
+def _resolve_tools_dir(data_root: str | Path | None = None) -> Path:
+    if not data_root:
+        return PathManager().tools_dir
+    raw = Path(data_root).expanduser()
+    # Legacy callers (settings/native_reverse/tests) pass ``PathManager.tools_dir``
+    # under the ``data_root`` parameter name, while others pass true ``data_root``.
+    if raw.name.lower() == "tools":
+        return raw
+    return PathManager(data_root=raw).tools_dir
+
+
 def managed_reverse_root(data_root: str | Path | None = None) -> Path:
-    root = Path(data_root) if data_root else PathManager().tools_dir
-    return (root / "reverse").resolve()
+    return (_resolve_tools_dir(data_root) / "reverse").resolve()
 
 
 def managed_venv_dir(data_root: str | Path | None = None) -> Path:
@@ -173,16 +185,162 @@ def _platform_os() -> str:
 
 
 def _http_get_json(url: str, *, timeout: int = 30) -> Any:
+    from argusai.core.infra.tls import create_tls_context
+
     req = Request(url, headers={"User-Agent": _USER_AGENT, "Accept": "application/json"})
-    with urlopen(req, timeout=timeout) as resp:
+    with urlopen(req, timeout=timeout, context=create_tls_context()) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
-def _download(url: str, dest: Path, *, timeout: int = 120) -> None:
+_ARCHIVE_MAGIC: dict[str, tuple[bytes, ...]] = {
+    "zip": (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"),
+    "gzip": (b"\x1f\x8b",),
+    "xz": (b"\xfd7zXZ\x00",),
+}
+
+_REJECTED_CONTENT_TYPES = ("text/html", "application/json", "application/xml", "text/xml", "text/plain")
+
+
+def _infer_archive_kind(path: Path) -> str | None:
+    low = path.name.lower()
+    if low.endswith((".zip", ".jar")):
+        return "zip"
+    if low.endswith((".tar.gz", ".tgz")):
+        return "gzip"
+    if low.endswith(".tar.xz"):
+        return "xz"
+    return None
+
+
+def _is_unsafe_member_path(name: str) -> bool:
+    if not name or "\x00" in name:
+        return True
+    if name.startswith(("/", "\\")):
+        return True
+    posix = PurePosixPath(name)
+    win = PureWindowsPath(name)
+    if posix.is_absolute() or win.is_absolute() or win.drive:
+        return True
+    if ".." in posix.parts or ".." in win.parts:
+        return True
+    return False
+
+
+def _safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+    dest_resolved = dest_dir.resolve()
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = zf.infolist()
+        for info in infos:
+            name = info.filename
+            if _is_unsafe_member_path(name):
+                raise RuntimeError(f"unsafe zip member path rejected: {name!r}")
+            unix_mode = info.external_attr >> 16
+            if stat.S_ISLNK(unix_mode):
+                raise RuntimeError(f"zip symlink member rejected: {name!r}")
+            target = (dest_resolved / name).resolve()
+            if not target.is_relative_to(dest_resolved):
+                raise RuntimeError(f"zip member escapes destination: {name!r}")
+        for info in infos:
+            target = (dest_resolved / info.filename).resolve()
+            if not target.is_relative_to(dest_resolved):
+                raise RuntimeError(f"zip member escapes destination: {info.filename!r}")
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info, "r") as src, target.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 256)
+            unix_mode = (info.external_attr >> 16) & 0o777
+            if sys.platform != "win32" and unix_mode:
+                try:
+                    target.chmod(unix_mode)
+                except OSError:
+                    pass
+
+
+def _safe_extract_tar(archive_path: Path, dest_dir: Path, mode: str) -> None:
+    dest_resolved = dest_dir.resolve()
+    dest_resolved.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive_path, mode) as tf:
+        members = tf.getmembers()
+        for member in members:
+            name = member.name
+            if _is_unsafe_member_path(name):
+                raise RuntimeError(f"unsafe tar member path rejected: {name!r}")
+            target = (dest_resolved / name).resolve()
+            if not target.is_relative_to(dest_resolved):
+                raise RuntimeError(f"tar member escapes destination: {name!r}")
+            if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+                raise RuntimeError(f"unsafe tar special member rejected: {name!r}")
+            if member.issym():
+                link = member.linkname or ""
+                if not link or "\x00" in link or link.startswith(("/", "\\")):
+                    raise RuntimeError(f"unsafe tar symlink target rejected: {name!r} -> {link!r}")
+                link_win = PureWindowsPath(link)
+                if link_win.is_absolute() or link_win.drive:
+                    raise RuntimeError(f"unsafe tar symlink target rejected: {name!r} -> {link!r}")
+                link_target = (target.parent / link).resolve()
+                if not link_target.is_relative_to(dest_resolved):
+                    raise RuntimeError(f"tar symlink escapes destination: {name!r} -> {link!r}")
+            elif member.islnk():
+                link = member.linkname or ""
+                if _is_unsafe_member_path(link):
+                    raise RuntimeError(f"unsafe tar hardlink target rejected: {name!r} -> {link!r}")
+                link_target = (dest_resolved / link).resolve()
+                if not link_target.is_relative_to(dest_resolved):
+                    raise RuntimeError(f"tar hardlink escapes destination: {name!r} -> {link!r}")
+        kwargs: dict[str, Any] = {"members": members}
+        if hasattr(tarfile, "data_filter"):
+            kwargs["filter"] = "data"
+        tf.extractall(dest_resolved, **kwargs)
+
+
+def _download(
+    url: str,
+    dest: Path,
+    *,
+    timeout: int = 120,
+    expected_sha256: str | None = None,
+    expected_kind: str | None = None,
+) -> None:
+    from argusai.core.infra.tls import create_tls_context
+
     dest.parent.mkdir(parents=True, exist_ok=True)
+    kind = expected_kind if expected_kind is not None else _infer_archive_kind(dest)
+    part = dest.with_name(f".{dest.name}.part")
     req = Request(url, headers={"User-Agent": _USER_AGENT})
-    with urlopen(req, timeout=timeout) as resp, dest.open("wb") as fh:
-        shutil.copyfileobj(resp, fh, length=1024 * 256)
+    hasher = hashlib.sha256()
+    head = b""
+    try:
+        with urlopen(req, timeout=timeout, context=create_tls_context()) as resp, part.open("wb") as fh:
+            headers = getattr(resp, "headers", None)
+            content_type = ""
+            if headers is not None and hasattr(headers, "get"):
+                content_type = str(headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if kind and content_type in _REJECTED_CONTENT_TYPES:
+                raise RuntimeError(f"unexpected content-type {content_type!r} downloading {dest.name}")
+            while True:
+                chunk = resp.read(1024 * 256)
+                if not chunk:
+                    break
+                if len(head) < 16:
+                    head += chunk[: 16 - len(head)]
+                hasher.update(chunk)
+                fh.write(chunk)
+        if kind:
+            magics = _ARCHIVE_MAGIC.get(kind, ())
+            if magics and not any(head.startswith(m) for m in magics):
+                raise RuntimeError(f"downloaded file {dest.name} does not match expected {kind} archive magic")
+        if expected_sha256:
+            actual = hasher.hexdigest().lower()
+            wanted = expected_sha256.strip().lower()
+            if actual != wanted:
+                raise RuntimeError(f"sha256 mismatch for {dest.name}: expected {wanted}, got {actual}")
+        os.replace(part, dest)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
 
 
 def _run(argv: list[str], *, cwd: Path | None = None, timeout: int = 600) -> dict[str, Any]:
@@ -225,15 +383,16 @@ def _venv_executable(venv: Path, name: str) -> Path:
 
 
 def _ensure_venv(data_root: str | Path | None) -> Path:
-    venv = managed_venv_dir(data_root)
+    tools_dir = _resolve_tools_dir(data_root)
+    venv = managed_venv_dir(tools_dir)
     if not (venv / "pyvenv.cfg").is_file():
-        status = managed_runtime_status("python", data_root)
+        status = managed_runtime_status("python", tools_dir)
         if not status.get("healthy"):
             raise RuntimeError(
                 "managed_runtime_required: install or repair the Python sandbox "
                 "environment before installing pip-based reverse tools"
             )
-        base_python = python_executable(data_root)
+        base_python = python_executable(tools_dir)
         venv.parent.mkdir(parents=True, exist_ok=True)
         run = _run([str(base_python), "-m", "venv", str(venv)], timeout=120)
         if not run["ok"]:
@@ -266,8 +425,7 @@ def _install_jadx(*, data_root: str | Path | None) -> Path:
     zip_path = dest_root.parent / "downloads" / str(asset.get("name") or "jadx.zip")
     _download(url, zip_path)
     dest_root.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(dest_root)
+    _safe_extract_zip(zip_path, dest_root)
     # jadx zip layout: bin/jadx(.bat)
     for candidate in (
         dest_root / "bin" / ("jadx.bat" if sys.platform == "win32" else "jadx"),
@@ -330,8 +488,7 @@ def _install_adb(*, data_root: str | Path | None) -> Path:
         _download(url, zip_path)
     except URLError as exc:
         raise RuntimeError(f"failed to download Android platform-tools from {url}: {exc}") from exc
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(root.parent)
+    _safe_extract_zip(zip_path, root.parent)
     adb = root / ("adb.exe" if sys.platform == "win32" else "adb")
     if not adb.is_file():
         raise RuntimeError(f"adb not found after extract: {adb}")
@@ -365,8 +522,7 @@ def _install_build_tools(*, data_root: str | Path | None) -> dict[str, Path]:
         raise RuntimeError(
             f"failed to download Android build-tools (apksigner/zipalign) from {url}: {exc}"
         ) from exc
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(root.parent)
+    _safe_extract_zip(zip_path, root.parent)
     # android-14/zipalign, apksigner
     android_dir = next(root.parent.glob("android-*"), None)
     if android_dir is None:
@@ -435,11 +591,9 @@ def _install_yara(*, data_root: str | Path | None) -> Path:
         shutil.rmtree(extract_root, ignore_errors=True)
     extract_root.mkdir(parents=True, exist_ok=True)
     if name.endswith(".zip"):
-        with zipfile.ZipFile(archive, "r") as zf:
-            zf.extractall(extract_root)
+        _safe_extract_zip(archive, extract_root)
     elif name.endswith((".tar.gz", ".tgz")):
-        with tarfile.open(archive, "r:gz") as tf:
-            tf.extractall(extract_root)
+        _safe_extract_tar(archive, extract_root, "r:gz")
     else:
         raise RuntimeError(f"unsupported yara archive: {name}")
     for path in extract_root.rglob("yara*"):
@@ -478,11 +632,9 @@ def _install_innoextract(*, data_root: str | Path | None) -> Path:
         shutil.rmtree(extract_root, ignore_errors=True)
     extract_root.mkdir(parents=True, exist_ok=True)
     if name.endswith(".zip"):
-        with zipfile.ZipFile(archive, "r") as zf:
-            zf.extractall(extract_root)
+        _safe_extract_zip(archive, extract_root)
     elif name.endswith(".tar.xz"):
-        with tarfile.open(archive, "r:xz") as tf:
-            tf.extractall(extract_root)
+        _safe_extract_tar(archive, extract_root, "r:xz")
     else:
         raise RuntimeError(f"unsupported innoextract archive: {name}")
     exe_name = "innoextract.exe" if sys.platform == "win32" else "innoextract"
@@ -511,8 +663,7 @@ def _install_ghidra(*, data_root: str | Path | None) -> Path:
     if extract_root.exists():
         shutil.rmtree(extract_root, ignore_errors=True)
     extract_root.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(archive, "r") as zf:
-        zf.extractall(extract_root)
+    _safe_extract_zip(archive, extract_root)
     headless_name = "analyzeHeadless.bat" if sys.platform == "win32" else "analyzeHeadless"
     for path in extract_root.rglob(headless_name):
         if path.is_file():
@@ -571,6 +722,13 @@ def install_reverse_tool(
             "suggested_fix": f"Install {key} manually. See {spec.docs_url}",
         }
 
+    effective_root = data_root
+    if not effective_root and settings_mgr is not None and hasattr(settings_mgr, "get"):
+        try:
+            effective_root = getattr(settings_mgr.get(), "data_root", None) or None
+        except Exception:
+            effective_root = None
+
     if not force:
         existing = detect_tool(key)
         if existing.get("available"):
@@ -581,7 +739,7 @@ def install_reverse_tool(
                 "already_installed": True,
                 "verified": True,
                 "toolchain": existing,
-                "install_root": str(managed_reverse_root(data_root)),
+                "install_root": str(managed_reverse_root(effective_root)),
                 "message": f"{key} already installed at {existing.get('path')}. Pass force=true to re-download.",
             }
 
@@ -594,42 +752,42 @@ def install_reverse_tool(
             packages = _PIP_PACKAGES.get(key)
             if not packages:
                 return {"ok": False, "error": f"no pip package mapped for {key}"}
-            exe = _install_pip_tool(key, packages, data_root=data_root)
+            exe = _install_pip_tool(key, packages, data_root=effective_root)
             installed_path = str(exe)
             paths_to_save[key] = installed_path
 
         elif spec.method == "jadx_zip":
-            exe = _install_jadx(data_root=data_root)
+            exe = _install_jadx(data_root=effective_root)
             installed_path = str(exe)
             paths_to_save["jadx"] = installed_path
 
         elif spec.method == "apktool_jar":
-            exe = _install_apktool(data_root=data_root)
+            exe = _install_apktool(data_root=effective_root)
             installed_path = str(exe)
             paths_to_save["apktool"] = installed_path
 
         elif spec.method == "adb_zip":
-            exe = _install_adb(data_root=data_root)
+            exe = _install_adb(data_root=effective_root)
             installed_path = str(exe)
             paths_to_save["adb"] = installed_path
 
         elif spec.method == "build_tools_zip":
-            pair = _install_build_tools(data_root=data_root)
+            pair = _install_build_tools(data_root=effective_root)
             paths_to_save.update({k: str(v) for k, v in pair.items()})
             installed_path = str(pair.get(key) or next(iter(pair.values())))
 
         elif spec.method == "yara_tar":
-            exe = _install_yara(data_root=data_root)
+            exe = _install_yara(data_root=effective_root)
             installed_path = str(exe)
             paths_to_save["yara"] = installed_path
 
         elif spec.method == "innoextract_zip":
-            exe = _install_innoextract(data_root=data_root)
+            exe = _install_innoextract(data_root=effective_root)
             installed_path = str(exe)
             paths_to_save["innoextract"] = installed_path
 
         elif spec.method == "ghidra_zip":
-            exe = _install_ghidra(data_root=data_root)
+            exe = _install_ghidra(data_root=effective_root)
             installed_path = str(exe)
             paths_to_save["ghidra"] = installed_path
 
@@ -637,6 +795,13 @@ def install_reverse_tool(
             return {"ok": False, "error": f"unsupported install method: {spec.method}"}
 
         persist_toolchain_paths(settings_mgr, paths_to_save)
+        if settings_mgr is not None and hasattr(settings_mgr, "get"):
+            try:
+                from argusai.core.reverse.toolchain import sync_path_overrides_from_settings
+
+                sync_path_overrides_from_settings(settings_mgr.get())
+            except Exception:
+                pass
         clear_toolchain_cache()
         probe = detect_tool(key)
         duration_ms = int((time.time() - started) * 1000)
@@ -645,11 +810,11 @@ def install_reverse_tool(
             "tool": key,
             "path": installed_path,
             "paths_saved": paths_to_save,
-            "install_root": str(managed_reverse_root(data_root)),
+            "install_root": str(managed_reverse_root(effective_root)),
             "duration_ms": duration_ms,
             "verified": bool(probe.get("available")),
             "toolchain": probe,
-            "message": f"Installed {key} under {managed_reverse_root(data_root)} and saved to settings.",
+            "message": f"Installed {key} under {managed_reverse_root(effective_root)} and saved to settings.",
         }
     except (URLError, OSError, RuntimeError, zipfile.BadZipFile, tarfile.TarError) as exc:
         log.warning("toolchain install failed tool=%s err=%s", key, exc)
@@ -657,6 +822,6 @@ def install_reverse_tool(
             "ok": False,
             "tool": key,
             "error": str(exc),
-            "install_root": str(managed_reverse_root(data_root)),
+            "install_root": str(managed_reverse_root(effective_root)),
             "docs_url": spec.docs_url,
         }

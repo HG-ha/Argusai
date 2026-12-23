@@ -63,6 +63,9 @@ class OutputStreams:
         from .adapters import check_api_response
 
         kwargs.setdefault("timeout", 20)
+        httpx_kwargs = getattr(self.adapter, "_httpx_kwargs", None)
+        if callable(httpx_kwargs):
+            kwargs = httpx_kwargs(**kwargs)
         response = httpx.request(method, url, **kwargs)
         payload = check_api_response(response, "Channel stream failed")
         if payload.get("code") not in (None, 0, "0", ""):
@@ -218,18 +221,30 @@ class OutputStreams:
                 self.request("PATCH", f"{base}/{quote(ids[index], safe='')}",
                              headers=self.adapter._headers(), json=payload)
 
+    def _feishu_api_root(self) -> str:
+        config = getattr(self.adapter, "config", None)
+        settings = getattr(config, "settings", None)
+        if isinstance(settings, dict):
+            for key in ("api_base", "domain", "feishu_domain", "base_url"):
+                raw = str(settings.get(key) or "").strip().rstrip("/")
+                if raw:
+                    if not raw.startswith(("http://", "https://")):
+                        raw = f"https://{raw}"
+                    return raw.removesuffix("/open-apis")
+        return "https://open.feishu.cn"
+
     def _feishu_token(self) -> str:
         getter = getattr(self.adapter, "_get_feishu_token", None)
         if callable(getter):
             return getter()
-        data = self.request("POST", "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+        data = self.request("POST", f"{self._feishu_api_root()}/open-apis/auth/v3/tenant_access_token/internal",
                             json={"app_id": self.adapter.credentials.get("app_id", ""),
                                   "app_secret": self.adapter.credentials.get("app_secret", "")})
         return str(data["tenant_access_token"])
 
     def _feishu(self, state: dict, chat: str, source: str, thread: str,
                 text: str, final: bool) -> None:
-        base = "https://open.feishu.cn/open-apis"
+        base = f"{self._feishu_api_root()}/open-apis"
         headers = {"Authorization": f"Bearer {self._feishu_token()}"}
         if state.get("message_card"):
             self._feishu_message_card(state, chat, source, thread, text, headers)
@@ -271,7 +286,7 @@ class OutputStreams:
 
     def _feishu_close(self, state: dict) -> None:
         state["sequence"] += 1
-        self.request("PATCH", f"https://open.feishu.cn/open-apis/cardkit/v1/cards/{quote(state['card_id'], safe='')}/settings",
+        self.request("PATCH", f"{self._feishu_api_root()}/open-apis/cardkit/v1/cards/{quote(state['card_id'], safe='')}/settings",
                      headers={"Authorization": f"Bearer {self._feishu_token()}"},
                      json={"settings": json.dumps({"config": {"streaming_mode": False}}),
                            "sequence": state["sequence"], "uuid": uuid.uuid4().hex})
@@ -280,7 +295,7 @@ class OutputStreams:
                              text: str, headers: dict[str, str]) -> None:
         from .cards import render_channel_reply
 
-        base = "https://open.feishu.cn/open-apis/im/v1/messages"
+        base = f"{self._feishu_api_root()}/open-apis/im/v1/messages"
         card = render_channel_reply("feishu", ChannelReply(text=text, external_chat_id=chat))["content"]
         content = json.dumps(card, ensure_ascii=False)
         if state.get("message_id"):

@@ -303,17 +303,53 @@ def wireless_action_policy(action: str) -> dict[str, Any]:
     }
 
 
+def _which(command: str) -> str | None:
+    from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+    try:
+        return shutil.which(command, path=effective_runtime_path())
+    except TypeError:
+        return shutil.which(command)
+
+
 def wireless_toolchain_preflight(
     *,
     platform_name: str = "",
-    which: Callable[[str], str | None] = shutil.which,
+    which: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     """Probe read-only host inventory and offline PCAP tooling."""
+    resolver = which or _which
     system = (platform_name or platform.system()).strip().lower()
     windows = system.startswith("win")
+    darwin = system == "darwin"
+    tshark_path = resolver("tshark")
+    if darwin:
+        return {
+            "ok": True,
+            "platform": system,
+            "mode": "read-only",
+            "tools": {
+                "tshark": {
+                    "available": bool(tshark_path),
+                    "path": tshark_path or "",
+                    "purpose": "offline 802.11 PCAP analysis only",
+                },
+            },
+            "inventory": {
+                "ready": False,
+                "blocked": True,
+                "unsupported": True,
+                "blocked_reason": "WLAN inventory is not supported on macOS (nmcli is Linux-only)",
+            },
+            "pcap": {
+                "ready": bool(tshark_path),
+                "blocked": not bool(tshark_path),
+                "blocked_reason": "" if tshark_path else "tshark not found; planning and header inspection remain available",
+            },
+            "forbidden": sorted(_FORBIDDEN_WIRELESS_ACTIONS),
+        }
     inventory_tool = "netsh" if windows else "nmcli"
-    inventory_path = which(inventory_tool)
-    tshark_path = which("tshark")
+    inventory_path = resolver(inventory_tool)
     return {
         "ok": True,
         "platform": system,
@@ -397,6 +433,15 @@ def wlan_inventory(
     """Run only the OS vendor's non-mutating WLAN inventory commands."""
     preflight = wireless_toolchain_preflight(platform_name=platform_name)
     system = preflight["platform"]
+    if system == "darwin":
+        return {
+            "ok": False,
+            "blocked": True,
+            "unsupported": True,
+            "blocked_reason": "unsupported_platform",
+            "error": "WLAN inventory is not supported on macOS (nmcli is Linux-only).",
+            "preflight": preflight,
+        }
     windows = system.startswith("win")
     tool = "netsh" if windows else "nmcli"
     status = preflight["tools"][tool]
@@ -511,7 +556,8 @@ def build_80211_pcap_plan(path: str | Path) -> dict[str, Any]:
     if not header.get("ok"):
         return header
     capture = str(Path(path).expanduser().resolve())
-    tshark = shutil.which("tshark") or "tshark"
+    tshark_path = _which("tshark")
+    tshark = tshark_path or "tshark"
     commands = [
         [tshark, "-r", capture, "-q", "-z", "io,phs"],
         [
@@ -553,14 +599,14 @@ def build_80211_pcap_plan(path: str | Path) -> dict[str, Any]:
             "_ws.col.Protocol",
         ],
     ]
-    available = bool(shutil.which("tshark"))
+    available = bool(tshark_path)
     return {
         "ok": True,
         "blocked": not available,
         "blocked_reason": "" if available else "tshark_missing",
         "mode": "offline-read-only",
         "capture": header,
-        "tool": {"name": "tshark", "available": available, "path": shutil.which("tshark") or ""},
+        "tool": {"name": "tshark", "available": available, "path": tshark_path or ""},
         "commands": commands,
         "steps": [
             "Confirm the capture link type is 802.11/radiotap or inspect pcapng interface metadata.",

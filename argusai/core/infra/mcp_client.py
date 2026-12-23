@@ -613,6 +613,9 @@ class MCPStdioClient:
             "runtime_dir": runtime_dir,
             "command_resolved": resolved if resolved != self.spec.command else "",
         }
+        proc_kwargs = dict(quiet_subprocess_kwargs())
+        if not sys.platform.startswith("win"):
+            proc_kwargs["start_new_session"] = True
         self._proc = await asyncio.create_subprocess_exec(
             resolved,
             *self.spec.args,
@@ -621,7 +624,7 @@ class MCPStdioClient:
             stderr=asyncio.subprocess.PIPE,
             cwd=self.spec.cwd or self.spec.runtime_cwd or None,
             env=env,
-            **quiet_subprocess_kwargs(),
+            **proc_kwargs,
         )
         try:
             self.initialize_result = await self._request("initialize", {
@@ -642,6 +645,38 @@ class MCPStdioClient:
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self._close_process()
 
+    def _signal_process_tree(self, proc: asyncio.subprocess.Process, *, force: bool) -> None:
+        import signal
+        import subprocess
+
+        pid = getattr(proc, "pid", None)
+        if sys.platform.startswith("win"):
+            if isinstance(pid, int) and pid > 0:
+                cmd = ["taskkill", "/T", *(["/F"] if force else []), "/PID", str(pid)]
+                with suppress(Exception):
+                    subprocess.run(
+                        cmd,
+                        check=False,
+                        capture_output=True,
+                        timeout=5,
+                        **quiet_subprocess_kwargs(),
+                    )
+            if proc.returncode is None:
+                with suppress(ProcessLookupError, OSError):
+                    proc.kill() if force else proc.terminate()
+            return
+        if isinstance(pid, int) and pid > 0:
+            try:
+                pgid = os.getpgid(pid)
+                if pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGKILL if force else signal.SIGTERM)
+                    return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        if proc.returncode is None:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill() if force else proc.terminate()
+
     async def _close_process(self) -> None:
         proc = self._proc
         self._proc = None
@@ -649,9 +684,12 @@ class MCPStdioClient:
             return
         communicate_task: asyncio.Task[tuple[bytes, bytes]] | None = None
         try:
-            # Closing stdin gives well-behaved MCP servers a chance to shut
-            # down, while communicate() drains stdout/stderr so their pipe
-            # transports can finish before asyncio.run() closes its loop.
+            # Closing stdin gives well-behaved MCP servers EOF to shut down,
+            # while communicate() drains stdout/stderr so their pipe transports
+            # can finish before asyncio.run() closes its loop.
+            if proc.stdin is not None and not proc.stdin.is_closing():
+                with suppress(Exception):
+                    proc.stdin.close()
             communicate_task = asyncio.create_task(proc.communicate())
             try:
                 await asyncio.wait_for(
@@ -665,8 +703,7 @@ class MCPStdioClient:
                 pass
 
             if proc.returncode is None:
-                with suppress(ProcessLookupError, OSError):
-                    proc.terminate()
+                self._signal_process_tree(proc, force=False)
             try:
                 await asyncio.wait_for(
                     asyncio.shield(communicate_task),
@@ -679,8 +716,7 @@ class MCPStdioClient:
                 pass
 
             if proc.returncode is None:
-                with suppress(ProcessLookupError, OSError):
-                    proc.kill()
+                self._signal_process_tree(proc, force=True)
             with suppress(asyncio.TimeoutError, Exception):
                 await asyncio.wait_for(
                     asyncio.shield(communicate_task),

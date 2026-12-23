@@ -198,8 +198,10 @@ class FilesMixin:
             return {"ok": False, "error": "scheme not allowed"}
         cap = 32 * 1024 * 1024
         try:
+            from argusai.core.infra.tls import create_tls_context
+
             req = urllib.request.Request(raw, headers={"User-Agent": "ArgusAI/MediaPreview"})
-            with urllib.request.urlopen(req, timeout=12) as resp:  # noqa: S310 - user-triggered preview URL
+            with urllib.request.urlopen(req, timeout=12, context=create_tls_context()) as resp:  # noqa: S310 - user-triggered preview URL
                 mime = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
                 if not mime.startswith("image/"):
                     return {"ok": False, "error": f"unsupported remote media type: {mime or 'unknown'}"}
@@ -276,7 +278,13 @@ class FilesMixin:
                 picked = window.create_file_dialog(
                     webview.SAVE_DIALOG,
                     save_filename=safe_name,
-                    file_types=("PNG Images (*.png)", "JPEG Images (*.jpg;*.jpeg)", "WebP Images (*.webp)", "All files (*.*)"),
+                    file_types=(
+                        "PNG Images (*.png)",
+                        "JPEG Images (*.jpg;*.jpeg)",
+                        "WebP Images (*.webp)",
+                        "PDF Documents (*.pdf)",
+                        "All files (*.*)",
+                    ),
                 )
                 if not picked:
                     return {"ok": False, "cancelled": True}
@@ -503,14 +511,17 @@ class FilesMixin:
         except (OSError, ValueError):
             return None, False, False
 
-        cleaned = text.lstrip("./").lstrip(".\\")
+        cleaned = text
+        while cleaned.startswith("./") or cleaned.startswith(".\\"):
+            cleaned = cleaned[2:]
         if not cleaned:
             return None, False, False
         for root in self._candidate_path_roots(session_id):
             try:
-                cand = (root / cleaned).resolve()
-                # Containment check: prevent ``../`` escape into a sibling root.
-                if not str(cand).startswith(str(root)):
+                root_resolved = root.resolve()
+                cand = (root_resolved / cleaned).resolve()
+                # Containment check: prevent ``../`` or sibling-prefix escape.
+                if not cand.is_relative_to(root_resolved):
                     continue
                 if cand.exists():
                     return cand, True, cand.is_dir()

@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import base64
+from collections import OrderedDict
 import ipaddress
 import logging
 import os
@@ -333,7 +334,7 @@ _RUNTIME_OUTBOUND = OutboundProxyConfig()
 _RUNTIME_AI = AIProxyConfig()
 _RUNTIME_AI_ENDPOINT_HOSTS: tuple[str, ...] = ()
 _RUNTIME_GENERATION = 0
-_RELAY_CACHE: dict[tuple[str, tuple[str, ...]], "LocalProxyRelay"] = {}
+_RELAY_CACHE: OrderedDict[tuple[str, tuple[str, ...]], "LocalProxyRelay"] = OrderedDict()
 
 
 def register_active_mitm_proxy(host: str, port: int, pre_snapshot: Any = None) -> None:
@@ -463,8 +464,10 @@ async def _open_via_upstream(
     timeout: float = 15.0,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     """Open a TCP stream to ``(target_host, target_port)`` tunneled via ``upstream_url``."""
+    from argusai.core.infra.tls import create_tls_context
+
     scheme, up_host, up_port, user, pwd = _parse_upstream(upstream_url)
-    ssl_ctx = ssl.create_default_context() if scheme == "https" else None
+    ssl_ctx = create_tls_context() if scheme == "https" else None
     reader, writer = await asyncio.wait_for(
         asyncio.open_connection(up_host, up_port, ssl=ssl_ctx, server_hostname=up_host if ssl_ctx else None),
         timeout=timeout,
@@ -821,7 +824,9 @@ class LocalProxyRelay:
 
         if not bypassed and up_scheme in {"http", "https"}:
             # Forward HTTP proxy request directly to upstream HTTP/HTTPS proxy
-            ssl_ctx = ssl.create_default_context() if up_scheme == "https" else None
+            from argusai.core.infra.tls import create_tls_context
+
+            ssl_ctx = create_tls_context() if up_scheme == "https" else None
             try:
                 up_reader, up_writer = await asyncio.wait_for(
                     asyncio.open_connection(up_host, up_port, ssl=ssl_ctx, server_hostname=up_host if ssl_ctx else None),
@@ -888,12 +893,18 @@ def _get_or_start_relay(upstream_url: str, bypass: tuple[str, ...]) -> LocalProx
     key = (upstream_url, bypass)
     with _STATE_LOCK:
         existing = _RELAY_CACHE.get(key)
-        if existing is not None and existing.port:
-            return existing
-        # Keep relay cache small so reconfiguring proxy cleans up old sockets
+        if existing is not None:
+            if existing.port and existing._thread is not None and existing._thread.is_alive():
+                _RELAY_CACHE.move_to_end(key)
+                return existing
+            _RELAY_CACHE.pop(key, None)
+            try:
+                existing.stop()
+            except Exception:
+                pass
+        # Keep relay cache small with LRU eviction so reconfiguring proxy cleans up old sockets
         while len(_RELAY_CACHE) >= 4:
-            old_key, old_relay = next(iter(_RELAY_CACHE.items()))
-            _RELAY_CACHE.pop(old_key, None)
+            _old_key, old_relay = _RELAY_CACHE.popitem(last=False)
             try:
                 old_relay.stop()
             except Exception:

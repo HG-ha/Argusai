@@ -209,11 +209,24 @@ def _start_vite_dev(webui_dir: Path) -> tuple[str | None, subprocess.Popen | Non
         return None, None
 
 
+def _ensure_gui_runtime_path() -> None:
+    """Expose Homebrew and user CLI bin dirs to GUI-launched subprocesses on POSIX."""
+    if sys.platform == "win32":
+        return
+    try:
+        from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+        os.environ["PATH"] = effective_runtime_path()
+    except Exception:
+        pass
+
+
 def main() -> None:
     """Boot the GUI. Idempotent entry point used by ``argusai-gui`` script."""
     # Detach first so later stdio repair binds to NUL, not the leftover CMD.
     hide_self_allocated_console()
     ensure_valid_stdio()
+    _ensure_gui_runtime_path()
     _ensure_logging_started()
     import logging
 

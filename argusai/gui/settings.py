@@ -663,6 +663,16 @@ class SettingsMixin:
         except Exception:
             pass
         try:
+            from argusai.core.assistant import skill_store
+            from argusai.core.assistant.skills import reload_skills
+            from argusai.core.paths import PathManager
+
+            new_skills_dir = PathManager(data_root=updated.data_root).skills_dir
+            skill_store.set_active_user_skills_dir(new_skills_dir)
+            reload_skills(user_dir=new_skills_dir)
+        except Exception:
+            pass
+        try:
             # Rebinding the handlers here closes the old files and points
             # subsequent records at <new data_root>/logs. Records already on
             # disk stay under the old root: on Windows the running process

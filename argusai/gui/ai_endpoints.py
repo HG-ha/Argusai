@@ -138,10 +138,25 @@ class AIEndpointsMixin:
 
         async def _test() -> dict[str, Any]:
             try:
-                result = await asyncio.wait_for(
-                    provider.analyze("Reply with exactly: pong", "ping"),
-                    timeout=config.timeout + 1.0,
-                )
+                chat_fn = getattr(provider, "chat", None)
+                if callable(chat_fn):
+                    res = await asyncio.wait_for(
+                        chat_fn(
+                            [
+                                {"role": "system", "content": "Reply with exactly: pong"},
+                                {"role": "user", "content": "ping"},
+                            ],
+                            thinking_enabled=False,
+                        ),
+                        timeout=config.timeout + 1.0,
+                    )
+                    choices = res.get("choices") or [] if isinstance(res, dict) else []
+                    result = choices[0].get("message", {}).get("content", "") if choices else ""
+                else:
+                    result = await asyncio.wait_for(
+                        provider.analyze("Reply with exactly: pong", "ping"),
+                        timeout=config.timeout + 1.0,
+                    )
                 return {"ok": True, "response": str(result or "")[:200]}
             except TimeoutError:
                 return {"ok": False, "error": f"Endpoint probe timed out after {config.timeout:g}s"}
@@ -213,6 +228,8 @@ class AIEndpointsMixin:
             if api_key:
                 if preset is not None and preset.auth.scheme == "x-api-key":
                     headers[preset.auth.header] = api_key
+                elif str(ep.protocol or "") == "anthropic":
+                    headers["x-api-key"] = api_key
                 else:
                     headers["Authorization"] = f"Bearer {api_key}"
             if str(ep.protocol or "") == "anthropic":
@@ -246,8 +263,9 @@ class AIEndpointsMixin:
 
         async def _fetch() -> dict[str, Any]:
             from argusai.core.infra.httpx_client import ai_async_client
+            from argusai.core.infra.tls import create_tls_context
 
-            async with ai_async_client(endpoint=ep, timeout=timeout, verify=False) as client:
+            async with ai_async_client(endpoint=ep, timeout=timeout, verify=create_tls_context()) as client:
                 resp = await client.get(f"{base_url}/models", headers=_auth_headers())
                 resp.raise_for_status()
                 data = resp.json()
@@ -272,10 +290,15 @@ class AIEndpointsMixin:
 
         async def _curated_with_probe(**extra: Any) -> dict[str, Any]:
             from argusai.core.infra.httpx_client import ai_async_client
+            from argusai.core.infra.tls import create_tls_context
 
             payload = _curated(**extra)
             try:
-                async with ai_async_client(endpoint=ep, timeout=min(float(timeout or 30), 20.0), verify=False) as client:
+                async with ai_async_client(
+                    endpoint=ep,
+                    timeout=min(float(timeout or 30), 20.0),
+                    verify=create_tls_context(),
+                ) as client:
                     payload["model_capabilities"] = await _probe_current(client, {})
             except Exception:
                 payload.setdefault("model_capabilities", {})
@@ -518,7 +541,9 @@ def _merge_endpoint_payload(previous: dict[str, Any], data: dict[str, Any]) -> d
     for key, value in data.items():
         if key in {"index", "ai_enabled", "selector"}:
             continue
-        if key == "api_key" and (value is None or str(value) == ""):
+        if key == "api_key" and (
+            value is None or str(value) == "" or _is_redacted_api_key(str(value))
+        ):
             continue
         merged[key] = value
 
@@ -551,7 +576,11 @@ def _merge_endpoint_payload(previous: dict[str, Any], data: dict[str, Any]) -> d
     else:
         merged["provider_id"] = resolve_provider_id_for(merged) or CUSTOM_PROVIDER_ID
 
-    if incoming_key is not None and str(incoming_key) != "":
+    if (
+        incoming_key is not None
+        and str(incoming_key) != ""
+        and not _is_redacted_api_key(str(incoming_key))
+    ):
         merged["api_key"] = str(incoming_key)
     if not str(merged.get("name") or "").strip():
         merged["name"] = str(merged.get("model") or merged.get("provider_id") or "endpoint")

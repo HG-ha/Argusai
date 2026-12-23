@@ -58,7 +58,7 @@ def test_telegram_html_escapes_and_wraps_every_construct() -> None:
     assert '<a href="https://example.com/r?a=1&amp;b=2">报告</a>' in out
     assert "<code>id</code>" in out
     assert "<i>未过滤</i>" in out
-    assert '<pre><code class="language-bash">echo "1 &lt; 2"</code></pre>' in out
+    assert '<pre><code class="language-bash">echo &quot;1 &lt; 2&quot;</code></pre>' in out
     assert "<blockquote>先修注入。</blockquote>" in out
     assert "•" in out
     # Raw angle brackets must never reach Telegram outside of our own tags.

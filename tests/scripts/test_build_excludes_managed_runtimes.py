@@ -483,6 +483,8 @@ def test_macos_signing_and_notarization_commands(monkeypatch, tmp_path):
     def fake_capture(command, **kwargs):
         cmd = [str(x) for x in command]
         captured.append(cmd)
+        if cmd[0] == "codesign":
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[:3] == ["xcrun", "notarytool", "submit"]:
             return subprocess.CompletedProcess(cmd, 0, json.dumps({"id": "sub-1", "status": "In Progress"}), "")
         if cmd[:3] == ["xcrun", "notarytool", "info"]:
@@ -493,8 +495,8 @@ def test_macos_signing_and_notarization_commands(monkeypatch, tmp_path):
     app = tmp_path / "ArgusAI.app"
     build.sign(app, args)
     build.notarize(app, args, poll_interval=0)
-    assert "--options" in calls[0] and "runtime" in calls[0]
-    assert "--entitlements" in calls[0]
+    assert "--options" in captured[0] and "runtime" in captured[0]
+    assert "--entitlements" in captured[0]
     submit = next(command for command in captured if command[:3] == ["xcrun", "notarytool", "submit"])
     assert "test-profile" in submit and "--output-format" in submit and "--wait" not in submit
     assert "--keychain" in submit and "/tmp/ci-signing.keychain-db" in submit
@@ -684,3 +686,57 @@ def test_shell_build_keeps_services_without_desktop(monkeypatch, system):
 def test_shell_rejects_desktop_installers(monkeypatch, flag):
     with pytest.raises(SystemExit):
         options(monkeypatch, 'Windows', '--edition', 'shell', flag)
+
+
+def test_macos_signing_happens_once_with_timestamp_retry(monkeypatch, tmp_path):
+    args = options(monkeypatch, 'Darwin', '--dmg', '--sign-identity', 'Developer ID Application: Example')
+    flags = build.nuitka_args(args)
+    assert not any(f.startswith('--macos-sign-identity=') for f in flags)
+    assert '--macos-sign-notarization' not in flags
+
+    app = tmp_path / 'ArgusAI.app'
+    app.mkdir()
+    attempts = []
+    verified = []
+
+    def fake_capture(cmd, **kw):
+        attempts.append(list(cmd))
+        if len(attempts) == 1:
+            return build.subprocess.CompletedProcess(
+                cmd, 1, '', 'LICENSE: The timestamp service is not available.'
+            )
+        return build.subprocess.CompletedProcess(cmd, 0, '', '')
+
+    monkeypatch.setattr(build, 'run_capture', fake_capture)
+    monkeypatch.setattr(build, 'run', lambda cmd, **kw: verified.append([str(x) for x in cmd]))
+    monkeypatch.setattr(build.time, 'sleep', lambda _: None)
+    build.sign(app, args, max_attempts=3, retry_base_seconds=0.0)
+    assert len(attempts) == 2
+    assert verified == [['codesign', '--verify', '--deep', '--strict', str(app)]]
+
+    # Permanent error must not retry.
+    perm_attempts = []
+
+    def fake_perm(cmd, **kw):
+        perm_attempts.append(cmd)
+        return build.subprocess.CompletedProcess(cmd, 1, '', 'error: The specified item could not be found in the keychain.')
+
+    monkeypatch.setattr(build, 'run_capture', fake_perm)
+    with pytest.raises(build.subprocess.CalledProcessError):
+        build.sign(app, args, max_attempts=3, retry_base_seconds=0.0)
+    assert len(perm_attempts) == 1
+
+
+def test_gui_launch_enriches_minimal_posix_path(monkeypatch):
+    import os
+    import sys
+
+    if sys.platform == 'win32':
+        pytest.skip('POSIX-only PATH bootstrap')
+    from argusai.gui import launch
+
+    monkeypatch.setenv('PATH', '/usr/bin:/bin:/usr/sbin:/sbin')
+    launch._ensure_gui_runtime_path()
+    parts = os.environ['PATH'].split(os.pathsep)
+    assert '/usr/bin' in parts
+    assert any(p.endswith('/.local/bin') or p == '/opt/homebrew/bin' or p == '/usr/local/bin' for p in parts)

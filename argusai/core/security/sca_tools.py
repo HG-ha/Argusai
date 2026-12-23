@@ -51,11 +51,20 @@ def _missing_tool(tool: str) -> dict[str, Any]:
     }
 
 
+def _which(command: str) -> str | None:
+    from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+    try:
+        return shutil.which(command, path=effective_runtime_path())
+    except TypeError:
+        return shutil.which(command)
+
+
 def sca_tool_inventory() -> dict[str, Any]:
     """Report local CLI availability without updating or downloading anything."""
     tools: dict[str, dict[str, Any]] = {}
     for name, metadata in _TOOL_METADATA.items():
-        path = shutil.which(name)
+        path = _which(name)
         tools[name] = {
             "installed": bool(path),
             "path": path or "",

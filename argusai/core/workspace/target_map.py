@@ -909,12 +909,29 @@ def run_case_codec_hook(
     rel = str(chosen.get("path") or "").strip()
     if not rel:
         return {"ok": True, "applied": False, "data": payload}
-    script_path = (case_dir / rel).resolve()
-    if not str(script_path).startswith(str(case_dir.resolve())) or not script_path.is_file():
+    base_dir = case_dir.resolve()
+    script_path = (base_dir / rel).resolve()
+    if not script_path.is_relative_to(base_dir) or not script_path.is_file():
         return {"ok": False, "applied": False, "error": f"codec script missing: {rel}", "data": payload}
+    from argusai.core.infra.runtime_exec import is_frozen_runtime
+    from argusai.core.infra.win_stdio import quiet_subprocess_kwargs
+    from argusai.core.workspace.session_sandbox import _base_python_command
+
+    if is_frozen_runtime():
+        py_cmd = _base_python_command("")
+        if not py_cmd:
+            return {
+                "ok": False,
+                "applied": False,
+                "error": f"codec {chosen.get('name')}: managed Python runtime unavailable in packaged build",
+                "data": payload,
+            }
+        python_argv = py_cmd
+    else:
+        python_argv = [sys.executable]
     try:
         proc = subprocess.run(
-            [sys.executable, "-I", "-X", "utf8", "-c", _CODEC_RUNNER],
+            [*python_argv, "-I", "-X", "utf8", "-c", _CODEC_RUNNER],
             input=json.dumps({"script_path": str(script_path), "fn_name": fn_name, "data": payload}),
             capture_output=True,
             text=True,
@@ -922,6 +939,7 @@ def run_case_codec_hook(
             errors="replace",
             timeout=max(1.0, min(float(timeout or 8.0), 30.0)),
             check=False,
+            **quiet_subprocess_kwargs(),
         )
         if proc.returncode != 0:
             err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:500]

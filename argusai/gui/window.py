@@ -116,7 +116,7 @@ class WindowMixin:
         caller can fall back to the two-step path).
         """
         try:
-            from ctypes import windll  # type: ignore[import-untyped]
+            from ctypes import c_int, windll, wintypes  # type: ignore[import-untyped]
             from webview.platforms.winforms import BrowserView  # type: ignore[import-untyped]
 
             uid = getattr(self._window, "uid", None)
@@ -126,7 +126,8 @@ class WindowMixin:
             handle = getattr(instance, "Handle", None)
             if handle is None:
                 return False
-            hwnd = int(handle.ToInt32())
+            to64 = getattr(handle, "ToInt64", None)
+            hwnd = wintypes.HWND(int(to64()) if callable(to64) else int(handle.ToInt32()))
             scale = float(getattr(instance, "_scale", 1.0) or 1.0)
             x_phys = int(x * scale)
             y_phys = int(y * scale)
@@ -140,7 +141,21 @@ class WindowMixin:
             # round-trip; the BrowserForm's own resize handlers are not
             # needed for our manual drag-resize.
             flags = 0x0004 | 0x0010 | 0x0400
-            windll.user32.SetWindowPos(hwnd, 0, x_phys, y_phys, w_phys, h_phys, flags)
+            user32 = windll.user32
+            try:
+                user32.SetWindowPos.argtypes = [
+                    wintypes.HWND,
+                    wintypes.HWND,
+                    c_int,
+                    c_int,
+                    c_int,
+                    c_int,
+                    wintypes.UINT,
+                ]
+                user32.SetWindowPos.restype = wintypes.BOOL
+            except (AttributeError, TypeError):
+                pass
+            user32.SetWindowPos(hwnd, None, x_phys, y_phys, w_phys, h_phys, flags)
             return True
         except Exception:
             return False
@@ -236,6 +251,29 @@ class WindowMixin:
                 return
 
             user32 = windll.user32
+            try:
+                from ctypes import c_int, c_long
+
+                user32.GetWindowLongW.argtypes = [wintypes.HWND, c_int]
+                user32.GetWindowLongW.restype = c_long
+                user32.SetWindowLongW.argtypes = [wintypes.HWND, c_int, c_long]
+                user32.SetWindowLongW.restype = c_long
+                user32.SetWindowPos.argtypes = [
+                    wintypes.HWND,
+                    wintypes.HWND,
+                    c_int,
+                    c_int,
+                    c_int,
+                    c_int,
+                    wintypes.UINT,
+                ]
+                user32.SetWindowPos.restype = wintypes.BOOL
+                user32.ShowWindow.argtypes = [wintypes.HWND, c_int]
+                user32.ShowWindow.restype = wintypes.BOOL
+                user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+                user32.SetForegroundWindow.restype = wintypes.BOOL
+            except (AttributeError, TypeError):
+                pass
             if not getattr(self._window, "focus", True):
                 # Hidden startup uses focus=False. WinForms keeps NOACTIVATE
                 # after Show() and reapplies it on activation while focus is false.
@@ -293,7 +331,11 @@ class WindowMixin:
         if not self._window:
             return {"ok": False, "error": "no window"}
         try:
-            from argusai.core.infra.runtime_exec import frozen_self_executable, self_relaunch_env
+            from argusai.core.infra.runtime_exec import (
+                frozen_self_executable,
+                is_frozen_runtime,
+                self_relaunch_env,
+            )
 
             pid = os.getpid()
             env = self_relaunch_env()
@@ -313,6 +355,8 @@ class WindowMixin:
                     bundle = None
                 if bundle is not None:
                     launch = f"/usr/bin/open {shlex.quote(str(bundle))}"
+                elif is_frozen_runtime():
+                    launch = f"{shlex.quote(str(frozen_self_executable()))} --gui"
                 else:
                     launch = f"{shlex.quote(sys.executable)} -m argusai --gui"
                 script = (
@@ -322,19 +366,26 @@ class WindowMixin:
                 options["start_new_session"] = True
                 subprocess.Popen(["/bin/sh", "-c", script], **options)
             elif sys.platform == "win32":
-                exe = frozen_self_executable()
+                if is_frozen_runtime():
+                    exe = frozen_self_executable()
+                    arg_list = "'--gui'"
+                else:
+                    exe = sys.executable
+                    arg_list = "'-m','argusai','--gui'"
                 ps_exe = "'" + str(exe).replace("'", "''") + "'"
                 ps_cmd = (
                     f"for ($i=0; $i -lt 600; $i++) {{ "
                     f"if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}; "
                     f"Start-Sleep -Milliseconds 100 }}; "
-                    f"Start-Process -FilePath {ps_exe} -ArgumentList '--gui'"
+                    f"Start-Process -FilePath {ps_exe} -ArgumentList {arg_list}"
                 )
                 options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
                 subprocess.Popen(["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd], **options)
             else:
-                exe = frozen_self_executable()
-                launch = f"{shlex.quote(str(exe))} --gui"
+                if is_frozen_runtime():
+                    launch = f"{shlex.quote(str(frozen_self_executable()))} --gui"
+                else:
+                    launch = f"{shlex.quote(sys.executable)} -m argusai --gui"
                 script = (
                     f"i=0; while kill -0 {pid} 2>/dev/null && [ $i -lt 600 ]; do "
                     f"i=$((i+1)); sleep 0.1; done; {launch} >/dev/null 2>&1 &"

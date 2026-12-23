@@ -54,7 +54,7 @@ def slug_tags(values: Iterable[Any]) -> list[str]:
         t = str(raw or "").strip().lower()
         if not t:
             continue
-        t = re.sub(r"[^a-z0-9._-]+", "-", t).strip("-")
+        t = re.sub(r"[^\w._-]+", "-", t, flags=re.UNICODE).strip("-")
         if not t or t in seen:
             continue
         seen.add(t)

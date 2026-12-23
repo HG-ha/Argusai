@@ -854,3 +854,12 @@ def test_parent_watchdog_triggers_when_parent_pid_is_gone(monkeypatch) -> None:
     if thread is not None:
         assert triggered.wait(timeout=1.0)
         thread.join(timeout=1.0)
+
+
+def test_ensure_sidecar_ca_bundle_seeds_certifi(monkeypatch) -> None:
+    import os
+
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    sidecar._ensure_sidecar_ca_bundle()
+    cafile = os.environ.get("SSL_CERT_FILE", "")
+    assert cafile and os.path.isfile(cafile)

@@ -67,7 +67,12 @@ def _blocked(tool: str, reason: str, error: str, **extra: Any) -> dict[str, Any]
 
 
 def _tool_path(tool: str) -> str:
-    return str(shutil.which(tool) or "")
+    from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+    try:
+        return str(shutil.which(tool, path=effective_runtime_path()) or "")
+    except TypeError:
+        return str(shutil.which(tool) or "")
 
 
 def cloud_tool_inventory() -> dict[str, Any]:

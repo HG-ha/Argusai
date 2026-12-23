@@ -364,8 +364,10 @@ def parse_candidate_metadata(
 
 
 def _default_github_request(url: str, headers: Mapping[str, str]) -> dict[str, Any]:
+    from argusai.core.infra.tls import create_tls_context
+
     request = Request(url, headers=dict(headers))
-    with urlopen(request, timeout=20) as response:
+    with urlopen(request, timeout=20, context=create_tls_context()) as response:
         payload = json.loads(response.read().decode("utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("GitHub API returned a non-object payload")

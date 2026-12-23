@@ -114,16 +114,18 @@ def api_inventory_build(
         if not isinstance(obj, dict):
             continue
         # Browser trace / proxy flow / HAR / custom normalized shapes.
+        req = obj.get("request") if isinstance(obj.get("request"), dict) else {}
+        resp = obj.get("response") if isinstance(obj.get("response"), dict) else {}
         url = (
-            obj.get("url") or obj.get("request", {}).get("url") or
-            obj.get("response", {}).get("url") or obj.get("href") or
+            obj.get("url") or req.get("url") or
+            resp.get("url") or obj.get("href") or
             obj.get("endpoint") or ""
         )
-        method = obj.get("method") or obj.get("request", {}).get("method") or "GET"
-        headers = obj.get("headers") or obj.get("response_headers") or obj.get("request", {}).get("headers") or {}
+        method = obj.get("method") or req.get("method") or "GET"
+        headers = obj.get("headers") or obj.get("response_headers") or req.get("headers") or {}
         content_type = _header_value(headers, "content-type")
-        status = obj.get("status") or obj.get("status_code") or obj.get("response", {}).get("status_code")
-        body = obj.get("body") or obj.get("postData") or obj.get("request", {}).get("body") or obj.get("request", {}).get("postData") or ""
+        status = obj.get("status") or obj.get("status_code") or resp.get("status_code")
+        body = obj.get("body") or obj.get("postData") or req.get("body") or req.get("postData") or ""
         text = " ".join(str(obj.get(k) or "") for k in ("title", "label", "name", "text", "description"))
         tags = []
         if _looks_graphql(url, content_type, obj):
@@ -648,7 +650,9 @@ def websocket_handshake_probe(url: str, *, scope: str | list[str] | None = None,
 
         sock = create_proxied_socket(host, port, timeout=max(1.0, min(float(timeout or 10), 30.0)))
         if parsed.scheme == "wss":
-            ctx = ssl.create_default_context()
+            from argusai.core.infra.tls import create_tls_context
+
+            ctx = create_tls_context()
             sock = ctx.wrap_socket(sock, server_hostname=host)
         sock.settimeout(max(1.0, min(float(timeout or 10), 30.0)))
         sock.sendall(raw.encode("ascii", errors="ignore"))
@@ -967,7 +971,8 @@ def _guess_protocol(url: str, extra: dict[str, Any]) -> str:
 
 
 def _looks_graphql(url: str, content_type: str, obj: dict[str, Any]) -> bool:
-    body = str(obj.get("body") or obj.get("postData") or obj.get("request", {}).get("body") or "")
+    req = obj.get("request") if isinstance(obj.get("request"), dict) else {}
+    body = str(obj.get("body") or obj.get("postData") or req.get("body") or "")
     return "graphql" in url.lower() or "__typename" in body or ("\"query\"" in body and "graphql" in content_type.lower())
 
 
@@ -1135,9 +1140,13 @@ class _RawWebSocket:
         path = parsed.path or "/"
         if parsed.query:
             path += "?" + parsed.query
-        sock: socket.socket | ssl.SSLSocket = socket.create_connection((host, port), timeout=self.timeout)
+        from argusai.core.infra.outbound_proxy import create_proxied_socket
+
+        sock: socket.socket | ssl.SSLSocket = create_proxied_socket(host, port, timeout=self.timeout)
         if parsed.scheme == "wss":
-            ctx = ssl.create_default_context()
+            from argusai.core.infra.tls import create_tls_context
+
+            ctx = create_tls_context()
             sock = ctx.wrap_socket(sock, server_hostname=host)
         sock.settimeout(self.timeout)
         key = base64.b64encode(os.urandom(16)).decode("ascii")

@@ -58,7 +58,13 @@ class SkillsMixin:
 
     def _reload_skills_live(self, user_dir: Path) -> None:
         reload_skills(user_dir=user_dir)
-        # Notify open UI views if live-channel bus exists.
+        from argusai.gui.live_push import push_ui
+
+        try:
+            push_ui("skills", {"reason": "updated"})
+        except Exception:
+            pass
+        # Preserve optional test/host hook if installed.
         notify = getattr(self, "_emit_live_event", None)
         if callable(notify):
             try:

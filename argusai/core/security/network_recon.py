@@ -326,7 +326,31 @@ def _probe_port_sync(host: str, port: int, timeout: float) -> PortProfile:
                 context.check_hostname = False
                 context.verify_mode = ssl.CERT_NONE
                 sock = context.wrap_socket(raw_sock, server_hostname=host)
-                cert = sock.getpeercert(binary_form=False) or {}
+                cert_der = sock.getpeercert(binary_form=True) or b""
+                cert: dict[str, Any] = {}
+                if cert_der:
+                    try:
+                        from datetime import timezone
+                        from cryptography import x509
+
+                        parsed_cert = x509.load_der_x509_certificate(cert_der)
+                        not_before = getattr(parsed_cert, "not_valid_before_utc", None) or parsed_cert.not_valid_before.replace(tzinfo=timezone.utc)
+                        not_after = getattr(parsed_cert, "not_valid_after_utc", None) or parsed_cert.not_valid_after.replace(tzinfo=timezone.utc)
+                        try:
+                            ext = parsed_cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+                            san = list(ext.value.get_values_for_type(x509.DNSName))
+                        except x509.ExtensionNotFound:
+                            san = []
+                        cert = {
+                            "subject": parsed_cert.subject.rfc4514_string(),
+                            "issuer": parsed_cert.issuer.rfc4514_string(),
+                            "not_before": not_before.isoformat(),
+                            "not_after": not_after.isoformat(),
+                            "san": san,
+                            "serial": format(parsed_cert.serial_number, "X"),
+                        }
+                    except Exception as parse_exc:
+                        cert = {"parse_error": str(parse_exc)[:240]}
                 fp.tls = True
                 fp.evidence["tls"] = {"version": sock.version(), "cipher": sock.cipher(), "cert": cert}
             except OSError as exc:

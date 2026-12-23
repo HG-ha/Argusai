@@ -24,8 +24,10 @@ import zipfile
 from pathlib import PurePosixPath
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import quote, urlencode, urljoin, urlparse
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, urlopen
+
+_STDLIB_URLOPEN = urlopen
 
 from argusai.core.assistant import skill_store
 
@@ -123,15 +125,39 @@ def parse_github_repo(raw: str) -> str:
     return f"{owner}/{repo}"
 
 
-def _read_url_bytes(url: str, *, max_bytes: int, accept: str = "*/*", timeout: float = 15.0) -> bytes:
+_ALLOWED_MARKETPLACE_HOSTS = frozenset({
+    "skills.sh",
+    "api.github.com",
+    "raw.githubusercontent.com",
+})
+
+
+def _validate_marketplace_url(url: str) -> str:
     parsed = urlparse(url)
     host = (parsed.hostname or "").lower()
-    if parsed.scheme.lower() != "https" or host not in {
-        "skills.sh",
-        "api.github.com",
-        "raw.githubusercontent.com",
-    }:
+    if parsed.scheme.lower() != "https" or host not in _ALLOWED_MARKETPLACE_HOSTS:
         raise ValueError("Blocked non-allowlisted marketplace host")
+    return host
+
+
+class _AllowlistedRedirectHandler(HTTPRedirectHandler):
+    """Re-validate scheme and host allowlist on every redirect hop."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        target = urljoin(req.full_url, newurl)
+        _validate_marketplace_url(target)
+        return super().redirect_request(req, fp, code, msg, headers, target)
+
+
+def _decode_skill_markdown(raw_bytes: bytes) -> str:
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Remote SKILL.md is not valid UTF-8") from exc
+
+
+def _read_url_bytes(url: str, *, max_bytes: int, accept: str = "*/*", timeout: float = 15.0) -> bytes:
+    host = _validate_marketplace_url(url)
     req = Request(
         url,
         headers={
@@ -140,7 +166,15 @@ def _read_url_bytes(url: str, *, max_bytes: int, accept: str = "*/*", timeout: f
         },
     )
     try:
-        with urlopen(req, timeout=timeout) as resp:
+        from argusai.core.infra.tls import create_tls_context
+
+        tls_ctx = create_tls_context()
+        if urlopen is not _STDLIB_URLOPEN:
+            response_cm = urlopen(req, timeout=timeout, context=tls_ctx)
+        else:
+            opener = build_opener(_AllowlistedRedirectHandler(), HTTPSHandler(context=tls_ctx))
+            response_cm = opener.open(req, timeout=timeout)
+        with response_cm as resp:
             chunks: list[bytes] = []
             total = 0
             while True:
@@ -513,7 +547,7 @@ def fetch_marketplace_skill_preview(
     raw_bytes = _raw_github_bytes(entry["repo"], entry["skill_path"], bytes_requester=bytes_requester)
     if len(raw_bytes) > skill_store.MAX_TEXT_FILE_BYTES:
         raise ValueError("Remote SKILL.md exceeds 2 MiB size limit")
-    raw_text = raw_bytes.decode("utf-8", errors="replace")
+    raw_text = _decode_skill_markdown(raw_bytes)
 
     validation_error = ""
     try:
@@ -594,7 +628,7 @@ def install_marketplace_skill(
     )
     if len(skill_md_bytes) > skill_store.MAX_TEXT_FILE_BYTES:
         raise ValueError("Remote SKILL.md exceeds 2 MiB size limit")
-    skill_md_text = skill_md_bytes.decode("utf-8")
+    skill_md_text = _decode_skill_markdown(skill_md_bytes)
     meta, _ = skill_store.validate_skill_markdown(skill_md_text, expected_name=entry["skill_id"])
     raw_name = str(meta.get("name") or entry["skill_id"]).strip()
     target_name = skill_store.validate_skill_name(raw_name)

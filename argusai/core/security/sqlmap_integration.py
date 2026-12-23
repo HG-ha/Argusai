@@ -63,14 +63,26 @@ def bundled_sqlmap_dir() -> Path:
     return Path(__file__).resolve().parent.parent.parent / "vendor" / "sqlmap"
 
 
+def _which(command: str) -> str | None:
+    from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+    try:
+        return shutil.which(command, path=effective_runtime_path())
+    except TypeError:
+        return shutil.which(command)
+
+
 def _python_command() -> list[str]:
     # Reuse the session-sandbox resolver so packaged macOS/Linux builds do
     # not try to execute sqlmap.py with ArgusAI.app itself as sys.executable.
+    from argusai.core.infra.runtime_exec import is_frozen_runtime
     from argusai.core.workspace.session_sandbox import _base_python_command
 
     cmd = _base_python_command("")
     if cmd:
         return cmd
+    if is_frozen_runtime():
+        return []
     if sys.executable:
         return [sys.executable]
     return ["python3" if not platform.system().lower().startswith("win") else "python"]
@@ -111,7 +123,7 @@ def sqlmap_status(base_dir: str | Path | None = None) -> dict[str, Any]:
         "script": source["script"],
         "bundled_directory": str(bundled),
         "managed_directory": str(managed),
-        "git_available": bool(shutil.which("git")),
+        "git_available": bool(_which("git")),
         "python": " ".join(_python_command()),
     }
 
@@ -126,7 +138,7 @@ async def install_or_update_sqlmap(base_dir: str | Path | None = None, *, update
         }
 
     root = managed_sqlmap_dir(base_dir)
-    git = shutil.which("git")
+    git = _which("git")
     if not git:
         return {"ok": False, "error": "git not found; cannot clone managed sqlmap", **sqlmap_status(base_dir)}
 
@@ -140,16 +152,41 @@ async def install_or_update_sqlmap(base_dir: str | Path | None = None, *, update
 
     started = time.time()
     log.info("sqlmap.install_or_update starting argv=%s", argv[:3])
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     proc = await asyncio.create_subprocess_exec(
         *argv,
+        env=git_env,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         **quiet_subprocess_kwargs(),
     )
-    stdout, stderr = await proc.communicate()
+    timed_out = False
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=180)
+    except asyncio.TimeoutError:
+        timed_out = True
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+        stdout, stderr = await proc.communicate()
     out = stdout.decode("utf-8", errors="replace")
     err = stderr.decode("utf-8", errors="replace")
     duration_ms = int((time.time() - started) * 1000)
+    if timed_out:
+        log.warning("sqlmap.install_or_update_timeout duration_ms=%d", duration_ms)
+        return {
+            "ok": False,
+            "updated": False,
+            "timed_out": True,
+            "exit_code": proc.returncode,
+            "duration_ms": duration_ms,
+            "error": "git operation timed out after 180 seconds",
+            "stdout_excerpt": out[:OUTPUT_LIMIT],
+            "stderr_excerpt": err[:OUTPUT_LIMIT],
+            **sqlmap_status(base_dir),
+        }
     if proc.returncode == 0:
         log.info("sqlmap.install_or_update_ok duration_ms=%d", duration_ms)
     else:
@@ -231,8 +268,19 @@ def sqlmap_plan_scan(
 
     status = sqlmap_status(base_dir)
     out_dir = sqlmap_output_dir(base_dir)
+    python_cmd = _python_command()
+    if not python_cmd:
+        return {
+            "ok": False,
+            "installed": status.get("installed"),
+            "error": "No Python interpreter found; install a managed Python runtime in Settings -> Runtimes before running sqlmap.",
+            "install_hint": "Install managed Python in Settings -> Runtimes (frozen builds cannot execute sqlmap.py with the app binary).",
+            "target": url,
+            "scope": normalize_scope(scope),
+            "blocked": [],
+        }
     argv = [
-        *_python_command(),
+        *python_cmd,
         status["script"],
         "-u",
         url,

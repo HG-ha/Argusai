@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import signal
 import subprocess
 import sys
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -281,6 +283,7 @@ class ACPAgentProcess:
         self._stderr_task: asyncio.Task[None] | None = None
         self._initialize_request_id: Any = None
         self._initialize_payload: dict[str, Any] | None = None
+        self._own_process_group: bool = False
 
     def _observe_initialize_response(self, event: Any) -> None:
         """Keep the advertised extension before the SDK drops unknown fields."""
@@ -315,10 +318,15 @@ class ACPAgentProcess:
         cwd = str(self.cwd or self.runtime.cwd or "").strip()
         if cwd and not Path(cwd).expanduser().is_dir():
             raise ValueError(f"ACP runtime cwd is not a directory: {cwd}")
-        env = os.environ.copy()
+        from argusai.core.infra.runtime_exec import self_relaunch_env
+
+        env = self_relaunch_env()
+        for key in [k for k in env if k.startswith("NUITKA_ONEFILE_")]:
+            env.pop(key, None)
         if effective_path:
             env["PATH"] = effective_path
         env.update(self.runtime.env)
+        subprocess_kwargs = background_subprocess_kwargs()
         process = await asyncio.create_subprocess_exec(
             probe.resolved_command,
             *self.runtime.args,
@@ -328,13 +336,14 @@ class ACPAgentProcess:
             cwd=str(Path(cwd).expanduser().resolve()) if cwd else None,
             env=env,
             limit=4 * 1024 * 1024,
-            **background_subprocess_kwargs(),
+            **subprocess_kwargs,
         )
         if process.stdin is None or process.stdout is None:
             process.kill()
             await process.wait()
             raise RuntimeError("ACP subprocess did not expose stdio")
         self.process = process
+        self._own_process_group = bool(subprocess_kwargs.get("start_new_session"))
         self._stderr_task = asyncio.create_task(
             self._collect_stderr(),
             name=f"argusai-acp-stderr-{self.runtime.id}",
@@ -443,9 +452,10 @@ class ACPAgentProcess:
         self.stderr_excerpt = b"".join(chunks).decode("utf-8", errors="replace").strip()
 
     async def close(self) -> None:
-        connection, process = self.connection, self.process
+        connection, process, own_pgid = self.connection, self.process, self._own_process_group
         self.connection = None
         self.process = None
+        self._own_process_group = False
         # Shut the agent process down first. The ACP SDK closes its message
         # queue before cancelling the receive task; if the agent is still
         # writing session/update frames at that moment the receive loop raises
@@ -459,7 +469,7 @@ class ACPAgentProcess:
             try:
                 await asyncio.wait_for(process.wait(), timeout=0.8)
             except asyncio.TimeoutError:
-                await _terminate_process_tree(process)
+                await _terminate_process_tree(process, assume_group_leader=own_pgid)
             with contextlib.suppress(Exception):
                 await asyncio.sleep(0.05)
         if connection is not None:
@@ -478,30 +488,146 @@ class ACPAgentProcess:
         await self.close()
 
 
-async def _terminate_process_tree(process: asyncio.subprocess.Process) -> None:
-    if process.returncode is not None:
+def _posix_target_group(pid: int, *, assume_group_leader: bool = False) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        return os.getpgid(pid) == pid
+    except ProcessLookupError:
+        return assume_group_leader
+    except (PermissionError, OSError):
+        return False
+
+
+def _posix_signal_tree(pid: int, sig: int, *, target_group: bool) -> None:
+    if pid <= 1:
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        if target_group:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+
+
+def _posix_tree_alive(pid: int, *, target_group: bool) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        if target_group:
+            os.killpg(pid, 0)
+        else:
+            os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _posix_try_reap(process: Any, pid: int) -> None:
+    poll = getattr(process, "poll", None)
+    if callable(poll):
+        with contextlib.suppress(Exception):
+            poll()
+        return
+    if pid <= 1:
+        return
+    with contextlib.suppress(ChildProcessError, OSError):
+        os.waitpid(pid, os.WNOHANG)
+
+
+def _taskkill_process_tree(pid: int) -> None:
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=5.0,
+            **background_subprocess_kwargs(),
+        )
+
+
+def terminate_process_tree_sync(
+    process: Any,
+    *,
+    timeout: float = 1.0,
+    assume_group_leader: bool = False,
+) -> None:
+    """Synchronously terminate a subprocess and its descendants (safe on dead loops)."""
+    if process is None or getattr(process, "returncode", None) is not None:
+        return
+    pid = getattr(process, "pid", None)
+    if not isinstance(pid, int) or pid <= 1:
         return
     if sys.platform.startswith("win"):
-        def _taskkill() -> None:
-            subprocess.run(
-                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                **background_subprocess_kwargs(),
-            )
+        _taskkill_process_tree(pid)
+        return
+    target_group = _posix_target_group(pid, assume_group_leader=assume_group_leader)
+    _posix_signal_tree(pid, signal.SIGTERM, target_group=target_group)
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    while time.monotonic() < deadline:
+        _posix_try_reap(process, pid)
+        if not _posix_tree_alive(pid, target_group=target_group):
+            return
+        time.sleep(0.02)
+    _posix_signal_tree(pid, signal.SIGKILL, target_group=target_group)
+    kill_deadline = time.monotonic() + 0.3
+    while time.monotonic() < kill_deadline:
+        _posix_try_reap(process, pid)
+        if not _posix_tree_alive(pid, target_group=target_group):
+            return
+        time.sleep(0.02)
 
-        await asyncio.to_thread(_taskkill)
+
+async def _terminate_process_tree(
+    process: asyncio.subprocess.Process,
+    *,
+    assume_group_leader: bool = False,
+) -> None:
+    if process.returncode is not None:
+        return
+    pid = getattr(process, "pid", None)
+    if sys.platform.startswith("win"):
+        if isinstance(pid, int) and pid > 1:
+            await asyncio.to_thread(_taskkill_process_tree, pid)
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(process.wait(), timeout=2.0)
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+        return
+
+    target_group = (
+        _posix_target_group(pid, assume_group_leader=assume_group_leader)
+        if isinstance(pid, int) and pid > 1
+        else False
+    )
+    if isinstance(pid, int) and pid > 1:
+        _posix_signal_tree(pid, signal.SIGTERM, target_group=target_group)
     else:
-        with contextlib.suppress(ProcessLookupError):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             process.terminate()
     with contextlib.suppress(asyncio.TimeoutError):
         await asyncio.wait_for(process.wait(), timeout=2.0)
     if process.returncode is None:
-        with contextlib.suppress(ProcessLookupError):
-            process.kill()
+        if isinstance(pid, int) and pid > 1:
+            _posix_signal_tree(pid, signal.SIGKILL, target_group=target_group)
+        else:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                process.kill()
         await process.wait()
+    elif target_group and isinstance(pid, int) and _posix_tree_alive(pid, target_group=True):
+        # Leader exited on SIGTERM, but a descendant may still ignore SIGTERM.
+        grace_deadline = time.monotonic() + 0.1
+        while time.monotonic() < grace_deadline and _posix_tree_alive(pid, target_group=True):
+            await asyncio.sleep(0.02)
+        if _posix_tree_alive(pid, target_group=True):
+            _posix_signal_tree(pid, signal.SIGKILL, target_group=True)
 
 
 async def test_acp_runtime(

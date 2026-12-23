@@ -144,6 +144,8 @@ def _argusai_install_outbound_proxy_hook():
                             p = 0
                     synth = _alloc_synth_ip(host)
                     return [(_socket.AF_INET, _socket.SOCK_STREAM, _socket.IPPROTO_TCP, "", (synth, p))]
+                if family == _socket.AF_INET6 and type in (0, _socket.SOCK_STREAM):
+                    raise _socket.gaierror(_socket.EAI_NONAME, "IPv6 resolution deferred to outbound proxy")
         return _orig_getaddrinfo(host, port, family, type, proto, flags)
 
     def _argusai_gethostbyname(hostname):
@@ -764,52 +766,75 @@ def resolve_shim_python_executable(sandbox_root: Path | None = None) -> str:
         )
         if venv_py.is_file():
             return str(venv_py)
-    if not getattr(sys, "frozen", False) and sys.executable:
+    from argusai.core.infra.runtime_exec import frozen_self_executable, is_frozen_runtime
+
+    frozen = is_frozen_runtime()
+    if not frozen and sys.executable:
         return sys.executable
-    return shutil.which("python3") or shutil.which("python") or sys.executable
+    frozen_paths: set[Path] = set()
+    if frozen:
+        for raw in (sys.executable, frozen_self_executable()):
+            if raw:
+                try:
+                    frozen_paths.add(Path(raw).resolve())
+                except OSError:
+                    pass
+    for name in ("python3", "python"):
+        candidate = shutil.which(name)
+        if not candidate:
+            continue
+        try:
+            if Path(candidate).resolve() in frozen_paths:
+                continue
+        except OSError:
+            pass
+        return candidate
+    return ""
 
 
 def _ensure_proxy_inject_bundle(base_dir: Path, python_exe: str, relay_host: str, relay_port: int, bypass_csv: str) -> dict[str, Path]:
-    """Write/update the Node preload hook, curlrc, and PATH shims under ``base_dir/.proxy-inject``."""
+    """Write/update the Node preload hook, curlrc, and optional PATH shims under ``base_dir/.proxy-inject``."""
     inject_root = Path(base_dir) / PROXY_INJECT_DIRNAME
     bin_dir = inject_root / "bin"
     curl_home = inject_root / "curl_home"
-    bin_dir.mkdir(parents=True, exist_ok=True)
+    inject_root.mkdir(parents=True, exist_ok=True)
     curl_home.mkdir(parents=True, exist_ok=True)
 
     node_hook = inject_root / "node_proxy_hook.cjs"
     if not node_hook.exists() or node_hook.read_text(encoding="utf-8", errors="replace") != NODE_PROXY_PRELOAD_CJS:
         node_hook.write_text(NODE_PROXY_PRELOAD_CJS, encoding="utf-8", newline="\n")
 
-    shim_py = inject_root / "argusai_proxy_shim.py"
-    if not shim_py.exists() or shim_py.read_text(encoding="utf-8", errors="replace") != SHIM_HELPER_PY:
-        shim_py.write_text(SHIM_HELPER_PY, encoding="utf-8", newline="\n")
-        try:
-            shim_py.chmod(0o755)
-        except OSError:
-            pass
-
     curlrc_content = f"proxy = http://{relay_host}:{relay_port}\nnoproxy = {bypass_csv}\n"
     curlrc = curl_home / ".curlrc"
     if not curlrc.exists() or curlrc.read_text(encoding="utf-8", errors="replace") != curlrc_content:
         curlrc.write_text(curlrc_content, encoding="utf-8", newline="\n")
 
-    is_win = platform.system().lower().startswith("win")
-    for cmd in _SHIMMED_COMMANDS:
-        if is_win:
-            wrapper = bin_dir / f"{cmd}.cmd"
-            body = f'@echo off\r\n"{python_exe}" "{shim_py}" {cmd} %*\r\n'
-            if not wrapper.exists() or wrapper.read_text(encoding="utf-8", errors="replace") != body:
-                wrapper.write_text(body, encoding="utf-8", newline="")
-        else:
-            wrapper = bin_dir / cmd
-            body = f'#!/bin/sh\nexec "{python_exe}" "{shim_py}" {cmd} "$@"\n'
-            if not wrapper.exists() or wrapper.read_text(encoding="utf-8", errors="replace") != body:
-                wrapper.write_text(body, encoding="utf-8", newline="\n")
-                try:
-                    wrapper.chmod(0o755)
-                except OSError:
-                    pass
+    shim_py = inject_root / "argusai_proxy_shim.py"
+    if python_exe:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        if not shim_py.exists() or shim_py.read_text(encoding="utf-8", errors="replace") != SHIM_HELPER_PY:
+            shim_py.write_text(SHIM_HELPER_PY, encoding="utf-8", newline="\n")
+            try:
+                shim_py.chmod(0o755)
+            except OSError:
+                pass
+
+        is_win = platform.system().lower().startswith("win")
+        for cmd in _SHIMMED_COMMANDS:
+            if is_win:
+                wrapper = bin_dir / f"{cmd}.cmd"
+                body = f'@echo off\r\n"{python_exe}" "{shim_py}" {cmd} %*\r\n'
+                if not wrapper.exists() or wrapper.read_text(encoding="utf-8", errors="replace") != body:
+                    wrapper.write_text(body, encoding="utf-8", newline="")
+            else:
+                wrapper = bin_dir / cmd
+                body = f'#!/bin/sh\nexec "{python_exe}" "{shim_py}" {cmd} "$@"\n'
+                if not wrapper.exists() or wrapper.read_text(encoding="utf-8", errors="replace") != body:
+                    wrapper.write_text(body, encoding="utf-8", newline="\n")
+                    try:
+                        wrapper.chmod(0o755)
+                    except OSError:
+                        pass
 
     return {
         "root": inject_root,
@@ -882,26 +907,36 @@ def apply_shell_proxy_injection(
         "strict_sandbox_net": bool(effective.strict_sandbox_net),
     }
     if sandbox_root is not None:
-        py_exe = str(python_executable or sys.executable)
+        root_path = Path(sandbox_root)
+        py_exe = str(python_executable or "").strip() or resolve_shim_python_executable(root_path)
         try:
-            paths = _ensure_proxy_inject_bundle(Path(sandbox_root), py_exe, relay.host, relay.port, bypass_csv)
-            out_env["ARGUSAI_PROXY_SHIM_DIR"] = str(paths["bin"])
+            if not py_exe:
+                log.warning(
+                    "No non-frozen Python interpreter found; skipping shell proxy CLI shims (keeping env vars and NODE_OPTIONS)"
+                )
+            paths = _ensure_proxy_inject_bundle(root_path, py_exe, relay.host, relay.port, bypass_csv)
             out_env["CURL_HOME"] = str(paths["curl_home"])
-            # Prepend .proxy-inject/bin to PATH (deduplicated)
-            existing_path = out_env.get("PATH", "")
-            bin_str = str(paths["bin"])
-            if bin_str not in existing_path.split(os.pathsep):
-                out_env["PATH"] = bin_str + (os.pathsep + existing_path if existing_path else "")
-            # Append Node preload --require
-            req_flag = f'--require "{paths["node_hook"]}"' if " " in str(paths["node_hook"]) else f'--require {paths["node_hook"]}'
+            # Append Node preload --require (use POSIX slashes on Windows so quotes don't parse backslashes as escapes)
+            is_win = os.name == "nt" or platform.system().lower().startswith("win")
+            node_hook_str = paths["node_hook"].as_posix() if is_win else str(paths["node_hook"])
+            req_flag = f'--require "{node_hook_str}"' if " " in node_hook_str else f"--require {node_hook_str}"
             existing_node = str(out_env.get("NODE_OPTIONS") or "").strip()
             if "node_proxy_hook.cjs" not in existing_node:
                 out_env["NODE_OPTIONS"] = f"{existing_node} {req_flag}".strip()
-            # Git SSH over proxy tunnel
-            shim_py = paths["shim_py"]
-            out_env.setdefault("GIT_SSH_COMMAND", f'ssh -o ProxyCommand="\\"{py_exe}\\" \\"{shim_py}\\" --tunnel %h %p"')
-            meta["shim_dir"] = bin_str
             meta["node_hook"] = str(paths["node_hook"])
+            if py_exe:
+                out_env["ARGUSAI_PROXY_SHIM_DIR"] = str(paths["bin"])
+                # Prepend .proxy-inject/bin to PATH (deduplicated)
+                existing_path = out_env.get("PATH", "")
+                bin_str = str(paths["bin"])
+                if bin_str not in existing_path.split(os.pathsep):
+                    out_env["PATH"] = bin_str + (os.pathsep + existing_path if existing_path else "")
+                # Git SSH over proxy tunnel (balanced outer + escaped inner quotes for sh -c)
+                shim_py = paths["shim_py"]
+                py_ssh = Path(py_exe).as_posix() if is_win else py_exe
+                shim_ssh = shim_py.as_posix() if is_win else str(shim_py)
+                out_env.setdefault("GIT_SSH_COMMAND", f'ssh -o ProxyCommand="\\"{py_ssh}\\" \\"{shim_ssh}\\" --tunnel %h %p"')
+                meta["shim_dir"] = bin_str
         except Exception as exc:
             log.warning("Failed to prepare shell proxy injection bundle: %s", exc)
     return out_env, meta

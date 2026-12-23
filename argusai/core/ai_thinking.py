@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 EFFORT_LEVELS = ("auto", "none", "minimal", "low", "medium", "high", "xhigh", "max")
 DEFAULT_EFFORT = "high"
@@ -64,14 +65,57 @@ EFFORT_ALIASES: dict[str, str] = {
 # Anthropic extended-thinking token caps when the user picked a named level.
 # ``high`` / ``auto`` keep the settings budget so today's default (1024) is unchanged.
 _EFFORT_BUDGET: dict[str, int | None] = {
-    "none": 256,
-    "minimal": 512,
+    "none": 1024,
+    "minimal": 1024,
     "low": 1024,
     "medium": 4096,
     "high": None,
     "xhigh": 16384,
     "max": 32000,
 }
+
+_OPENAI_THINKING_MODEL_HINTS = (
+    "deepseek",
+    "glm",
+    "zhipu",
+    "chatglm",
+    "qwen",
+    "qwq",
+    "qvq",
+    "kimi",
+    "moonshot",
+    "doubao",
+    "seed-",
+    "hunyuan",
+    "ernie",
+    "baichuan",
+    "minimax",
+)
+_OPENAI_THINKING_HOST_HINTS = (
+    "deepseek.com",
+    "bigmodel.cn",
+    "z.ai",
+    "dashscope.aliyuncs.com",
+    "dashscope-intl.aliyuncs.com",
+    "siliconflow.cn",
+    "siliconflow.com",
+    "moonshot.cn",
+    "moonshot.ai",
+    "volces.com",
+    "minimaxi.com",
+    "minimax.chat",
+    "minimax.io",
+    "stepfun.com",
+    "baichuan-ai.com",
+    "hunyuan.cloud.tencent.com",
+)
+_NO_OPENAI_THINKING_HOST_HINTS = (
+    "api.openai.com",
+    "openai.azure.com",
+    "api.groq.com",
+    "api.x.ai",
+    "generativelanguage.googleapis.com",
+)
 
 _ADAPTIVE_NAME_HINTS = ("mythos", "fable")
 _CLAUDE_FAMILY = re.compile(
@@ -105,7 +149,7 @@ def resolve_thinking_budget(effort: str, settings_budget: int) -> int:
         tokens = int(raw or 1024)
     except (TypeError, ValueError):
         tokens = 1024
-    return max(256, min(tokens, 64000))
+    return max(1024, min(tokens, 64000))
 
 
 def _claude_generation(model: str) -> tuple[int, int] | None:
@@ -147,6 +191,26 @@ def detect_thinking_wire(protocol: str, model: str) -> str:
     if proto == "anthropic":
         return detect_anthropic_thinking_wire(model)
     return WIRE_OPENAI
+
+
+def _host_matches_suffix(host: str, suffixes: tuple[str, ...]) -> bool:
+    clean = (host or "").strip().lower().rstrip(".")
+    if not clean:
+        return False
+    return any(clean == suffix or clean.endswith("." + suffix) for suffix in suffixes)
+
+
+def _supports_openai_thinking_field(model: str, base_url: str = "") -> bool:
+    """True only for OpenAI-compatible vendors known to accept ``thinking: {type}``."""
+    host = (urlparse(base_url).hostname or "").lower() if base_url else ""
+    if _host_matches_suffix(host, _NO_OPENAI_THINKING_HOST_HINTS):
+        return False
+    name = (model or "").lower()
+    if any(tag in name for tag in ("gpt-", "grok", "gemini", "llama", "mixtral")) or _is_o_series(name):
+        return False
+    if _host_matches_suffix(host, _OPENAI_THINKING_HOST_HINTS):
+        return True
+    return any(hint in name for hint in _OPENAI_THINKING_MODEL_HINTS)
 
 
 def _is_o_series(model: str) -> bool:
@@ -193,15 +257,19 @@ def map_openai_reasoning_effort(model: str, effort: str) -> str | None:
             "xhigh": high_cap,
             "max": high_cap,
         }[normalized]
+    if normalized == "max":
+        return "high"
     return normalized
 
 
-def map_anthropic_effort(effort: str) -> str | None:
+def map_anthropic_effort(effort: str, *, wire: str = "") -> str | None:
     normalized = normalize_thinking_effort(effort)
     if normalized == "auto":
         return None
     if normalized in {"none", "minimal"}:
         return "low"
+    if wire == WIRE_ANTHROPIC_BUDGET_EFFORT and normalized in {"xhigh", "max"}:
+        return "high"
     return normalized
 
 
@@ -222,15 +290,19 @@ def apply_openai_thinking(
     *,
     model: str = "",
     effort: str = DEFAULT_EFFORT,
+    base_url: str = "",
 ) -> None:
     """Mutate an OpenAI-compatible chat body. ``extra_body`` already merged."""
+    supports_thinking = _supports_openai_thinking_field(model, base_url)
     if thinking_enabled is False or normalize_thinking_effort(effort) == "none":
-        body["thinking"] = {"type": "disabled"}
+        if supports_thinking or "thinking" in body:
+            body["thinking"] = {"type": "disabled"}
         body.pop("reasoning_effort", None)
         return
     if thinking_enabled is not True:
         return
-    body.setdefault("thinking", {"type": "enabled"})
+    if supports_thinking:
+        body.setdefault("thinking", {"type": "enabled"})
     mapped = map_openai_reasoning_effort(model, effort)
     if mapped:
         body.setdefault("reasoning_effort", mapped)
@@ -252,11 +324,16 @@ def apply_anthropic_thinking(
     if thinking_enabled is not True:
         return
     wire = detect_anthropic_thinking_wire(model)
-    mapped = map_anthropic_effort(normalized)
+    mapped = map_anthropic_effort(normalized, wire=wire)
     budget = resolve_thinking_budget(normalized, budget_tokens)
     max_tokens_raw = body.get("max_tokens")
-    if isinstance(max_tokens_raw, int) and max_tokens_raw > 256 and budget >= max_tokens_raw:
-        budget = max(256, max_tokens_raw - 1024) if max_tokens_raw > 1280 else max(256, max_tokens_raw - 1)
+    if wire in {WIRE_ANTHROPIC_BUDGET, WIRE_ANTHROPIC_BUDGET_EFFORT}:
+        if isinstance(max_tokens_raw, int) and max_tokens_raw <= 1024:
+            if "thinking" not in body:
+                body["thinking"] = {"type": "disabled"}
+            return
+        if isinstance(max_tokens_raw, int) and budget >= max_tokens_raw:
+            budget = max(1024, max_tokens_raw - 1024) if max_tokens_raw > 2048 else max(1024, max_tokens_raw - 1)
     if "thinking" not in body:
         if wire == WIRE_ANTHROPIC_ADAPTIVE:
             body["thinking"] = {"type": "adaptive"}

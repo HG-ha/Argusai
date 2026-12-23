@@ -1052,6 +1052,9 @@ def team_add_member(
     model: str | None = None,
     approval_mode: str = "leader_auto",
     allow_web_search: bool = True,
+    backend: str = "native",
+    runtime_id: str = "",
+    use_worktree: bool = False,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Recruit one member into a standing team. The member waits for the first command.
@@ -1071,6 +1074,9 @@ def team_add_member(
             "model": str(model or ""),
             "approval_mode": str(approval_mode or "leader_auto"),
             "allow_web_search": bool(allow_web_search),
+            "backend": str(backend or "native").strip().lower(),
+            "runtime_id": str(runtime_id or "").strip(),
+            "use_worktree": bool(use_worktree),
         },
     )
 

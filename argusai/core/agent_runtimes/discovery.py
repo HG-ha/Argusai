@@ -14,48 +14,79 @@ from .config import runtime_configs
 from .models import AgentRuntimeConfig, AgentRuntimeProbe
 
 
+def _nvm_version_sort_key(path: Path) -> tuple[tuple[int, ...], int, str]:
+    """Parse an nvm node dir name so semver ordering puts v22.x ahead of v9.x."""
+    name = path.name.lstrip("vV")
+    core = name.split("-", 1)[0].split("+", 1)[0]
+    parts: list[int] = []
+    for piece in core.split("."):
+        if piece.isdigit():
+            parts.append(int(piece))
+        else:
+            break
+    is_release = 0 if "-" in name else 1
+    return (tuple(parts), is_release, path.name)
+
+
+def _normalize_command_path(path: str | Path) -> str:
+    """Keep symlink paths unresolved so Volta/asdf/mise shims preserve argv[0]."""
+    raw = str(Path(path).expanduser())
+    return raw if os.path.isabs(raw) else os.path.abspath(raw)
+
+
 def _candidate_runtime_bin_dirs() -> list[Path]:
     """Return common user and package-manager bin dirs missing from GUI PATH."""
-    home = Path.home()
+    try:
+        home: Path | None = Path.home()
+    except (RuntimeError, OSError):
+        home = None
     if os.name == "nt":
-        candidates: list[Path] = [home / ".local" / "bin", home / ".cargo" / "bin", home / ".bun" / "bin"]
+        candidates: list[Path] = []
+        if home is not None:
+            candidates.extend([home / ".local" / "bin", home / ".cargo" / "bin", home / ".bun" / "bin"])
         appdata = os.environ.get("APPDATA", "").strip()
         if appdata:
             candidates.append(Path(appdata) / "npm")
         return candidates
 
-    candidates = [
-        home / ".local" / "bin",
-        home / ".gemini" / "antigravity" / "bin",
-        home / ".opencode" / "bin",
-        home / ".kimi" / "bin",
-        home / ".npm-global" / "bin",
-        home / ".pnpm-home",
-        home / ".local" / "share" / "pnpm",
-        home / ".volta" / "bin",
-        home / ".asdf" / "shims",
-        home / ".mise" / "shims",
-        home / ".local" / "share" / "mise" / "shims",
-        home / ".cargo" / "bin",
-        home / ".bun" / "bin",
-        home / "go" / "bin",
-    ]
-    if sys.platform == "darwin":
+    candidates = []
+    if home is not None:
         candidates.extend([
-            home / "Library" / "Application Support" / "Antigravity" / "bin",
-            home / "Library" / "pnpm",
+            home / ".local" / "bin",
+            home / ".gemini" / "antigravity" / "bin",
+            home / ".opencode" / "bin",
+            home / ".kimi" / "bin",
+            home / ".npm-global" / "bin",
+            home / ".pnpm-home",
+            home / ".local" / "share" / "pnpm",
+            home / ".volta" / "bin",
+            home / ".asdf" / "shims",
+            home / ".mise" / "shims",
+            home / ".local" / "share" / "mise" / "shims",
+            home / ".cargo" / "bin",
+            home / ".bun" / "bin",
+            home / "go" / "bin",
+        ])
+    if sys.platform == "darwin":
+        if home is not None:
+            candidates.extend([
+                home / "Library" / "Application Support" / "Antigravity" / "bin",
+                home / "Library" / "pnpm",
+            ])
+        candidates.extend([
             Path("/opt/homebrew/bin"),
             Path("/opt/homebrew/sbin"),
         ])
     candidates.extend([Path("/usr/local/bin"), Path("/usr/local/sbin")])
 
-    nvm_versions = home / ".nvm" / "versions" / "node"
-    if nvm_versions.is_dir():
-        try:
-            for version_dir in sorted(nvm_versions.iterdir(), reverse=True):
-                candidates.append(version_dir / "bin")
-        except OSError:
-            pass
+    if home is not None:
+        nvm_versions = home / ".nvm" / "versions" / "node"
+        if nvm_versions.is_dir():
+            try:
+                for version_dir in sorted(nvm_versions.iterdir(), key=_nvm_version_sort_key, reverse=True):
+                    candidates.append(version_dir / "bin")
+            except OSError:
+                pass
     return candidates
 
 
@@ -127,13 +158,23 @@ def probe_agent_runtime(
     if is_explicit_absolute(command):
         candidate = Path(command).expanduser()
         if candidate.is_file():
+            if os.name != "nt" and not os.access(candidate, os.X_OK):
+                return AgentRuntimeProbe(
+                    runtime_id=runtime.id,
+                    available=False,
+                    enabled=True,
+                    backend=runtime.backend,
+                    command=command,
+                    error_code="agent_runtime_not_executable",
+                    error=f"configured runtime command is not executable: {command}",
+                )
             return AgentRuntimeProbe(
                 runtime_id=runtime.id,
                 available=True,
                 enabled=True,
                 backend=runtime.backend,
                 command=command,
-                resolved_command=str(candidate.resolve()),
+                resolved_command=_normalize_command_path(candidate),
                 source="configured",
             )
         return AgentRuntimeProbe(
@@ -166,7 +207,7 @@ def probe_agent_runtime(
             enabled=True,
             backend=runtime.backend,
             command=command,
-            resolved_command=str(Path(resolved).expanduser().resolve()),
+            resolved_command=_normalize_command_path(resolved),
             source="path",
         )
     # Cursor installs historically used either `agent` or `cursor-agent`.
@@ -180,7 +221,7 @@ def probe_agent_runtime(
                     enabled=True,
                     backend=runtime.backend,
                     command=alias,
-                    resolved_command=str(Path(alias_resolved).expanduser().resolve()),
+                    resolved_command=_normalize_command_path(alias_resolved),
                     source="path-alias",
                 )
     return AgentRuntimeProbe(

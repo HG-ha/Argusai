@@ -348,8 +348,19 @@ def desktop_launch_app(
             if argv:
                 cmd.append("--args")
                 cmd.extend(argv)
-            proc = subprocess.Popen(cmd, close_fds=True)
-            return {"ok": True, "name": app, "method": "open", "pid": proc.pid}
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                close_fds=True,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or f"open exited with status {proc.returncode}").strip()[:500]
+                return {"ok": False, "name": app, "method": "open", "exit_code": int(proc.returncode), "error": err}
+            return {"ok": True, "name": app, "method": "open"}
         return {"ok": False, "error": "desktop app launching is not implemented on this OS"}
     except Exception as e:
         return {"ok": False, "error": str(e), "name": app_name}
@@ -420,9 +431,16 @@ def desktop_observe(
     if mode in ("programs", "all"):
         out["programs"] = dc.running_programs_summary()
     if screenshot:
-        root = Path(_session_sandbox_root(api, kwargs))
-        rel = str(screenshot_path or "").strip() or f"_media/desktop-{int(time.time())}.jpg"
-        target = root / rel
+        default_rel = f"_media/desktop-{int(time.time())}.jpg"
+        raw_rel = str(screenshot_path or "").strip() or default_rel
+        try:
+            target, path_kind, sandbox_root = _resolve_session_output_path(api, kwargs, raw_rel, default_rel)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if path_kind != "session_sandbox":
+            return {"ok": False, "error": "screenshot_path must stay inside the session sandbox"}
+        root = Path(sandbox_root).resolve()
+        rel = target.relative_to(root).as_posix()
         hwnd_i = int(hwnd or 0)
         # -1 = auto from the surface being captured (one monitor, one window,
         # or the stitched virtual desktop). Cap at 3840 so 8K dumps stay small.

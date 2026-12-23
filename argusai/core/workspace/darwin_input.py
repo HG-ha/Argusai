@@ -18,15 +18,31 @@ kCGEventRightMouseDown = 3
 kCGEventRightMouseUp = 4
 kCGMouseButtonLeft = 0
 kCGMouseButtonRight = 1
+kCGEventFlagMaskShift = 1 << 17
+kCGEventFlagMaskControl = 1 << 18
+kCGEventFlagMaskAlternate = 1 << 19
 kCGEventFlagMaskCommand = 1 << 20
 
 # Virtual key codes (ANSI)
 kVK_Command = 0x37
+kVK_Shift = 0x38
+kVK_Option = 0x3A
+kVK_Control = 0x3B
 kVK_ANSI_V = 0x09
 kVK_Return = 0x24
 kVK_Space = 0x31
+kVK_Delete = 0x33
 kVK_Escape = 0x35
 kVK_Tab = 0x30
+kVK_ForwardDelete = 0x75
+kVK_Home = 0x73
+kVK_PageUp = 0x74
+kVK_End = 0x77
+kVK_PageDown = 0x79
+kVK_LeftArrow = 0x7B
+kVK_RightArrow = 0x7C
+kVK_DownArrow = 0x7D
+kVK_UpArrow = 0x7E
 
 def _accessibility_denied(*, prompt: bool) -> tuple[bool, str, dict[str, Any] | None]:
     from argusai.core.workspace import darwin_permissions as dp
@@ -226,17 +242,53 @@ _DARWIN_KEY_CODES: dict[str, int] = {
     "u": 0x20,
     "i": 0x22,
     "p": 0x23,
+    "l": 0x25,
+    "j": 0x26,
+    "k": 0x28,
+    "n": 0x2D,
+    "m": 0x2E,
     "enter": kVK_Return,
     "return": kVK_Return,
     "space": kVK_Space,
+    "backspace": kVK_Delete,
+    "delete": kVK_ForwardDelete,
+    "del": kVK_ForwardDelete,
+    "forwarddelete": kVK_ForwardDelete,
     "esc": kVK_Escape,
     "escape": kVK_Escape,
     "tab": kVK_Tab,
+    "left": kVK_LeftArrow,
+    "right": kVK_RightArrow,
+    "down": kVK_DownArrow,
+    "up": kVK_UpArrow,
+    "home": kVK_Home,
+    "end": kVK_End,
+    "pageup": kVK_PageUp,
+    "pagedown": kVK_PageDown,
+    "f1": 0x7A,
+    "f2": 0x78,
+    "f3": 0x63,
+    "f4": 0x76,
+    "f5": 0x60,
+    "f6": 0x61,
+    "f7": 0x62,
+    "f8": 0x64,
+    "f9": 0x65,
+    "f10": 0x6D,
+    "f11": 0x67,
+    "f12": 0x6F,
 }
 _DARWIN_MODIFIER_CODES: dict[str, tuple[int, int]] = {
     "cmd": (kVK_Command, kCGEventFlagMaskCommand),
     "command": (kVK_Command, kCGEventFlagMaskCommand),
     "meta": (kVK_Command, kCGEventFlagMaskCommand),
+    "super": (kVK_Command, kCGEventFlagMaskCommand),
+    "ctrl": (kVK_Control, kCGEventFlagMaskControl),
+    "control": (kVK_Control, kCGEventFlagMaskControl),
+    "alt": (kVK_Option, kCGEventFlagMaskAlternate),
+    "option": (kVK_Option, kCGEventFlagMaskAlternate),
+    "opt": (kVK_Option, kCGEventFlagMaskAlternate),
+    "shift": (kVK_Shift, kCGEventFlagMaskShift),
 }
 
 

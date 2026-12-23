@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .acp_runtime import ACPAgentProcess
+from .acp_runtime import ACPAgentProcess, terminate_process_tree_sync
 from .models import AgentRuntimeConfig
 
 PoolKey = tuple[str, str, str]  # (runtime_id, cwd, owner_key)
@@ -85,6 +85,25 @@ def _is_process_alive(process: Any) -> bool:
     if has_proc_attr:
         return False
     return True
+
+
+def _force_terminate_process_sync(process: Any) -> None:
+    """Synchronously terminate a pooled ACP process whose owning loop cannot run."""
+    _clear_process_callbacks(process)
+    raw_process = getattr(process, "process", None)
+    own_pgid = bool(getattr(process, "_own_process_group", False))
+    if raw_process is not None:
+        with contextlib.suppress(Exception):
+            terminate_process_tree_sync(raw_process, assume_group_leader=own_pgid)
+    if hasattr(process, "process"):
+        with contextlib.suppress(Exception):
+            process.process = None
+    if hasattr(process, "connection"):
+        with contextlib.suppress(Exception):
+            process.connection = None
+    if hasattr(process, "_own_process_group"):
+        with contextlib.suppress(Exception):
+            process._own_process_group = False
 
 
 async def _safe_close_process(process: Any) -> None:
@@ -209,8 +228,13 @@ class ACPRuntimePool:
             await _safe_close_process(process)
             return
         if _is_real_loop(owner_loop) and not _is_loop_closed(owner_loop) and _is_loop_running(owner_loop):
-            with contextlib.suppress(Exception):
-                asyncio.run_coroutine_threadsafe(_safe_close_process(process), owner_loop)
+            try:
+                future = asyncio.run_coroutine_threadsafe(_safe_close_process(process), owner_loop)
+                await asyncio.wait_for(asyncio.wrap_future(future), timeout=2.0)
+            except Exception:
+                await asyncio.to_thread(_force_terminate_process_sync, process)
+            return
+        await asyncio.to_thread(_force_terminate_process_sync, process)
 
     async def acquire(
         self,
@@ -457,6 +481,10 @@ def shutdown_acp_runtime_pool() -> None:
                 current_loop.create_task(_safe_close_process(entry.process))
             continue
         if _is_real_loop(owner_loop) and not _is_loop_closed(owner_loop) and _is_loop_running(owner_loop):
-            with contextlib.suppress(Exception):
+            try:
                 future = asyncio.run_coroutine_threadsafe(_safe_close_process(entry.process), owner_loop)
                 future.result(timeout=2.0)
+            except Exception:
+                _force_terminate_process_sync(entry.process)
+            continue
+        _force_terminate_process_sync(entry.process)

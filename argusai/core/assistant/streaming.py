@@ -946,7 +946,7 @@ _CONFIRM_TOOLS = _WRITE_TOOLS | {
     "pcap_summary", "pcap_filter", "pcap_http_extract",
     # Document parse may upload sandbox files to MinerU when enabled.
     "parse_document",
-    "syft_run_inventory", "trivy_run_scan", "osv_run_scan",
+    "syft_run_inventory", "syft_generate_sbom", "trivy_run_scan", "osv_run_scan",
     "trivy_cloud_scan", "prowler_cloud_scan", "kubectl_readonly_run",
     "trivy_iac_scan", "checkov_run_scan", "appium_status", "ad_certipy_find_run",
     "wireless_wlan_inventory",

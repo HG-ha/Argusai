@@ -258,12 +258,14 @@ def test_skill_search_cjk_bigrams_and_cli_skills(tmp_path: Path, monkeypatch) ->
     assert "cjk-demo" in cli_res.output
 
 
-def test_agent_skill_management_tools_and_policy(tmp_path: Path) -> None:
+def test_agent_skill_management_tools_and_policy(tmp_path: Path, monkeypatch) -> None:
+    from argusai.gui import live_push
+
     prev_user = skill_store._ACTIVE_USER_DIR
     try:
         events: list[tuple[str, dict]] = []
         api = _fake_api(tmp_path)
-        api._emit_live_event = lambda ch, payload: events.append((ch, payload))
+        monkeypatch.setattr(live_push, "push_ui", lambda ch, payload=None: events.append((ch, payload or {})))
         reg = build_tool_registry(api=api, allow_web_search=True)
         for name in ("skill_save", "skill_save_file", "skill_delete", "skill_set_enabled"):
             assert name in reg._tools
@@ -307,12 +309,13 @@ def test_agent_skill_management_tools_and_policy(tmp_path: Path) -> None:
 def test_agent_skill_marketplace_tools_and_policy(tmp_path: Path, monkeypatch) -> None:
     from argusai.core.assistant.subagent import _AGENT_CONTROL_TOOLS
     from argusai.core.infra import skill_registry
+    from argusai.gui import live_push
 
     prev_user = skill_store._ACTIVE_USER_DIR
     try:
         events: list[tuple[str, dict]] = []
         api = _fake_api(tmp_path)
-        api._emit_live_event = lambda ch, payload: events.append((ch, payload))
+        monkeypatch.setattr(live_push, "push_ui", lambda ch, payload=None: events.append((ch, payload or {})))
         reg = build_tool_registry(api=api, allow_web_search=True)
 
         assert "skill_marketplace_search" in reg._tools

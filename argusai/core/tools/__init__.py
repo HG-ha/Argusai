@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 from typing import Any
 
 from .common import *
@@ -81,13 +82,27 @@ _MODULES = [
     _document_parse,
 ]
 
-# Registry of all executors keyed by stable tool name. Keep this contract
-# identical to the former argusai.core._tools.EXECUTORS globals() scan.
+# Registry of all executors keyed by stable tool name. Only register real tool
+# callables defined inside each tool module (accepting ``api``), never imported
+# helper functions or classes leaked into the module namespace.
 EXECUTORS: dict[str, Any] = {}
 for _module in _MODULES:
     for _name, _obj in vars(_module).items():
-        if callable(_obj) and not _name.startswith("_") and _name not in {"Any", "Path"}:
-            EXECUTORS[_name] = _obj
+        if (
+            _name.startswith("_")
+            or _name in {"Any", "Path"}
+            or not callable(_obj)
+            or inspect.isclass(_obj)
+            or getattr(_obj, "__module__", None) != _module.__name__
+        ):
+            continue
+        try:
+            _params = list(inspect.signature(_obj).parameters)
+        except (TypeError, ValueError):
+            continue
+        if not _params or _params[0] != "api":
+            continue
+        EXECUTORS[_name] = _obj
 
 # Re-export private helpers used by the assistant runtime and a few legacy
 # call sites. This intentionally mirrors the old single-module namespace.

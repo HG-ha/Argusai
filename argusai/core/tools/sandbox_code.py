@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .case_mcp import artifact_add, evidence_add
 from .common import *
 
 # ``_session_sandbox_root`` / ``_resolve_session_output_path`` /

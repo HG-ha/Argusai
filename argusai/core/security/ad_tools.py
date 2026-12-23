@@ -34,6 +34,15 @@ def _blocked(reason: str, error: str, **extra: Any) -> dict[str, Any]:
     }
 
 
+def _which(command: str) -> str | None:
+    from argusai.core.agent_runtimes.discovery import effective_runtime_path
+
+    try:
+        return shutil.which(command, path=effective_runtime_path())
+    except TypeError:
+        return shutil.which(command)
+
+
 def ad_tool_inventory() -> dict[str, Any]:
     """Probe supported AD report/query tools without executing them."""
     commands = {
@@ -44,7 +53,7 @@ def ad_tool_inventory() -> dict[str, Any]:
     }
     tools: dict[str, dict[str, Any]] = {}
     for name, candidates in commands.items():
-        path = next((str(shutil.which(command) or "") for command in candidates if shutil.which(command)), "")
+        path = next((str(found) for command in candidates if (found := _which(command))), "")
         tools[name] = {"installed": bool(path), "path": path}
     return {
         "ok": True,
@@ -72,7 +81,7 @@ def certipy_find_plan(
     user = str(username or "").strip()
     if user and any(ch in user for ch in ("\n", "\r", "\x00")):
         return _blocked("invalid_input", "username contains control characters")
-    path = str(shutil.which("certipy") or "")
+    path = str(_which("certipy") or "")
     if not path:
         return _blocked(
             "tool_unavailable",

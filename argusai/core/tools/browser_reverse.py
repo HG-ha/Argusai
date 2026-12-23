@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .common import *
+from .kb_tasks import _truncate_text_field
 
 async def http_probe(api: Any, url: str = "", scope: str = "", method: str = "GET", body: str = "", **kwargs: Any) -> dict[str, Any]:
     """Run a temporary scoped HTTP probe."""

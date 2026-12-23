@@ -105,9 +105,27 @@ if sys.platform == "win32":
     _user32.DispatchMessageW.restype = ctypes.c_ssize_t
     _user32.PostQuitMessage.argtypes = [ctypes.c_int]
     _user32.PostMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
+    _user32.PostMessageW.restype = wintypes.BOOL
     _user32.DestroyWindow.argtypes = [wintypes.HWND]
+    _user32.DestroyWindow.restype = wintypes.BOOL
+    _user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    _user32.ShowWindow.restype = wintypes.BOOL
+    _user32.DestroyIcon.argtypes = [wintypes.HANDLE]
+    _user32.DestroyIcon.restype = wintypes.BOOL
+    _user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    _user32.LoadImageW.restype = wintypes.HANDLE
+    _user32.LoadIconW.argtypes = [wintypes.HINSTANCE, ctypes.c_void_p]
+    _user32.LoadIconW.restype = wintypes.HANDLE
     _user32.CreatePopupMenu.restype = wintypes.HMENU
     _user32.AppendMenuW.argtypes = [wintypes.HMENU, ctypes.c_uint, ctypes.c_uint, wintypes.LPCWSTR]
+    _user32.AppendMenuW.restype = wintypes.BOOL
     _user32.TrackPopupMenu.argtypes = [
         wintypes.HMENU,
         ctypes.c_uint,
@@ -119,8 +137,11 @@ if sys.platform == "win32":
     ]
     _user32.TrackPopupMenu.restype = ctypes.c_int
     _user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    _user32.DestroyMenu.restype = wintypes.BOOL
     _user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    _user32.GetCursorPos.restype = wintypes.BOOL
     _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    _user32.SetForegroundWindow.restype = wintypes.BOOL
     _user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
     _user32.RegisterWindowMessageW.restype = wintypes.UINT
     _user32.ChangeWindowMessageFilterEx.argtypes = [
@@ -138,10 +159,24 @@ if sys.platform == "win32":
     _kernel32.GetModuleHandleW.restype = wintypes.HINSTANCE
     _kernel32.SetLastError.argtypes = [wintypes.DWORD]
     _kernel32.GetLastError.restype = wintypes.DWORD
+    _kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    _kernel32.CreateMutexW.restype = wintypes.HANDLE
+    _kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    _kernel32.ReleaseMutex.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
     _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     _kernel32.WaitForSingleObject.restype = wintypes.DWORD
     _shell32.Shell_NotifyIconW.argtypes = [ctypes.c_uint32, ctypes.c_void_p]
     _shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+    _shell32.ExtractIconExW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        wintypes.UINT,
+    ]
+    _shell32.ExtractIconExW.restype = wintypes.UINT
 
 ShowFn = Callable[[], None]
 QuitFn = Callable[[], None]
@@ -227,13 +262,23 @@ class TrayController:
         return bool(self._impl is not None and getattr(self._impl, "_icon_added", False))
 
     def stop(self) -> None:
-        if self._impl is None:
-            return
-        try:
-            self._impl.remove()
-        except Exception:
-            log.debug("gui.tray remove failed", exc_info=True)
-        self._impl = None
+        if self._impl is not None:
+            try:
+                self._impl.remove()
+            except Exception:
+                log.debug("gui.tray remove failed", exc_info=True)
+            self._impl = None
+        mutex = self._mutex
+        self._mutex = None
+        if mutex and _kernel32 is not None:
+            try:
+                _kernel32.ReleaseMutex(mutex)
+            except Exception:
+                pass
+            try:
+                _kernel32.CloseHandle(mutex)
+            except Exception:
+                pass
 
     def _dispatch_show(self) -> None:
         if self._show is None:
@@ -247,7 +292,7 @@ class TrayController:
 
 
 def _win_claim_mutex(controller: TrayController) -> bool:
-    kernel32 = ctypes.windll.kernel32
+    kernel32 = _kernel32 or ctypes.windll.kernel32
     handle = kernel32.CreateMutexW(None, True, _MUTEX_NAME)
     if not handle:
         return True
@@ -330,7 +375,7 @@ def _find_tray_window() -> int:
 def _win_request_show() -> bool:
     hwnd = _find_tray_window()
     if not hwnd:
-        user32 = ctypes.windll.user32
+        user32 = _user32 or ctypes.windll.user32
         hwnd = user32.FindWindowW(None, "ArgusAI")
         if not hwnd:
             return False
@@ -517,7 +562,10 @@ class _WindowsTray:
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=2)
         if self._icon_added or self._hwnd:
-            self._teardown_on_thread()
+            if thread is None or thread is threading.current_thread():
+                self._teardown_on_thread()
+            elif thread.is_alive():
+                log.warning("gui.tray thread did not exit in time; skipping cross-thread DestroyWindow")
         self._thread = None
 
     def _teardown_on_thread(self) -> None:
@@ -584,8 +632,8 @@ def _notify_icon_data(hwnd: int, hicon: int, tip: str) -> Any:
 
 
 def _load_hicon() -> int:
-    user32 = ctypes.windll.user32
-    shell32 = ctypes.windll.shell32
+    user32 = _user32 or ctypes.windll.user32
+    shell32 = _shell32 or ctypes.windll.shell32
     exe = ""
     try:
         from argusai.core.infra.runtime_exec import frozen_self_executable

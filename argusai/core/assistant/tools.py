@@ -433,7 +433,7 @@ def _tool_risk(name: str) -> str:
                 "ssrf_probe_url_param", "cors_matrix_probe", "cors_exploit_verify", "cache_poison_probe", "sqlmap_plan_scan",
                 "nuclei_plan_scan", "ffuf_plan_scan", "web_scan_tool_inventory",
                 "pcap_summary", "pcap_filter", "pcap_http_extract",
-                "syft_run_inventory", "trivy_run_scan", "osv_run_scan",
+                "syft_run_inventory", "syft_generate_sbom", "trivy_run_scan", "osv_run_scan",
                 "trivy_cloud_scan", "trivy_iac_scan", "checkov_run_scan",
                 "appium_status",
                 "wireless_wlan_inventory",
@@ -820,7 +820,7 @@ def build_tool_registry(api: Any, session_id: str | None = None, allow_web_searc
         extra: dict[str, Any] = {}
         if tool_name in {
             "sqlmap_run_scan", "nuclei_run_scan", "ffuf_run_scan",
-            "syft_run_inventory", "trivy_run_scan", "osv_run_scan",
+            "syft_run_inventory", "syft_generate_sbom", "trivy_run_scan", "osv_run_scan",
             "trivy_cloud_scan", "prowler_cloud_scan",
             "trivy_iac_scan", "checkov_run_scan", "ad_certipy_find_run",
         }:

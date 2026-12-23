@@ -2258,8 +2258,10 @@ class AgentThreadManager:
             )
             mcp_server = tool_broker.mcp_server(token)
 
+            used_pool = False
+
             async def _run_turns() -> None:
-                nonlocal child_registry, active_permission, active_requested_tools
+                nonlocal child_registry, active_permission, active_requested_tools, used_pool
                 previous_binding = child.runtime_binding
                 if previous_binding.runtime_id != runtime_id:
                     previous_binding = SessionRuntimeBinding(runtime_id=runtime_id)
@@ -2452,10 +2454,10 @@ class AgentThreadManager:
                         acp_sig = inspect.signature(run_acp_turn).parameters
                     except (TypeError, ValueError):
                         acp_sig = {}
-                    if "pool_key" in acp_sig:
+                    if "pool_key" in acp_sig and "keep_alive" in acp_sig:
                         acp_kwargs["pool_key"] = agent_id
-                    if "keep_alive" in acp_sig:
                         acp_kwargs["keep_alive"] = True
+                        used_pool = True
                     result = await run_acp_turn(runtime_config, binding, **acp_kwargs)
                     runtime["acp_turn"] = None
                     if result.acp_session_id:
@@ -2558,6 +2560,16 @@ class AgentThreadManager:
                 try:
                     await _run_turns()
                 finally:
+                    # This worker owns an ephemeral asyncio.run() loop; evict and
+                    # close any warm ACP process before the loop closes so it is
+                    # never stranded without a running loop.
+                    if used_pool:
+                        try:
+                            from argusai.core.agent_runtimes.acp_pool import get_acp_runtime_pool
+
+                            await get_acp_runtime_pool().evict_owner(agent_id)
+                        except Exception:
+                            log.debug("failed to evict pooled ACP runtime for %s", agent_id, exc_info=True)
                     browser_hub_scope.reset(scope_token)
                     child_browser_isolation.reset(iso_token)
                     if session_token is not None:

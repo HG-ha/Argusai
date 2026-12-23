@@ -378,6 +378,7 @@ async def _apply_preferred_config(
     preferred: dict[str, str | bool],
     *,
     known_options: list[dict[str, Any]],
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """Apply persisted configId→value preferences; return latest options."""
     options = list(known_options)
@@ -385,6 +386,8 @@ async def _apply_preferred_config(
         return options
     known_ids = {str(item.get("id") or "") for item in options}
     for config_id, value in preferred.items():
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         key = str(config_id or "").strip()
         if not key:
             continue
@@ -393,7 +396,18 @@ async def _apply_preferred_config(
         if known_ids and key not in known_ids:
             continue
         try:
-            response = await connection.set_config_option(key, session_id, value)
+            coro = connection.set_config_option(key, session_id, value)
+            if deadline is not None:
+                response = await asyncio.wait_for(
+                    coro,
+                    timeout=max(0.001, deadline - time.monotonic()),
+                )
+            else:
+                response = await coro
+        except asyncio.TimeoutError:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            continue
         except Exception:
             continue
         refreshed = normalize_config_options(
@@ -413,17 +427,32 @@ async def fetch_acp_config_options(
     timeout_seconds: float = 45.0,
 ) -> dict[str, Any]:
     """Open a short ACP session solely to read (and optionally apply) configOptions."""
-    process = ACPAgentProcess(runtime, cwd=cwd)
+    total_timeout = max(1.0, float(timeout_seconds))
+    deadline = time.monotonic() + total_timeout
+    raw_cwd = str(cwd or "").strip()
+    if raw_cwd:
+        try:
+            resolved_cwd = str(Path(raw_cwd).expanduser().resolve())
+        except (OSError, ValueError):
+            resolved_cwd = str(Path(raw_cwd).expanduser())
+    else:
+        resolved_cwd = ""
+    process = ACPAgentProcess(runtime, cwd=resolved_cwd)
     try:
-        initialized = await process.initialize(timeout_seconds=min(30.0, timeout_seconds))
+        initialized = await process.initialize(
+            timeout_seconds=min(30.0, max(1.0, deadline - time.monotonic()))
+        )
         initialized_payload = _model_dict(initialized)
         capabilities = dict(initialized_payload.get("agentCapabilities") or {})
         connection = process.connection
         if connection is None:
             raise RuntimeError("ACP connection is unavailable after initialize")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError("ACP config probe deadline expired before session/new")
         created = await asyncio.wait_for(
-            connection.new_session(cwd, mcp_servers=[]),
-            timeout=max(1.0, float(timeout_seconds)),
+            connection.new_session(resolved_cwd, mcp_servers=[]),
+            timeout=remaining,
         )
         payload = _model_dict(created)
         session_id = str(payload.get("sessionId") or "")
@@ -434,10 +463,12 @@ async def fetch_acp_config_options(
                 session_id,
                 preferred,
                 known_options=options,
+                deadline=deadline,
             )
         if session_id and hasattr(connection, "close_session"):
+            close_timeout = min(3.0, max(0.05, deadline - time.monotonic()))
             try:
-                await connection.close_session(session_id)
+                await asyncio.wait_for(connection.close_session(session_id), timeout=close_timeout)
             except Exception:
                 pass
         return {
@@ -579,7 +610,30 @@ async def run_acp_turn(
         continuation_session._arm_turn_deadline()
     if on_active is not None:
         on_active(active)
+
+    def _cancelled_result() -> ACPTurnResult:
+        return ACPTurnResult(
+            ok=False,
+            runtime_id=runtime.id,
+            acp_session_id=active.session_id or binding.acp_session_id,
+            text=strip_synthetic_agent_text("".join(text_parts)),
+            reasoning=strip_synthetic_agent_text("".join(thought_parts)),
+            updates=updates,
+            agent_capabilities=capabilities,
+            prompt_capabilities=prompt_capabilities,
+            config_options=config_options,
+            usage=turn_usage,
+            context_used=context_usage["used"],
+            context_window=context_usage["size"],
+            error_code="acp_turn_cancelled",
+            error="ACP turn cancelled",
+        )
+
+    deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+    setup_deadline = min(deadline, time.monotonic() + 60.0)
     try:
+        if active.cancel_requested:
+            return _cancelled_result()
         cached_init = getattr(process, "_cached_initialize_payload", None)
         if not isinstance(cached_init, dict):
             raw_init = getattr(process, "_initialize_payload", None)
@@ -588,7 +642,15 @@ async def run_acp_turn(
         if reused and process.connection is not None and isinstance(cached_init, dict):
             initialize_payload = dict(cached_init)
         else:
-            initialize = await process.initialize(timeout_seconds=min(30.0, timeout_seconds))
+            if callable(getattr(process, "start", None)):
+                await process.start()
+                if active.cancel_requested:
+                    return _cancelled_result()
+            initialize = await process.initialize(
+                timeout_seconds=min(30.0, max(1.0, deadline - time.monotonic()))
+            )
+            if active.cancel_requested:
+                return _cancelled_result()
             initialize_payload = _model_dict(initialize)
             try:
                 process._cached_initialize_payload = dict(initialize_payload)
@@ -621,22 +683,33 @@ async def run_acp_turn(
         connection = process.connection
         if connection is None:
             raise RuntimeError("ACP connection is unavailable after initialize")
+        if active.cancel_requested:
+            return _cancelled_result()
         session_restarted = False
         session_created = False
         prompt_message = message
         if binding.acp_session_id and capabilities.get("loadSession"):
             replaying = True
             try:
+                load_timeout = max(0.001, setup_deadline - time.monotonic())
+                if time.monotonic() >= setup_deadline:
+                    raise asyncio.TimeoutError("ACP session/load deadline expired")
                 if system_prompt is not None:
                     system_prompt_method = "session/load"
-                    loaded = await process.load_session(
-                        cwd, binding.acp_session_id, mcp_servers=list(mcp_servers or []),
-                        system_prompt=system_prompt,
+                    loaded = await asyncio.wait_for(
+                        process.load_session(
+                            cwd, binding.acp_session_id, mcp_servers=list(mcp_servers or []),
+                            system_prompt=system_prompt,
+                        ),
+                        timeout=load_timeout,
                     )
                     system_prompt_method = ""
                 else:
-                    loaded = await connection.load_session(
-                        cwd, binding.acp_session_id, mcp_servers=list(mcp_servers or []),
+                    loaded = await asyncio.wait_for(
+                        connection.load_session(
+                            cwd, binding.acp_session_id, mcp_servers=list(mcp_servers or []),
+                        ),
+                        timeout=load_timeout,
                     )
                 # Notifications are dispatched on their own tasks, so the tail
                 # of the replay can still arrive after the response does.
@@ -651,14 +724,23 @@ async def run_acp_turn(
         else:
             session_created = True
             session_restarted = bool(binding.acp_session_id)
+            create_timeout = max(0.001, setup_deadline - time.monotonic())
+            if time.monotonic() >= setup_deadline:
+                raise asyncio.TimeoutError("ACP session/new deadline expired")
             if system_prompt is not None:
                 system_prompt_method = "session/new"
-                created = await process.new_session(
-                    cwd, mcp_servers=list(mcp_servers or []), system_prompt=system_prompt,
+                created = await asyncio.wait_for(
+                    process.new_session(
+                        cwd, mcp_servers=list(mcp_servers or []), system_prompt=system_prompt,
+                    ),
+                    timeout=create_timeout,
                 )
                 system_prompt_method = ""
             else:
-                created = await connection.new_session(cwd, mcp_servers=list(mcp_servers or []))
+                created = await asyncio.wait_for(
+                    connection.new_session(cwd, mcp_servers=list(mcp_servers or [])),
+                    timeout=create_timeout,
+                )
             created_payload = _model_dict(created)
             session_id = str(created_payload.get("sessionId") or "")
             if not session_id:
@@ -669,11 +751,14 @@ async def run_acp_turn(
             if session_restarted and stateless_message:
                 prompt_message = stateless_message
         active.session_id = session_id
+        if active.cancel_requested:
+            return _cancelled_result()
         config_options = await _apply_preferred_config(
             connection,
             session_id,
             dict(binding.acp_config or {}),
             known_options=config_options,
+            deadline=setup_deadline,
         )
         prompt_attachments = [
             dict(item) for item in list(attachments or []) if isinstance(item, dict)
@@ -731,8 +816,9 @@ async def run_acp_turn(
                 binding, session_id, host_instruction, user_habits, new_session=session_created,
             )
         prompt_blocks = [*host_blocks, *prompt_blocks]
-        deadline = time.monotonic() + max(1.0, float(timeout_seconds))
         while True:
+            if active.cancel_requested:
+                return _cancelled_result()
             offset = len(text_parts)
             response = await asyncio.wait_for(
                 connection.prompt(session_id, prompt_blocks),

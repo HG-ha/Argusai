@@ -1068,7 +1068,28 @@ class ChannelsMixin:
         auto_refresh = (
             str(target.get("auto_refresh") or "").lower() in {"1", "true", "yes"}
         )
-        if not options and not force_refresh:
+        import hashlib
+
+        def _runtime_fp(rt: Any) -> str:
+            payload = {
+                "id": str(getattr(rt, "id", "") or ""),
+                "command": str(getattr(rt, "command", "") or ""),
+                "args": list(getattr(rt, "args", ()) or ()),
+                "env": sorted((getattr(rt, "env", None) or {}).items()),
+                "cwd": str(getattr(rt, "cwd", "") or ""),
+            }
+            return hashlib.sha256(
+                json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:16]
+
+        runtime_fp = _runtime_fp(runtime)
+        probe_fps = getattr(self, "_acp_model_probe_fingerprints", None)
+        if not isinstance(probe_fps, dict):
+            probe_fps = {}
+            self._acp_model_probe_fingerprints = probe_fps
+        prev_fp = probe_fps.get(runtime.id)
+        fp_changed = prev_fp is not None and prev_fp != runtime_fp
+        if not options and not force_refresh and not fp_changed:
             cached = self._cached_acp_model_binding(
                 runtime.id,
                 exclude_session_id=session_id,
@@ -1098,7 +1119,7 @@ class ChannelsMixin:
         if not isinstance(probed_at, dict):
             probed_at = {}
             self._acp_model_probed_at = probed_at
-        cache_key = (runtime.id, cwd)
+        cache_key = (runtime.id, cwd, runtime_fp)
         ttl_seconds = 300.0
         now_mono = time.monotonic()
         last_probed = probed_at.get(cache_key)
@@ -1106,39 +1127,52 @@ class ChannelsMixin:
         refresh = action == "list" and (
             not options
             or force_refresh
+            or fp_changed
             or (auto_refresh and (model_source == "runtime_cache" or cache_expired))
         )
         if refresh or (action in {"resolve", "activate"} and not options):
             from .ai_endpoints import _run_blocking
 
-            # A channel worker is blocked for the whole probe, which spawns and
-            # tears down a real agent process, so this gets a far shorter budget
-            # than a turn would.
+            # Cold ``npx -y`` presets need time to download/start; keep normal
+            # installed CLIs snappy so channel workers don't stall needlessly.
+            cmd_name = Path(str(getattr(runtime, "command", "") or "")).name.lower()
+            args_list = [str(a) for a in (getattr(runtime, "args", ()) or ())]
+            is_npx_cold = cmd_name in {"npx", "npx.cmd"} and any(a in {"-y", "--yes"} for a in args_list)
+            probe_timeout = 45.0 if is_npx_cold else 15.0
             probe = _run_blocking(lambda: fetch_acp_config_options(
                 runtime,
                 cwd=cwd,
                 preferred=dict(binding.acp_config or {}),
-                timeout_seconds=15.0,
+                timeout_seconds=probe_timeout,
             ))
             if probe.get("ok"):
-                probed_at[cache_key] = time.monotonic()
-                options = model_config_options(list(probe.get("config_options") or []))
-                session = self._ensure_session(session_id)
-                session.runtime_binding = normalize_session_runtime_binding({
-                    **binding.to_dict(),
-                    "acp_config_options": list(probe.get("config_options") or []),
-                    "acp_prompt_capabilities": dict(
-                        probe.get("prompt_capabilities") or {}
-                    ),
-                })
-                binding = session.runtime_binding
-                model_source = "probe"
-                stale = False
-                try:
-                    self._save_session(self._session_path(session_id), session, "")
-                except Exception:
-                    pass
-            elif not options:
+                raw_options = list(probe.get("config_options") or [])
+                probed_options = model_config_options(raw_options)
+                if not probed_options and options and not fp_changed:
+                    # Do not wipe a non-empty cached model inventory on an empty transient probe.
+                    probed_at[cache_key] = time.monotonic() - ttl_seconds + 60.0
+                    stale = True
+                    probe_error = "ACP probe returned no model options"
+                else:
+                    probe_fps[runtime.id] = runtime_fp
+                    probed_at[cache_key] = time.monotonic()
+                    options = probed_options
+                    session = self._ensure_session(session_id)
+                    session.runtime_binding = normalize_session_runtime_binding({
+                        **binding.to_dict(),
+                        "acp_config_options": raw_options,
+                        "acp_prompt_capabilities": dict(
+                            probe.get("prompt_capabilities") or {}
+                        ),
+                    })
+                    binding = session.runtime_binding
+                    model_source = "probe"
+                    stale = False
+                    try:
+                        self._save_session(self._session_path(session_id), session, "")
+                    except Exception:
+                        pass
+            elif not options and not fp_changed:
                 cached = self._cached_acp_model_binding(
                     runtime.id,
                     exclude_session_id=session_id,

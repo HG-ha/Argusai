@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 _EVENT_PREFIX = "ARGUSAI_CHANNEL_EVENT "
 _STATUS_PREFIX = "ARGUSAI_CHANNEL_STATUS "
+_STDOUT_LOCK = threading.Lock()
 
 
 def _write(prefix: str, payload: dict[str, Any]) -> None:
@@ -23,8 +24,9 @@ def _write(prefix: str, payload: dict[str, Any]) -> None:
         + json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str)
         + "\n"
     ).encode("utf-8")
-    sys.stdout.buffer.write(raw)
-    sys.stdout.buffer.flush()
+    with _STDOUT_LOCK:
+        sys.stdout.buffer.write(raw)
+        sys.stdout.buffer.flush()
 
 
 def _event(payload: dict[str, Any]) -> None:
@@ -437,7 +439,29 @@ def _run_feishu(credentials: dict[str, str]) -> None:
         log_level=LogLevel.WARNING,
         event_handler=handler,
     )
-    _status(connected=True)
+    orig_connect = getattr(client, "_connect", None)
+    if callable(orig_connect):
+        async def _connect_with_status(*args: Any, **kwargs: Any) -> Any:
+            try:
+                result = await orig_connect(*args, **kwargs)
+            except Exception as exc:
+                _status(connected=False, error=f"{type(exc).__name__}: {exc}")
+                raise
+            if getattr(client, "_conn", None) is not None:
+                _status(connected=True)
+            return result
+
+        client._connect = _connect_with_status
+    orig_disconnect = getattr(client, "_disconnect", None)
+    if callable(orig_disconnect):
+        async def _disconnect_with_status(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await orig_disconnect(*args, **kwargs)
+            finally:
+                _status(connected=False)
+
+        client._disconnect = _disconnect_with_status
+    _write(_STATUS_PREFIX, {"connected": False, "state": "connecting", "error": ""})
     client.start()
 
 
@@ -542,7 +566,30 @@ def _run_dingtalk(credentials: dict[str, str]) -> None:
         dingtalk_stream.Credential(client_id, client_secret)
     )
     client.register_callback_handler(dingtalk_stream.ChatbotMessage.TOPIC, Handler())
-    _status(connected=True)
+    orig_keepalive = getattr(client, "keepalive", None)
+    if callable(orig_keepalive):
+        async def _keepalive_with_status(*args: Any, **kwargs: Any) -> Any:
+            _status(connected=True)
+            try:
+                return await orig_keepalive(*args, **kwargs)
+            finally:
+                _status(connected=False)
+
+        client.keepalive = _keepalive_with_status
+    orig_open = getattr(client, "open_connection", None)
+    if callable(orig_open):
+        def _open_with_status(*args: Any, **kwargs: Any) -> Any:
+            try:
+                connection = orig_open(*args, **kwargs)
+            except Exception as exc:
+                _status(connected=False, error=f"{type(exc).__name__}: {exc}")
+                raise
+            if not connection:
+                _status(connected=False, error="DingTalk open_connection failed")
+            return connection
+
+        client.open_connection = _open_with_status
+    _write(_STATUS_PREFIX, {"connected": False, "state": "connecting", "error": ""})
     client.start_forever()
 
 
@@ -566,19 +613,65 @@ def _start_parent_watchdog(
     interval: float = 1.0,
     on_parent_exit: Callable[[], None] | None = None,
 ) -> threading.Thread | None:
-    """Exit the sidecar if its owning parent process disappears (POSIX).
+    """Exit the sidecar if its owning parent process disappears.
 
     The parent closes stdin immediately after sending credentials JSON, so
     stdin EOF cannot signal parent death after crashes or missed shutdowns.
     """
-    if os.name != "posix":
-        return None
     try:
         watch_pid = int(parent_pid or 0)
     except (TypeError, ValueError):
         watch_pid = 0
-    initial_ppid = os.getppid()
     stop_action = on_parent_exit or (lambda: os._exit(0))
+
+    if os.name == "nt":
+        if watch_pid <= 1:
+            return None
+
+        def _watch_windows() -> None:
+            import ctypes
+            from ctypes import wintypes
+
+            SYNCHRONIZE = 0x00100000
+            WAIT_OBJECT_0 = 0x00000000
+            WAIT_FAILED = 0xFFFFFFFF
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, watch_pid)
+            if not handle:
+                if ctypes.get_last_error() == 87:
+                    stop_action()
+                return
+            try:
+                timeout_ms = max(50, int(float(interval) * 1000))
+                while True:
+                    result = kernel32.WaitForSingleObject(handle, timeout_ms)
+                    if result == WAIT_OBJECT_0:
+                        stop_action()
+                        return
+                    if result == WAIT_FAILED:
+                        return
+            finally:
+                kernel32.CloseHandle(handle)
+
+        thread = threading.Thread(
+            target=_watch_windows,
+            daemon=True,
+            name="argusai-sidecar-parent-watchdog",
+        )
+        thread.start()
+        return thread
+
+    if os.name != "posix":
+        return None
+    initial_ppid = os.getppid()
 
     def _watch() -> None:
         while True:
@@ -598,8 +691,30 @@ def _start_parent_watchdog(
     return thread
 
 
+def _ensure_sidecar_ca_bundle() -> None:
+    """Seed SSL_CERT_FILE with certifi inside this isolated sidecar process.
+
+    ``lark_oapi`` and ``dingtalk_stream`` both call bare
+    ``websockets.connect()`` without passing an ``ssl`` context, which fails
+    with ``CERTIFICATE_VERIFY_FAILED`` on frozen macOS builds whose OpenSSL
+    default CA path is empty.
+    """
+    env_ca = str(os.environ.get("SSL_CERT_FILE") or "").strip()
+    if env_ca and os.path.isfile(env_ca):
+        return
+    try:
+        import certifi
+
+        cafile = certifi.where()
+        if cafile and os.path.isfile(cafile):
+            os.environ["SSL_CERT_FILE"] = cafile
+    except Exception:
+        pass
+
+
 def main() -> None:
     try:
+        _ensure_sidecar_ca_bundle()
         raw = sys.stdin.buffer.readline()
         config = json.loads(raw.decode("utf-8")) if raw else {}
         _start_parent_watchdog(config.get("parent_pid"))
