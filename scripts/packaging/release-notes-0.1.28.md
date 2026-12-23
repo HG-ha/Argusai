@@ -1,0 +1,6 @@
+# ArgusAI v0.1.28
+
+- 修复打包版 TLS/CA 证书校验链路与侧车环境：新增共享 `certifi`-backed `create_tls_context()` 并接入技能市场、MCP 注册表、逆向工具链、渠道连接、TLS 检测等 10 余处 HTTPS/WSS/SSL 调用点；飞书/钉钉独立 sidecar 启动时注入 `SSL_CERT_FILE` 指向随包 `certifi` 证书包；macOS GUI 启动自动补全 `effective_runtime_path()`，避免 Finder/Dock 启动找不到用户 CLI 工具。
+- 修复打包与签名问题：`build.py` 补充 `--include-package=ddgs`（恢复打包版 `web_search`）并打包默认 `ffuf` 字典；移除 Nuitka 重复 macOS 签名参数并在 `sign()` 内增加 Apple 时间戳服务临时故障重试；`acp_runtime.py` 使用 `self_relaunch_env()` 防止泄漏 `NUITKA_ONEFILE_*`；多处脚本执行（技能 `.py`、`sqlmap`、`target_map`、`shell_proxy_inject`）消除冻结态误回退 `sys.executable` 拉起自身的问题。
+- 修复全量运行时审计发现的 P0/P1 安全与可靠性缺陷：补齐拆分工具模块残留的 7 处 `NameError`、收紧 `EXECUTORS`（601 → 555）并补齐 `syft_generate_sbom` 确认策略、`team_add_member` 透传 `backend`/`runtime_id`/`use_worktree`、逆向工具链防 Zip-Slip/Tar-Slip/软硬链接逃逸与下载内容校验、知识库与 GUI 文件防路径穿越并保留 `.env` 与中文标签、`ai_thinking`/`ai_endpoints` 修复 OpenAI 非标准 `thinking` 字段与自定义 Anthropic 鉴权及脱敏覆盖问题。
+- 加固 ACP、通讯渠道、逆向与自动更新器：ACP 进程池跨临时事件循环强杀父子进程树、`acp_turn` 统一超时与取消检查、POSIX 杀进程组与 Windows sidecar 看门狗；`mcp_proxy` 绕过死代理与管道断开即退；Webhook 请求头大小写不敏感验签与 IPv6 支持、出站 HMAC、飞书 `@mention /cancel` 与 `/btw` 解锁、多渠道（Telegram/Slack/企微/飞书/钉钉/QQ/Discord/iLink）限额分片与异常兜底；修复 macOS `local_surface`、过期证书 `TLSCheck`、Frida 后台脚本生命周期与 `bytes` 解码、`js_runtime` 超时无死锁、`darwin_input` 快捷键及 `updater.py` 软链缓存/`edition`/早退清理。
