@@ -1,61 +1,61 @@
 {
   "schema_version": 1,
-  "version": "0.1.27",
-  "published_at": "2026-12-22T12:37:01Z",
-  "release_url": "https://github.com/HG-ha/Argusai/releases/tag/v0.1.27",
-  "notes": "# ArgusAI v0.1.27\n\n- 修复 macOS/Linux 渠道流 sidecar 残留进程阻塞自动更新的问题：为 `--channel-stream-sidecar` 新增 POSIX 父进程 watchdog（父进程退出或 `ppid` 变更后自动退出），在 `StreamSDKAdapter._loop()` 的进程锁内二次检查停止标志消除启动/停止竞态，并传入 `parent_pid`。\n- 加固 macOS/Linux 自动更新替换脚本（`install-*.sh`）：补充时间戳 `install.log` 诊断日志，在退出或失败时清理 `.argusai-update-*` 临时目录；`instance_check` 增加 5 秒宽限重试，并仅回收同一可执行文件遗留的 `--channel-stream-sidecar` / `--mcp-tool-proxy` 辅助进程（真实第二个 GUI 实例仍拒绝覆盖）；在实例检查失败或替换/回滚失败时自动重新拉起原应用并展示错误，避免更新失败后应用无响应无法重启。\n- 修复本地 ACP Agent 在全部通讯渠道发 `/model` 或点击「刷新」时无回复的 P0 缺陷：移除 `fetch_acp_config_options()` `finally:` 块中误拷贝的未定义 `pool` 释放逻辑（改为直接 `await process.close()`），恢复 `NameError` 导致的渠道模型刷新中断；补齐实机 `fetch_acp_config_options()` 回归测试与 macOS 更新器真实子进程测试。",
+  "version": "0.1.28",
+  "published_at": "2026-12-23T04:35:30Z",
+  "release_url": "https://github.com/HG-ha/Argusai/releases/tag/v0.1.28",
+  "notes": "# ArgusAI v0.1.28\n\n- 修复打包版 TLS/CA 证书校验链路与侧车环境：新增共享 `certifi`-backed `create_tls_context()` 并接入技能市场、MCP 注册表、逆向工具链、渠道连接、TLS 检测等 10 余处 HTTPS/WSS/SSL 调用点；飞书/钉钉独立 sidecar 启动时注入 `SSL_CERT_FILE` 指向随包 `certifi` 证书包；macOS GUI 启动自动补全 `effective_runtime_path()`，避免 Finder/Dock 启动找不到用户 CLI 工具。\n- 修复打包与签名问题：`build.py` 补充 `--include-package=ddgs`（恢复打包版 `web_search`）并打包默认 `ffuf` 字典；移除 Nuitka 重复 macOS 签名参数并在 `sign()` 内增加 Apple 时间戳服务临时故障重试；`acp_runtime.py` 使用 `self_relaunch_env()` 防止泄漏 `NUITKA_ONEFILE_*`；多处脚本执行（技能 `.py`、`sqlmap`、`target_map`、`shell_proxy_inject`）消除冻结态误回退 `sys.executable` 拉起自身的问题。\n- 修复全量运行时审计发现的 P0/P1 安全与可靠性缺陷：补齐拆分工具模块残留的 7 处 `NameError`、收紧 `EXECUTORS`（601 → 555）并补齐 `syft_generate_sbom` 确认策略、`team_add_member` 透传 `backend`/`runtime_id`/`use_worktree`、逆向工具链防 Zip-Slip/Tar-Slip/软硬链接逃逸与下载内容校验、知识库与 GUI 文件防路径穿越并保留 `.env` 与中文标签、`ai_thinking`/`ai_endpoints` 修复 OpenAI 非标准 `thinking` 字段与自定义 Anthropic 鉴权及脱敏覆盖问题。\n- 加固 ACP、通讯渠道、逆向与自动更新器：ACP 进程池跨临时事件循环强杀父子进程树、`acp_turn` 统一超时与取消检查、POSIX 杀进程组与 Windows sidecar 看门狗；`mcp_proxy` 绕过死代理与管道断开即退；Webhook 请求头大小写不敏感验签与 IPv6 支持、出站 HMAC、飞书 `@mention /cancel` 与 `/btw` 解锁、多渠道（Telegram/Slack/企微/飞书/钉钉/QQ/Discord/iLink）限额分片与异常兜底；修复 macOS `local_surface`、过期证书 `TLSCheck`、Frida 后台脚本生命周期与 `bytes` 解码、`js_runtime` 超时无死锁、`darwin_input` 快捷键及 `updater.py` 软链缓存/`edition`/早退清理。",
   "assets": {
     "win-x64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.27/ArgusAI-0.1.27-win-x64-setup.exe",
-      "sha256": "5a9341fcccd2a28a9609aa1fc3afab5268ffb21e35dc4a6421508997be5c28df",
-      "size": 90996428
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.28/ArgusAI-0.1.28-win-x64-setup.exe",
+      "sha256": "7d037bab760a08991db25f9aa852215044645b754400a871133a527baddae2af",
+      "size": 91319082
     },
     "win-arm64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.27/ArgusAI-0.1.27-win-arm64-setup.exe",
-      "sha256": "9d9798f68f7605b4308487618ffe539670f0e59b1ff00e5b85df71e5a7011ad3",
-      "size": 79446045
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.28/ArgusAI-0.1.28-win-arm64-setup.exe",
+      "sha256": "607ca95837269d2a618e808e844ae076ba23b5a87781ddd07f0b99593a460fee",
+      "size": 79770536
     },
     "linux-x64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.27/ArgusAI-0.1.27-linux-x64.tar.gz",
-      "sha256": "068f5f391e28d8b42a5a7db14e79ad3d7ebb9a82ac1fefa2a7ff495db32e9dfa",
-      "size": 134942290
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.28/ArgusAI-0.1.28-linux-x64.tar.gz",
+      "sha256": "13e26983ba8f9b765f06790f8675deaa0f1d3684299a082d6d5c14b42e0e1812",
+      "size": 135462735
     },
     "linux-arm64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.27/ArgusAI-0.1.27-linux-arm64.tar.gz",
-      "sha256": "727b841b724dee70fed04089b28393b3e109ab144f03b67b06a714f46156fa6e",
-      "size": 126108358
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.28/ArgusAI-0.1.28-linux-arm64.tar.gz",
+      "sha256": "f03a661e3ebaeb0debbc78ea2a35c3fb617c8d1a3e950236d2b6e76ff57450f2",
+      "size": 126584017
     },
     "macos-arm64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.27/ArgusAI-0.1.27-macos-arm64.dmg",
-      "sha256": "6cf0bf923be4a69a569cffa058cec527d7d2a65b9dc72c5ed0508bd1de84d1a6",
-      "size": 125587650
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.28/ArgusAI-0.1.28-macos-arm64.dmg",
+      "sha256": "4b79acb316aa1fc37f6b02001b6baa4a880e36c3f922de75112e2aeaafce31a5",
+      "size": 125935932
     }
   },
   "shell_assets": {
     "win-x64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.27/ArgusAI-0.1.27-shell-win-x64.zip",
-      "sha256": "a289b9c10676ec38ac503bc386ebaf298ff9e808953a11ba2601e5ef9cf71084",
-      "size": 99837397
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.28/ArgusAI-0.1.28-shell-win-x64.zip",
+      "sha256": "70c3f258aea3f35d04ce84e35c919e5291559e7b5339a82d6c08dd4a7a84cfef",
+      "size": 100456283
     },
     "win-arm64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.27/ArgusAI-0.1.27-shell-win-arm64.zip",
-      "sha256": "e5d3e8c1d399d3fc8d09dcf5220200a9210b860624d1a6e4fda6bf754219ab80",
-      "size": 87570974
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.28/ArgusAI-0.1.28-shell-win-arm64.zip",
+      "sha256": "b34eaa77844fa1d9778cdb6b8823e750846598069f0a277faec5732c02c58bb5",
+      "size": 88130710
     },
     "linux-x64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.27/ArgusAI-0.1.27-shell-linux-x64.tar.gz",
-      "sha256": "6f1d0cfc8c5035950ef2275a00ddd4086dbe13285419a59c0d410268645653d3",
-      "size": 151680419
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.28/ArgusAI-0.1.28-shell-linux-x64.tar.gz",
+      "sha256": "ca09266afc7d1d981163e98509f9d69e1533f0d34929af9a010c5c272d889aac",
+      "size": 152446473
     },
     "linux-arm64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.27/ArgusAI-0.1.27-shell-linux-arm64.tar.gz",
-      "sha256": "212d004462de83ad19355c48abf66904d4b06b46d1dba05dd680c49f9df94983",
-      "size": 139878192
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.28/ArgusAI-0.1.28-shell-linux-arm64.tar.gz",
+      "sha256": "50f0a5202c5f8d6e946f0080c16b964c7b5c63a4067d5804a009a9ebdde126bf",
+      "size": 140543938
     },
     "macos-arm64": {
-      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.27/ArgusAI-0.1.27-shell-macos-arm64.tar.gz",
-      "sha256": "50aba7f694c116dc3ebb2014bcdea612679744cbde9913989d379b44a0e8a7a2",
-      "size": 97685461
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.28/ArgusAI-0.1.28-shell-macos-arm64.tar.gz",
+      "sha256": "1d3780c565cc38fbfc5302e6f11fdd5b0a45eb1fec808803a2614b91a5bea092",
+      "size": 97901006
     }
   }
 }
