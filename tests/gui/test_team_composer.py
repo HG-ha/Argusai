@@ -70,10 +70,14 @@ const api = {
 };
 const services = {
   ref,
+  reactive,
   computed,
+  watch,
   nextTick,
   onMounted: () => {},
   onUnmounted: () => {},
+  route: { name: 'team', params: {}, raw: '#/team' },
+  navigate: () => {},
   api,
   t: (key, params = {}) => params.msg ? `${key}: ${params.msg}` : key,
   showToast: (...args) => toasts.push(args),
@@ -88,7 +92,7 @@ const createSetup = new Function(...Object.keys(services), setup + `
 return {
   sendSteer, onComposerKeydown, steerDraft, pendingAttachments, sendingSteer,
   activeTeamId, activeMemberId, teamDetail, memberDetail, teamChat,
-  chatTargetId, mentionOpen, teamWebSearch,
+  chatTargetId, mentionOpen, groupWebOverride,
 };
 `);
 const ui = createSetup(...Object.values(services));
@@ -321,7 +325,7 @@ await pending;
         "group_mentions_and_private_routing_keep_their_scope",
         r"""
 ui.steerDraft.value = '@analyst inspect this';
-ui.teamWebSearch.value = false;
+ui.groupWebOverride.value = false;
 const pending = ui.sendSteer();
 assert.deepEqual(sendCalls()[0].args[2], ['member-a']);
 assert.equal(sendCalls()[0].args[3], 'group');
@@ -367,7 +371,7 @@ def test_team_composer(scenario: str) -> None:
     script = (
         "import assert from 'node:assert/strict';\n"
         "import { readFileSync } from 'node:fs';\n"
-        f"import {{ ref, computed, nextTick }} from {json.dumps(VUE.resolve().as_uri())};\n"
+        f"import {{ ref, reactive, computed, watch, nextTick }} from {json.dumps(VUE.resolve().as_uri())};\n"
         f"import {{ createImeTracker, isImeKeydown }} from {json.dumps(IME.resolve().as_uri())};\n"
         f"const componentFile = new URL({json.dumps(COMPONENT.resolve().as_uri())});\n"
         + HARNESS

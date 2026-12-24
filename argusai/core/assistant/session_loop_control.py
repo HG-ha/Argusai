@@ -20,6 +20,136 @@ from .tools import *
 
 log = logging.getLogger("argusai.assistant")
 
+
+class _RoomVisibleChatMessage(ChatMessage):
+    """ChatMessage subclass emitting top-level room metadata in ``to_dict()``."""
+
+    def to_dict(self) -> dict[str, Any]:
+        d = super().to_dict()
+        meta = self.source_meta or {}
+        vis = str(meta.get("visibility") or "").strip().lower()
+        if vis in {"private", "group"}:
+            d["visibility"] = vis
+        room_msg_id = str(meta.get("room_message_id") or "").strip()
+        if room_msg_id:
+            d["room_message_id"] = room_msg_id
+        turn_id = str(meta.get("turn_id") or "").strip()
+        if turn_id:
+            d["turn_id"] = turn_id
+        return d
+
+
+def _build_turn_chat_message(session: Any, **kwargs: Any) -> ChatMessage:
+    """Construct a ChatMessage tagged with active turn room metadata."""
+    vis = str(getattr(session, "_current_room_visibility", "") or "").strip().lower()
+    room_msg_id = str(getattr(session, "_current_room_message_id", "") or "").strip()
+    turn_id = str(getattr(session, "_current_room_turn_id", "") or "").strip()
+    role = str(kwargs.get("role") or "")
+    raw_meta = kwargs.get("source_meta")
+    meta = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+    has_meta_room = (
+        str(meta.get("visibility") or "").strip().lower() in {"private", "group"}
+        or bool(str(meta.get("room_message_id") or "").strip())
+        or bool(str(meta.get("turn_id") or "").strip())
+    )
+    if role in {"assistant", "tool"} and (
+        vis in {"private", "group"} or room_msg_id or turn_id or has_meta_room
+    ):
+        if vis in {"private", "group"} and not meta.get("visibility"):
+            meta["visibility"] = vis
+        if room_msg_id and not meta.get("room_message_id"):
+            meta["room_message_id"] = room_msg_id
+        if turn_id and not meta.get("turn_id"):
+            meta["turn_id"] = turn_id
+        kwargs["source_meta"] = meta
+        return _RoomVisibleChatMessage(**kwargs)
+    return ChatMessage(**kwargs)
+
+
+def _restore_history_message(raw: Any) -> ChatMessage:
+    """Restore a persisted ChatMessage while preserving room metadata."""
+    if not isinstance(raw, dict):
+        return ChatMessage.from_dict(raw)
+    raw_meta = raw.get("source_meta") if isinstance(raw.get("source_meta"), dict) else {}
+    vis = str(
+        raw.get("visibility")
+        or raw.get("room_visibility")
+        or raw_meta.get("visibility")
+        or raw_meta.get("room_visibility")
+        or ""
+    ).strip().lower()
+    room_msg_id = str(
+        raw.get("room_message_id") or raw_meta.get("room_message_id") or ""
+    ).strip()
+    turn_id = str(
+        raw.get("turn_id") or raw_meta.get("turn_id") or ""
+    ).strip()
+    if vis in {"private", "group"} or room_msg_id or turn_id:
+        patched = dict(raw)
+        meta = dict(raw_meta)
+        if vis in {"private", "group"}:
+            meta["visibility"] = vis
+        if room_msg_id:
+            meta["room_message_id"] = room_msg_id
+        if turn_id:
+            meta["turn_id"] = turn_id
+        patched["source_meta"] = meta
+        return _RoomVisibleChatMessage.from_dict(patched)
+    return ChatMessage.from_dict(raw)
+
+
+def _tag_pending_assistant_visibility(session: Any, tool_call_id: str) -> None:
+    """Tag an assistant message appended by ``_append_pending_assistant_once``."""
+    vis = str(getattr(session, "_current_room_visibility", "") or "").strip().lower()
+    room_msg_id = str(getattr(session, "_current_room_message_id", "") or "").strip()
+    turn_id = str(getattr(session, "_current_room_turn_id", "") or "").strip()
+    if (vis not in {"private", "group"} and not room_msg_id and not turn_id) or not session.history:
+        return
+    for idx in range(len(session.history) - 1, -1, -1):
+        row = session.history[idx]
+        if row.role != "assistant":
+            continue
+        if not any(isinstance(tc, dict) and tc.get("id") == tool_call_id for tc in (row.tool_calls or ())):
+            continue
+        meta = dict(row.source_meta or {})
+        changed = False
+        if vis in {"private", "group"} and not meta.get("visibility"):
+            meta["visibility"] = vis
+            changed = True
+        if room_msg_id and not meta.get("room_message_id"):
+            meta["room_message_id"] = room_msg_id
+            changed = True
+        if turn_id and not meta.get("turn_id"):
+            meta["turn_id"] = turn_id
+            changed = True
+        if not changed and isinstance(row, _RoomVisibleChatMessage):
+            return
+        if isinstance(row, _RoomVisibleChatMessage):
+            row.source_meta = meta
+        else:
+            session.history[idx] = _RoomVisibleChatMessage(
+                role=row.role,
+                content=row.content,
+                tool_call_id=row.tool_call_id,
+                tool_calls=row.tool_calls,
+                reasoning_content=row.reasoning_content,
+                provider_content=row.provider_content,
+                blocks=row.blocks,
+                tool_trace=row.tool_trace,
+                attachments=row.attachments,
+                voice=row.voice,
+                selection_reference=row.selection_reference,
+                hidden=row.hidden,
+                ui_hidden=row.ui_hidden,
+                source=row.source,
+                source_ref=row.source_ref,
+                source_meta=meta,
+                timestamp=row.timestamp,
+                prompt_context=row.prompt_context,
+                token_usage=row.token_usage,
+            )
+        return
+
 # Agent-loop stall detection (Loom22 §10 + §11).
 #
 # Loom22 §10 does not use user-configured round/tool-call counts as task
@@ -271,7 +401,8 @@ class SessionLoopControlMixin:
                 attempt=self._acceptance_repair_count,
                 max_attempts=max_repair,
             )
-            self.history.append(ChatMessage(
+            self.history.append(_build_turn_chat_message(
+                self,
                 role="assistant",
                 content=result,
                 reasoning_content=response.get("reasoning_content") or "",
@@ -622,7 +753,8 @@ class SessionLoopControlMixin:
         text = (question_text or "").strip()
         traces = list(tool_calls_made or [])
         blocks = self._blocks_for_tool_trace(traces) if traces else []
-        self.history.append(ChatMessage(
+        self.history.append(_build_turn_chat_message(
+            self,
             role="assistant",
             content=text,
             blocks=list(blocks),
@@ -738,7 +870,8 @@ class SessionLoopControlMixin:
             "context": "AI 已请求用户确认，因此本轮不会自动执行后续工具。",
         }))
         self._user_decision_requested = True
-        self.history.append(ChatMessage(
+        self.history.append(_build_turn_chat_message(
+            self,
             role="assistant",
             content=text,
             blocks=list(blocks),
@@ -810,7 +943,8 @@ class SessionLoopControlMixin:
             "context": reason,
         })
         self._user_decision_requested = True
-        self.history.append(ChatMessage(
+        self.history.append(_build_turn_chat_message(
+            self,
             role="assistant",
             content=body,
             blocks=list(blocks),
@@ -835,7 +969,8 @@ class SessionLoopControlMixin:
         import time as _time
 
         traces = list(tool_calls_made or [])
-        self.history.append(ChatMessage(
+        self.history.append(_build_turn_chat_message(
+            self,
             role="assistant",
             content="",
             ui_hidden=True,
@@ -880,7 +1015,8 @@ class SessionLoopControlMixin:
     ) -> ChatResponse:
         """Finish silently after ``channel_reply`` accepted its message bubbles."""
         traces = list(tool_calls_made or [])
-        self.history.append(ChatMessage(
+        self.history.append(_build_turn_chat_message(
+            self,
             role="assistant",
             content="",
             ui_hidden=True,
@@ -959,7 +1095,8 @@ class SessionLoopControlMixin:
         })
         self._user_decision_requested = True
         self._stream_repetition_marker = True
-        self.history.append(ChatMessage(
+        self.history.append(_build_turn_chat_message(
+            self,
             role="assistant",
             content=body,
             reasoning_content=str(response.get("reasoning_content") or ""),
@@ -1700,7 +1837,8 @@ class SessionLoopControlMixin:
         tool_calls_made.append(trace)
         await self._emit_trace_blocks(on_block, trace)
         messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result_str})
-        self.history.append(ChatMessage(
+        self.history.append(_build_turn_chat_message(
+            self,
             role="tool", content=result_str, tool_call_id=tc["id"], timestamp=time.time(),
         ))
         await self._emit_checkpoint()
@@ -1813,7 +1951,8 @@ class SessionLoopControlMixin:
                     tool_calls_made.append(trace)
                     await self._emit_trace_blocks(on_block, trace)
                     messages.append({"role": "tool", "tool_call_id": tc_i["id"], "content": result_str})
-                    self.history.append(ChatMessage(
+                    self.history.append(_build_turn_chat_message(
+                        self,
                         role="tool", content=result_str, tool_call_id=tc_i["id"], timestamp=time.time(),
                     ))
                     await self._emit_checkpoint()
@@ -1830,6 +1969,7 @@ class SessionLoopControlMixin:
                         messages,
                     )
                 if self._team_room_passed:
+                    self._fill_missing_tool_results(tc_list, messages, reason="team_room_pass")
                     return self._commit_team_room_silence(tool_calls_made)
                 i = j
                 continue
@@ -1871,6 +2011,7 @@ class SessionLoopControlMixin:
                     messages,
                 )
             if self._team_room_passed:
+                self._fill_missing_tool_results(tc_list, messages, reason="team_room_pass")
                 return self._commit_team_room_silence(tool_calls_made)
             i += 1
 
@@ -1905,7 +2046,8 @@ class SessionLoopControlMixin:
         tool_calls_made.append(trace)
         await self._emit_trace_blocks(on_block, trace)
         messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result_str})
-        self.history.append(ChatMessage(
+        self.history.append(_build_turn_chat_message(
+            self,
             role="tool",
             content=result_str,
             tool_call_id=tc["id"],

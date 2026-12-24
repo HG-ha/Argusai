@@ -60,7 +60,11 @@ from .tools import *
 from .session_blocks import SessionBlocksMixin
 from .session_budget import SessionBudgetMixin
 from .session_chat_loop import SessionChatLoopMixin
-from .session_loop_control import SessionLoopControlMixin
+from .session_loop_control import (
+    SessionLoopControlMixin,
+    _build_turn_chat_message,
+    _restore_history_message,
+)
 from .session_memory import SessionMemoryMixin
 from .session_tool_methods import SessionToolMethodsMixin
 
@@ -210,6 +214,8 @@ class AssistantSession(
         # Standing-team members set this by calling ``team_room_pass``.
         # The turn ends without a room message.
         self._team_room_passed: bool = False
+        # Active turn's Team Room visibility ("private" | "group" | "").
+        self._current_room_visibility: str = ""
         # Set by the UI when the user types an interjection while the
         # assistant is running. We let the current tool/result cycle finish,
         # then suppress hidden auto-continue so the queued user message can
@@ -390,7 +396,7 @@ class AssistantSession(
         kb: Any = None,
     ) -> "AssistantSession":
         s = cls(registry=registry, ai_provider=ai_provider, kb=kb)
-        s.history = [ChatMessage.from_dict(m) for m in (d.get("history") or [])]
+        s.history = [_restore_history_message(m) for m in (d.get("history") or [])]
         s.events = [
             dict(item)
             for item in (d.get("events") or [])
@@ -542,7 +548,8 @@ class AssistantSession(
         visible_text = text or ""
         blocks = self._blocks_for_tool_trace(traces) or self._blocks_for_text(visible_text)
         if visible_text:
-            self.history.append(ChatMessage(
+            self.history.append(_build_turn_chat_message(
+                self,
                 role="assistant",
                 content=visible_text,
                 reasoning_content=response.get("reasoning_content") or "",
@@ -557,7 +564,7 @@ class AssistantSession(
             tool_calls=traces,
             blocks=blocks,
             tool_trace=traces,
-            status="done",
+            status="paused_for_interjection",
         )
 
     def set_auto_approve_tool(self, name: str, enabled: bool, force: bool = False) -> None:
@@ -771,7 +778,11 @@ class AssistantSession(
         if self._user_auto_approve_mode:
             return True
         if name in _DELEGATION_SCOPED_TOOLS and arguments:
-            delegated = delegated_scoped_tools(name, arguments)
+            delegated = delegated_scoped_tools(
+                name,
+                arguments,
+                api=getattr(self.registry, "api", None),
+            )
             if any(t in _NO_AUTO_APPROVE_TOOLS for t in delegated):
                 return False
             if any(t in _CONFIRM_TOOLS and t not in self._auto_approve_tools for t in delegated):
@@ -912,7 +923,11 @@ class AssistantSession(
                 item["covered_tool_ids"].append(tool_call["id"])
                 item["covered_tool_names"].append(name)
                 continue
-            delegated = delegated_scoped_tools(name, args)
+            delegated = delegated_scoped_tools(
+                name,
+                args,
+                api=getattr(self.registry, "api", None),
+            )
             if delegated and not self._user_auto_approve_mode:
                 if any(t in _NO_AUTO_APPROVE_TOOLS for t in delegated):
                     confirmations.append({
@@ -1009,6 +1024,14 @@ class AssistantSession(
                     "Re-issue this tool call with valid JSON arguments. Escape backslashes "
                     "(C:\\\\Users) and encode newlines as \\n inside JSON strings."
                 ),
+            }
+        if (
+            not getattr(self, "allow_web_search", True)
+            and name in {"web_search", "github_search", "mcp_github_candidate"}
+        ):
+            return {
+                "ok": False,
+                "error": "web search is disabled for this turn",
             }
         args = prepare_tool_arguments_for_dispatch(
             name,

@@ -14,6 +14,10 @@ from typing import Any
 from .attachments import *
 from .messages import *
 from .output import *
+from .session_loop_control import (
+    _build_turn_chat_message,
+    _tag_pending_assistant_visibility,
+)
 from .skills import *
 from .streaming import *
 from .tools import *
@@ -160,6 +164,13 @@ class SessionChatLoopMixin:
         # every Agent round on that surface without polluting GUI/floating-ball
         # schemas or permanently growing the session's frozen core.
         names = [name for name in names if name != "channel_reply"]
+        web_tools = set(ALWAYS_LOADED_WEB_TOOLS) | {"mcp_github_candidate"}
+        if bool(getattr(self, "allow_web_search", True)):
+            for web_name in ALWAYS_LOADED_WEB_TOOLS:
+                if web_name not in names and self.registry.get(web_name) is not None:
+                    names.append(web_name)
+        else:
+            names = [name for name in names if name not in web_tools]
         turn_source = str(
             source if source is not None else getattr(self, "_current_turn_source", "")
         ).strip()
@@ -351,6 +362,10 @@ class SessionChatLoopMixin:
         message_source: str = "",
         message_source_ref: str = "",
         thinking_effort: str | None = None,
+        preserve_todos: bool = False,
+        room_visibility: str = "",
+        room_message_id: str = "",
+        room_turn_id: str = "",
     ) -> ChatResponse:
         import time as _time
         if thinking_effort is not None:
@@ -364,6 +379,12 @@ class SessionChatLoopMixin:
         self._todos_touched_this_turn = False
         self._user_decision_requested = False
         self._team_room_passed = False
+        norm_room_visibility = str(room_visibility or "").strip().lower()
+        self._current_room_visibility = (
+            norm_room_visibility if norm_room_visibility in {"private", "group"} else ""
+        )
+        self._current_room_message_id = str(room_message_id or "").strip()
+        self._current_room_turn_id = str(room_turn_id or "").strip()
         # Model-authored presentation cards are deduped per turn at the source:
         # if the model re-calls show_structured_card with identical content in
         # the same turn (a common agent-loop repeat), the second call is a
@@ -493,6 +514,7 @@ class SessionChatLoopMixin:
         if (
             not is_scheduled_input
             and not is_runtime_result
+            and not preserve_todos
             and self.todos
             and not self._todos_plan_approved
             and str(message or "").strip()
@@ -518,7 +540,8 @@ class SessionChatLoopMixin:
                     timestamp=_time.time(),
                 ))
             ack = "已取消当前任务计划。你可以随时输入新的指令。"
-            self.history.append(ChatMessage(
+            self.history.append(_build_turn_chat_message(
+                self,
                 role="assistant",
                 content=ack,
                 blocks=self._blocks_for_text(ack),
@@ -630,7 +653,8 @@ class SessionChatLoopMixin:
                     "好的，已暂停。你可以随时输入下一步指令，"
                     "或者贴新的提示让 AI 接着推进。"
                 )
-                self.history.append(ChatMessage(
+                self.history.append(_build_turn_chat_message(
+                    self,
                     role="assistant",
                     content=ack,
                     blocks=self._blocks_for_text(ack),
@@ -1096,7 +1120,8 @@ class SessionChatLoopMixin:
                     and not self._cancel_requested
                     and not self._pause_after_current_response
                 ):
-                    self.history.append(ChatMessage(
+                    self.history.append(_build_turn_chat_message(
+                        self,
                         role="assistant",
                         content=result,
                         reasoning_content=response.get("reasoning_content") or "",
@@ -1137,7 +1162,8 @@ class SessionChatLoopMixin:
                     and not self._cancel_requested
                     and not self._pause_after_current_response
                 ):
-                    self.history.append(ChatMessage(
+                    self.history.append(_build_turn_chat_message(
+                        self,
                         role="assistant",
                         content=result,
                         reasoning_content=response.get("reasoning_content") or "",
@@ -1190,7 +1216,8 @@ class SessionChatLoopMixin:
                         return acceptance["response"]
                 if not is_runtime_result:
                     result = self._append_active_child_agent_note(result)
-                self.history.append(ChatMessage(
+                self.history.append(_build_turn_chat_message(
+                    self,
                     role="assistant",
                     content=result,
                     reasoning_content=response.get("reasoning_content") or "",
@@ -1241,6 +1268,7 @@ class SessionChatLoopMixin:
                         confirm_id=item["tool_call"]["id"],
                         runtime=item.get("runtime", ""),
                         covered_tool_names=item.get("covered_tool_names"),
+                        always_confirm=bool(item.get("always_confirm")),
                     )
                     for item in permission_needed
                 ]
@@ -1263,7 +1291,8 @@ class SessionChatLoopMixin:
                 reasoning_content=response.get("reasoning_content") or "",
                 provider_content=response.get("provider_content") or [],
             ))
-            self.history.append(ChatMessage(
+            self.history.append(_build_turn_chat_message(
+                self,
                 role="assistant", content=response.get("content") or "",
                 tool_calls=tc_list,
                 reasoning_content=response.get("reasoning_content") or "",
@@ -1374,7 +1403,8 @@ class SessionChatLoopMixin:
                         reasoning_content=decision_resp.get("reasoning_content") or "",
                         provider_content=decision_resp.get("provider_content") or [],
                     ))
-                    self.history.append(ChatMessage(
+                    self.history.append(_build_turn_chat_message(
+                        self,
                         role="assistant",
                         content=decision_content,
                         tool_calls=decision_tcs,
@@ -1408,6 +1438,7 @@ class SessionChatLoopMixin:
                                 confirm_id=item["tool_call"]["id"],
                                 runtime=item.get("runtime", ""),
                                 covered_tool_names=item.get("covered_tool_names"),
+                                always_confirm=bool(item.get("always_confirm")),
                             )
                             for item in permission_needed_dec
                         ]
@@ -1484,7 +1515,8 @@ class SessionChatLoopMixin:
                                 and not self._cancel_requested
                                 and not self._pause_after_current_response
                             ):
-                                self.history.append(ChatMessage(
+                                self.history.append(_build_turn_chat_message(
+                                    self,
                                     role="assistant",
                                     content=result,
                                     reasoning_content=response.get("reasoning_content") or "",
@@ -1523,7 +1555,8 @@ class SessionChatLoopMixin:
                                 and not self._cancel_requested
                                 and not self._pause_after_current_response
                             ):
-                                self.history.append(ChatMessage(
+                                self.history.append(_build_turn_chat_message(
+                                    self,
                                     role="assistant",
                                     content=result,
                                     reasoning_content=response.get("reasoning_content") or "",
@@ -1571,7 +1604,8 @@ class SessionChatLoopMixin:
                                     continue
                                 if acceptance.get("response") is not None:
                                     return acceptance["response"]
-                            self.history.append(ChatMessage(
+                            self.history.append(_build_turn_chat_message(
+                                self,
                                 role="assistant",
                                 content=result,
                                 reasoning_content=response.get("reasoning_content") or "",
@@ -1616,6 +1650,7 @@ class SessionChatLoopMixin:
                                     confirm_id=item["tool_call"]["id"],
                                     runtime=item.get("runtime", ""),
                                     covered_tool_names=item.get("covered_tool_names"),
+                                    always_confirm=bool(item.get("always_confirm")),
                                 )
                                 for item in permission_needed_b
                             ]
@@ -1636,7 +1671,8 @@ class SessionChatLoopMixin:
                             reasoning_content=response.get("reasoning_content") or "",
                             provider_content=response.get("provider_content") or [],
                         ))
-                        self.history.append(ChatMessage(
+                        self.history.append(_build_turn_chat_message(
+                            self,
                             role="assistant", content=response.get("content") or "",
                             tool_calls=tc_list,
                             reasoning_content=response.get("reasoning_content") or "",
@@ -1698,7 +1734,8 @@ class SessionChatLoopMixin:
 
         blocks = self._blocks_for_tool_trace(tool_calls_made) or self._blocks_for_text(result)
         if result and not (is_runtime_result and terminal_status == "ai_error"):
-            self.history.append(ChatMessage(
+            self.history.append(_build_turn_chat_message(
+                self,
                 role="assistant",
                 content=result,
                 blocks=blocks,
@@ -1874,7 +1911,7 @@ class SessionChatLoopMixin:
         tc = requirement["tool_call"]
         fn_name, args = self._resolved_tool_call(tc, requirement=requirement)
         approved_runtime = str(requirement.get("runtime") or "")
-        if approve_session and not approved_runtime:
+        if approve_session and not approved_runtime and not bool(requirement.get("always_confirm")):
             self.set_auto_approve_tool(fn_name, True)
 
         if self._cancel_requested:
@@ -1910,8 +1947,9 @@ class SessionChatLoopMixin:
         assistant_response = p.get("assistant_response")
         if assistant_response:
             self._append_pending_assistant_once(assistant_response, tc["id"])
+            _tag_pending_assistant_visibility(self, tc["id"])
         self._record_confirmation_decision(typed, p, timestamp=_time.time())
-        self.history.append(ChatMessage(role="tool", content=result_str, tool_call_id=tc["id"], timestamp=_time.time()))
+        self.history.append(_build_turn_chat_message(self, role="tool", content=result_str, tool_call_id=tc["id"], timestamp=_time.time()))
         await self._emit_checkpoint()
         if self._user_decision_requested:
             await self._emit_status(on_status, "已暂停，等待用户决定。")
@@ -1949,6 +1987,7 @@ class SessionChatLoopMixin:
                     next_args,
                     runtime=requirement.get("runtime", ""),
                     covered_tool_names=requirement.get("covered_tool_names"),
+                    always_confirm=bool(requirement.get("always_confirm")),
                 ))
                 return ChatResponse(
                     text=f"已执行 {fn_name}。还需要确认下一步：{next_name}。",
@@ -1981,7 +2020,7 @@ class SessionChatLoopMixin:
             tool_calls_made.append(next_trace)
             await self._emit_trace_blocks(on_block, next_trace)
             base_messages.append({"role": "tool", "tool_call_id": next_tc["id"], "content": next_result_str})
-            self.history.append(ChatMessage(role="tool", content=next_result_str, tool_call_id=next_tc["id"], timestamp=_time.time()))
+            self.history.append(_build_turn_chat_message(self, role="tool", content=next_result_str, tool_call_id=next_tc["id"], timestamp=_time.time()))
             await self._emit_checkpoint()
             if self._user_decision_requested:
                 await self._emit_status(on_status, "已暂停，等待用户决定。")
@@ -2035,7 +2074,8 @@ class SessionChatLoopMixin:
                         and not self._cancel_requested
                         and not self._pause_after_current_response
                     ):
-                        self.history.append(ChatMessage(
+                        self.history.append(_build_turn_chat_message(
+                            self,
                             role="assistant",
                             content=result,
                             reasoning_content=response.get("reasoning_content") or "",
@@ -2075,7 +2115,8 @@ class SessionChatLoopMixin:
                         and not self._cancel_requested
                         and not self._pause_after_current_response
                     ):
-                        self.history.append(ChatMessage(
+                        self.history.append(_build_turn_chat_message(
+                            self,
                             role="assistant",
                             content=result,
                             reasoning_content=response.get("reasoning_content") or "",
@@ -2124,7 +2165,8 @@ class SessionChatLoopMixin:
                             continue
                         if acceptance.get("response") is not None:
                             return acceptance["response"]
-                    self.history.append(ChatMessage(
+                    self.history.append(_build_turn_chat_message(
+                        self,
                         role="assistant",
                         content=result,
                         reasoning_content=response.get("reasoning_content") or "",
@@ -2169,7 +2211,8 @@ class SessionChatLoopMixin:
                                 reasoning_content=response.get("reasoning_content") or "",
                                 provider_content=response.get("provider_content") or [],
                             ))
-                            self.history.append(ChatMessage(
+                            self.history.append(_build_turn_chat_message(
+                                self,
                                 role="assistant",
                                 content=response.get("content") or "",
                                 tool_calls=tc_list,
@@ -2185,7 +2228,7 @@ class SessionChatLoopMixin:
                         tool_calls_made.append(dup_trace)
                         await self._emit_trace_blocks(on_block, dup_trace)
                         messages.append({"role": "tool", "tool_call_id": next_tc["id"], "content": duplicate_str})
-                        self.history.append(ChatMessage(role="tool", content=duplicate_str, tool_call_id=next_tc["id"], timestamp=_time.time()))
+                        self.history.append(_build_turn_chat_message(self, role="tool", content=duplicate_str, tool_call_id=next_tc["id"], timestamp=_time.time()))
                     else:
                         fresh_tc_list.append(next_tc)
                 if assistant_appended and not fresh_tc_list:
@@ -2207,6 +2250,7 @@ class SessionChatLoopMixin:
                         needs_permission["arguments"],
                         runtime=needs_permission.get("runtime", ""),
                         covered_tool_names=needs_permission.get("covered_tool_names"),
+                        always_confirm=bool(needs_permission.get("always_confirm")),
                     ))
                     return ChatResponse(
                         text=response.get("content") or "",
@@ -2225,7 +2269,8 @@ class SessionChatLoopMixin:
                         reasoning_content=response.get("reasoning_content") or "",
                         provider_content=response.get("provider_content") or [],
                     ))
-                    self.history.append(ChatMessage(
+                    self.history.append(_build_turn_chat_message(
+                        self,
                         role="assistant",
                         content=response.get("content") or "",
                         tool_calls=tc_list,
@@ -2299,9 +2344,14 @@ class SessionChatLoopMixin:
 
         typed = decision or confirmation_decision_from_legacy_message(message) or {}
         dtype = str(typed.get("type") or "").strip().lower()
+        always_confirm_names = {
+            str(item.get("name") or "")
+            for item in confirmations
+            if item.get("always_confirm") and item.get("name")
+        }
 
         for name in typed.get("auto_allow_names") or []:
-            if name and str(name) not in auto_allow_names:
+            if name and str(name) not in always_confirm_names and str(name) not in auto_allow_names:
                 auto_allow_names.append(str(name))
         for perm in typed.get("auto_allow_permissions") or []:
             if perm and str(perm) not in auto_allow_permissions:
@@ -2319,7 +2369,7 @@ class SessionChatLoopMixin:
                     for item in confirmations:
                         if item["tool_call"]["id"] != call_id:
                             continue
-                        if item.get("runtime"):
+                        if item.get("runtime") or item.get("always_confirm"):
                             break
                         perm_key = self._mcp_permission_key(
                             item["name"], item.get("arguments") or {}
@@ -2336,7 +2386,7 @@ class SessionChatLoopMixin:
             elif verdict == "allow_session":
                 for item in confirmations:
                     decisions.setdefault(item["tool_call"]["id"], "allow_session")
-                    if item.get("runtime"):
+                    if item.get("runtime") or item.get("always_confirm"):
                         continue
                     perm_key = self._mcp_permission_key(
                         item["name"], item.get("arguments") or {}
@@ -2389,6 +2439,7 @@ class SessionChatLoopMixin:
                     decision="allow" if decisions.get(item["tool_call"]["id"]) in approved_set else "",
                     runtime=item.get("runtime", ""),
                     covered_tool_names=item.get("covered_tool_names"),
+                    always_confirm=bool(item.get("always_confirm")),
                 )
                 for item in confirmations
             ]
@@ -2406,7 +2457,11 @@ class SessionChatLoopMixin:
 
         # ---- everyone approved → register session auto-allows and run ----
         for name in auto_allow_names:
-            if name and (name not in _NO_AUTO_APPROVE_TOOLS or name in _REVERSE_DYNAMIC_TOOLS):
+            if (
+                name
+                and name not in always_confirm_names
+                and (name not in _NO_AUTO_APPROVE_TOOLS or name in _REVERSE_DYNAMIC_TOOLS)
+            ):
                 self.set_auto_approve_tool(name, True)
         for perm_key in auto_allow_permissions:
             if perm_key:
@@ -2418,6 +2473,7 @@ class SessionChatLoopMixin:
         base_messages = list(p.get("messages") or [])
         if assistant_response and tc_list:
             self._append_pending_assistant_once(assistant_response, tc_list[0]["id"])
+            _tag_pending_assistant_visibility(self, tc_list[0]["id"])
             base_messages.append(self._assistant_prompt_dict(
                 assistant_response.get("content") or "",
                 tool_calls=assistant_response.get("tool_calls") or tc_list,
@@ -2492,11 +2548,14 @@ class SessionChatLoopMixin:
             tool_calls_made.append(trace)
             await self._emit_trace_blocks(on_block, trace)
             base_messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result_str})
-            self.history.append(ChatMessage(role="tool", content=result_str, tool_call_id=tc["id"], timestamp=_time.time()))
+            self.history.append(_build_turn_chat_message(self, role="tool", content=result_str, tool_call_id=tc["id"], timestamp=_time.time()))
             await self._emit_checkpoint()
             if self._user_decision_requested:
                 await self._emit_status(on_status, "已暂停，等待用户决定。")
                 return self._commit_user_decision_stop(self._last_partial_text, tool_calls_made, tc_list, base_messages)
+            if self._team_room_passed:
+                self._fill_missing_tool_results(tc_list, base_messages, reason="team_room_pass")
+                return self._commit_team_room_silence(tool_calls_made)
 
         if self._pause_after_current_response:
             await self._emit_status(on_status, "已暂停，优先处理你的插话...")
@@ -2545,7 +2604,8 @@ class SessionChatLoopMixin:
                         and not self._cancel_requested
                         and not self._pause_after_current_response
                     ):
-                        self.history.append(ChatMessage(
+                        self.history.append(_build_turn_chat_message(
+                            self,
                             role="assistant",
                             content=result,
                             reasoning_content=response.get("reasoning_content") or "",
@@ -2584,7 +2644,8 @@ class SessionChatLoopMixin:
                         and not self._cancel_requested
                         and not self._pause_after_current_response
                     ):
-                        self.history.append(ChatMessage(
+                        self.history.append(_build_turn_chat_message(
+                            self,
                             role="assistant",
                             content=result,
                             reasoning_content=response.get("reasoning_content") or "",
@@ -2632,7 +2693,8 @@ class SessionChatLoopMixin:
                             continue
                         if acceptance.get("response") is not None:
                             return acceptance["response"]
-                    self.history.append(ChatMessage(
+                    self.history.append(_build_turn_chat_message(
+                        self,
                         role="assistant",
                         content=result,
                         reasoning_content=response.get("reasoning_content") or "",
@@ -2676,6 +2738,7 @@ class SessionChatLoopMixin:
                             confirm_id=item["tool_call"]["id"],
                             runtime=item.get("runtime", ""),
                             covered_tool_names=item.get("covered_tool_names"),
+                            always_confirm=bool(item.get("always_confirm")),
                         )
                         for item in permission_needed
                     )
@@ -2700,7 +2763,8 @@ class SessionChatLoopMixin:
                     reasoning_content=response.get("reasoning_content") or "",
                     provider_content=response.get("provider_content") or [],
                 ))
-                self.history.append(ChatMessage(
+                self.history.append(_build_turn_chat_message(
+                    self,
                     role="assistant", content=response.get("content") or "",
                     tool_calls=tc_next,
                     reasoning_content=response.get("reasoning_content") or "",
@@ -2739,7 +2803,8 @@ class SessionChatLoopMixin:
             result = f"工具已执行完成，但后续整理失败: {e}"
 
         blocks = self._blocks_for_tool_trace(tool_calls_made) or self._blocks_for_text(result)
-        self.history.append(ChatMessage(
+        self.history.append(_build_turn_chat_message(
+            self,
             role="assistant",
             content=result,
             blocks=blocks,

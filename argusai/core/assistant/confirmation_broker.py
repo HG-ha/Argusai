@@ -22,6 +22,7 @@ class ExternalConfirmationTicket:
     tool_name: str
     arguments: dict[str, Any]
     permission_key: str = ""
+    always_confirm: bool = False
     created_at: float = field(default_factory=time.time)
     decision: str = ""
     event: threading.Event = field(default_factory=threading.Event)
@@ -136,6 +137,11 @@ class ConfirmationBroker:
                     }]
             if not requirements:
                 return None
+            ticket_always_confirm = any(
+                bool(item.get("always_confirm"))
+                for item in requirements
+                if isinstance(item, dict)
+            )
             pending_id = f"external-{uuid.uuid4().hex}"
             ticket = ExternalConfirmationTicket(
                 session_id=session_id,
@@ -144,6 +150,7 @@ class ConfirmationBroker:
                 tool_name=tool_name,
                 arguments=dict(arguments),
                 permission_key=permission_key,
+                always_confirm=ticket_always_confirm,
             )
             pending = {
                 "external": True,

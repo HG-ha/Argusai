@@ -13,6 +13,7 @@ const props = defineProps({
 const emit = defineEmits(['close', 'select', 'refresh'])
 
 const search = ref('')
+const isSearchFocused = ref(false)
 const searchInput = ref(null)
 const pickerRoot = ref(null)
 const collapsed = ref(new Set())
@@ -61,12 +62,21 @@ const flatOptions = computed(() => {
   return rows
 })
 
+const optionIndexMap = computed(() => {
+  const map = new Map()
+  flatOptions.value.forEach((item, idx) => {
+    if (item.value && !map.has(item.value)) map.set(item.value, idx)
+  })
+  return map
+})
+
 function optionIndexFor(value) {
-  const target = String(value || '')
-  return flatOptions.value.findIndex(item => item.value === target)
+  const idx = optionIndexMap.value.get(String(value || ''))
+  return idx === undefined ? -1 : idx
 }
 
 function activeOptionId() {
+  if (query.value && !visibleGroups.value.length) return undefined
   const opt = flatOptions.value[activeIndex.value]
   return opt ? `team-model-opt-${activeIndex.value}` : undefined
 }
@@ -83,8 +93,8 @@ function resetActiveIndex({ preferFirstMatch = false } = {}) {
     activeIndex.value = -1
     return
   }
-  if (preferFirstMatch && query.value && options.length > 1) {
-    activeIndex.value = 1
+  if (preferFirstMatch && query.value) {
+    activeIndex.value = options.length > 1 ? 1 : -1
     return
   }
   const currentIdx = options.findIndex(item => item.value === String(props.current || ''))
@@ -127,6 +137,7 @@ async function clearSearch() {
 }
 
 function moveActive(delta) {
+  if (query.value && !visibleGroups.value.length) return
   const len = flatOptions.value.length
   if (!len) return
   if (activeIndex.value < 0 || activeIndex.value >= len) {
@@ -139,7 +150,7 @@ function moveActive(delta) {
 
 function onPickerKeydown(event) {
   if (isImeKeydown(event)) return
-  if (event.key === 'Escape' && search.value) {
+  if (event.key === 'Escape' && search.value && event.target === searchInput.value) {
     event.preventDefault()
     event.stopPropagation()
     clearSearch()
@@ -158,9 +169,15 @@ function onPickerKeydown(event) {
   if (event.key === 'Enter') {
     const tag = event.target?.tagName
     if (tag === 'BUTTON') return
+    if (query.value && !visibleGroups.value.length) {
+      event.preventDefault()
+      event.stopPropagation()
+      return
+    }
     const opt = flatOptions.value[activeIndex.value]
     if (!opt || props.loading) return
     event.preventDefault()
+    event.stopPropagation()
     pick(opt.value)
   }
 }
@@ -172,6 +189,10 @@ function onSearchKeydown(event) {
     return
   }
   if (event.key !== 'Enter') return
+  if (query.value && !visibleGroups.value.length) {
+    event.preventDefault()
+    return
+  }
   const opt = flatOptions.value[activeIndex.value]
   if (opt && !props.loading) {
     event.preventDefault()
@@ -191,11 +212,36 @@ watch(query, () => {
 watch(
   () => props.open,
   async open => {
-    if (!open) return
+    if (!open) {
+      isSearchFocused.value = false
+      return
+    }
     search.value = ''
     resetCollapse()
     resetActiveIndex()
     await nextTick()
+    if (!props.open) return
+    searchInput.value?.focus?.()
+    scrollActiveIntoView()
+  },
+)
+
+watch(
+  () => props.models,
+  async (nextModels, prevModels) => {
+    if (!props.open) return
+    if (!nextModels?.length) isSearchFocused.value = false
+    const becameLoaded = !(prevModels?.length) && Boolean(nextModels?.length)
+    const searchFocused = typeof document !== 'undefined' && document.activeElement === searchInput.value
+    if (becameLoaded) {
+      resetCollapse()
+    }
+    if (becameLoaded || searchFocused || activeIndex.value >= flatOptions.value.length || (query.value && !visibleGroups.value.length) || (activeIndex.value < 0 && visibleGroups.value.length > 0)) {
+      resetActiveIndex({ preferFirstMatch: Boolean(query.value) })
+    }
+    if (!becameLoaded && !searchFocused) return
+    await nextTick()
+    if (!props.open) return
     searchInput.value?.focus?.()
     scrollActiveIntoView()
   },
@@ -208,7 +254,7 @@ watch(
     size="md"
     :title="t('assistant.acpModelTitle')"
     :close-label="t('common.close')"
-    :close-on-esc="!search"
+    :close-on-esc="!(search && isSearchFocused)"
     @close="emit('close')"
   >
     <div ref="pickerRoot" class="team-model-picker" @keydown.capture="onPickerKeydown">
@@ -228,6 +274,8 @@ watch(
           autocomplete="off"
           spellcheck="false"
           :placeholder="t('assistant.acpModelSearchPlaceholder')"
+          @focus="isSearchFocused = true"
+          @blur="isSearchFocused = false"
           @keydown="onSearchKeydown"
         />
         <button v-if="search" type="button" class="search-clear" :aria-label="t('assistant.acpModelSearchClear')" @click="clearSearch">×</button>
@@ -241,13 +289,13 @@ watch(
         data-opt-index="0"
         type="button"
         role="option"
-        :aria-selected="activeIndex === 0"
+        :aria-selected="!current"
         class="default-model"
-        :class="{ active: !current, 'is-highlighted': activeIndex === 0 }"
-        @mouseenter="activeIndex = 0"
+        :class="{ active: !current, 'is-highlighted': activeIndex === 0 && !(query && !visibleGroups.length) }"
+        @mouseenter="!(query && !visibleGroups.length) && (activeIndex = 0)"
         @click="pick('')"
       >
-        <strong>{{ t('team.modelDefault') }}</strong>
+        <strong :title="t('team.modelDefault')">{{ t('team.modelDefault') }}</strong>
         <span v-if="!current" class="current-label">{{ t('assistant.acpModelCurrent') }}</span>
       </button>
 
@@ -261,18 +309,18 @@ watch(
         >
           <button type="button" class="group-toggle" :aria-expanded="!isCollapsed(group.key)" @click="toggle(group.key)">
             <span class="group-chevron" aria-hidden="true"></span>
-            <span class="group-title">{{ group.title }}</span>
+            <span class="group-title" :title="group.title">{{ group.title }}</span>
             <span class="group-meta">{{ t('assistant.acpModelCount', { n: group.models.length }) }}</span>
             <span v-if="group.current" class="current-label">{{ t('assistant.acpModelCurrent') }}</span>
           </button>
-          <ul v-show="!isCollapsed(group.key)" class="model-list">
-            <li v-for="model in group.models" :key="model.value">
+          <ul v-show="!isCollapsed(group.key)" class="model-list" role="group" :aria-label="group.title">
+            <li v-for="model in group.models" :key="model.value" role="none">
               <button
                 :id="optionIndexFor(model.value) >= 0 ? `team-model-opt-${optionIndexFor(model.value)}` : undefined"
                 :data-opt-index="optionIndexFor(model.value)"
                 type="button"
                 role="option"
-                :aria-selected="optionIndexFor(model.value) === activeIndex"
+                :aria-selected="String(model.value || '') === current"
                 :class="{
                   active: String(model.value || '') === current,
                   'is-highlighted': optionIndexFor(model.value) === activeIndex && activeIndex >= 0,
@@ -313,8 +361,10 @@ watch(
 }
 .team-model-search:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .team-model-search svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.4; }
-.team-model-search input { min-width: 0; flex: 1; padding: 0; border: 0; outline: 0; background: transparent; color: var(--fg); }
-.search-clear { width: 20px; height: 20px; padding: 0; border: 0; background: transparent; color: var(--muted); }
+.team-model-search input { min-width: 0; flex: 1; padding: 0; border: 0; outline: 0; box-shadow: none; background: transparent; color: var(--fg); }
+.team-model-search input:focus,
+.team-model-search input:focus-visible { outline: none; box-shadow: none; }
+.search-clear { width: 20px; height: 20px; flex: none; padding: 0; border: 0; background: transparent; color: var(--muted); }
 .model-hint { margin: 0; color: var(--muted-2); font-size: 11px; line-height: 1.5; }
 .default-model {
   display: flex; align-items: center; gap: 8px; width: 100%; padding: 9px 11px;
@@ -322,8 +372,8 @@ watch(
 }
 .default-model strong { min-width: 0; flex: 1; color: var(--fg-strong); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
 .model-listbox { display: flex; flex-direction: column; gap: 10px; }
-.default-model.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
-.default-model.is-highlighted { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: var(--accent-soft); }
+.default-model.active { border-color: color-mix(in srgb, var(--accent) 32%, var(--border)); background: color-mix(in srgb, var(--accent) 8%, var(--card-bg)); }
+.default-model.is-highlighted { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 2px var(--accent-soft); }
 .model-groups { display: flex; max-height: min(420px, calc(100dvh - var(--titlebar-h, 0px) - 310px)); flex-direction: column; gap: 8px; overflow-y: auto; }
 .model-group { border: 1px solid var(--border); border-radius: 10px; background: var(--bg-sunken); }
 .model-group.current { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
@@ -339,7 +389,7 @@ watch(
 .model-group.collapsed .group-chevron { transform: rotate(-45deg); }
 .group-title { min-width: 0; flex: 1; color: var(--fg-strong); font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .group-meta { color: var(--muted-2); font-size: 10px; }
-.current-label { flex: none; color: var(--accent); font-size: 10px; }
+.current-label { flex: none; padding: 2px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: 10px; font-weight: 600; }
 .model-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0 8px 8px; list-style: none; }
 .model-list button {
   width: 100%; display: flex; align-items: center; gap: 8px; padding: 8px 10px;
@@ -347,8 +397,8 @@ watch(
   white-space: normal;
 }
 .model-list button:hover:not(:disabled) { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); }
-.model-list button.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
-.model-list button.is-highlighted { border-color: color-mix(in srgb, var(--accent) 55%, var(--border)); background: var(--accent-soft); }
+.model-list button.active { border-color: color-mix(in srgb, var(--accent) 32%, var(--border)); background: color-mix(in srgb, var(--accent) 8%, var(--card-bg)); }
+.model-list button.is-highlighted { border-color: var(--accent); background: var(--accent-soft); box-shadow: 0 0 0 2px var(--accent-soft); }
 .model-list strong { min-width: 0; flex: 1; font-size: 12px; overflow-wrap: anywhere; }
 .model-empty { padding: 22px 12px; color: var(--muted); font-size: 12px; text-align: center; }
 </style>

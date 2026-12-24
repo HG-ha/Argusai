@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import sys
@@ -974,23 +975,106 @@ def open_proxy_captures_dir(api: Any, **kwargs: Any) -> dict[str, Any]:
     return api.open_proxy_captures_dir()
 
 
+def _deny_if_team_not_in_channel_allowlist(
+    api: Any,
+    team_id: str,
+    kwargs: dict[str, Any],
+    **extra: Any,
+) -> dict[str, Any] | None:
+    """Reject restricted channel turns from accessing unauthorized standing teams."""
+    allowlist = channel_turn_session_allowlist(api, kwargs)
+    if allowlist is None:
+        return None
+    from argusai.core.assistant.team_room import LEAD_SESSION_PREFIX, validate_team_id
+
+    raw = str(team_id or "").strip().lower()
+    try:
+        tid = validate_team_id(raw)
+    except ValueError:
+        return {
+            "ok": False,
+            "error": "team is not granted to this channel pairing",
+            "team_id": raw,
+            **extra,
+        }
+    if f"{LEAD_SESSION_PREFIX}{tid}" not in allowlist:
+        return {
+            "ok": False,
+            "error": "team is not granted to this channel pairing",
+            "team_id": tid,
+            **extra,
+        }
+    return None
+
+
 def team_list(api: Any, **kwargs: Any) -> dict[str, Any]:
     """List standing (global, cross-session) Agent Teams and their live status.
 
     Each team has team_id, name, objective, status summary, and members_preview.
     Use team_get(team_id) for the full member roster, or team_add_member to grow one.
     """
-    return api.list_teams()
+    allowlist = channel_turn_session_allowlist(api, kwargs)
+    res = api.list_teams()
+    if allowlist is None or not isinstance(res, dict):
+        return res
+    teams = res.get("teams")
+    if isinstance(teams, list):
+        from argusai.core.assistant.team_room import LEAD_SESSION_PREFIX
+
+        filtered = [
+            t
+            for t in teams
+            if isinstance(t, dict)
+            and f"{LEAD_SESSION_PREFIX}{str(t.get('team_id') or '').strip().lower()}" in allowlist
+        ]
+        return {**res, "teams": filtered}
+    return res
 
 
 def team_get(api: Any, team_id: str = "", **kwargs: Any) -> dict[str, Any]:
     """Read a standing team's roster/statuses; member completed means its turn ended, not that the team objective is met."""
+    denied = _deny_if_team_not_in_channel_allowlist(api, team_id, kwargs)
+    if denied is not None:
+        return denied
     return api.get_team(str(team_id or ""))
 
 
-def team_chat_get(api: Any, team_id: str = "", **kwargs: Any) -> dict[str, Any]:
+def team_chat_get(
+    api: Any,
+    team_id: str = "",
+    since_seq: int = 0,
+    since_ts: float = 0,
+    limit: int = 0,
+    **kwargs: Any,
+) -> dict[str, Any]:
     """Read the merged chronological group chat for every member in one standing team."""
-    return api.get_team_chat(str(team_id or ""))
+    denied = _deny_if_team_not_in_channel_allowlist(api, team_id, kwargs, messages=[])
+    if denied is not None:
+        return denied
+    tid = str(team_id or "")
+    seq = _safe_int(since_seq, 0, 0, 100_000_000)
+    try:
+        ts = max(0.0, float(since_ts or 0))
+    except (TypeError, ValueError):
+        ts = 0.0
+    lim = _safe_int(limit, 0, 0, 1000)
+    get_fn = api.get_team_chat
+    try:
+        sig = inspect.signature(get_fn)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None:
+        params = sig.parameters
+        has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+        extra: dict[str, Any] = {}
+        if has_var_kw or "since_ts" in params:
+            extra["since_ts"] = ts
+        if has_var_kw or "limit" in params:
+            extra["limit"] = lim
+        if has_var_kw or "since_seq" in params:
+            extra["since_seq"] = seq
+        return get_fn(tid, **extra)
+    return get_fn(tid, since_ts=ts, limit=lim, since_seq=seq)
 
 
 def team_message_send(
@@ -999,14 +1083,35 @@ def team_message_send(
     message: str = "",
     agent_ids: list[str] | None = None,
     visibility: str = "group",
+    allow_web_search: bool | None = None,
+    reply_to: str = "",
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Send one group-chat command to all team members or selected agent_ids."""
-    return api.send_team_message(
+    denied = _deny_if_team_not_in_channel_allowlist(api, team_id, kwargs)
+    if denied is not None:
+        return denied
+    send_fn = api.send_team_message
+    extra: dict[str, Any] = {}
+    if allow_web_search is not None:
+        extra["options"] = {"allow_web_search": bool(allow_web_search)}
+    reply_to_s = str(reply_to or "").strip()
+    if reply_to_s:
+        extra["reply_to"] = reply_to_s
+    if extra:
+        try:
+            sig = inspect.signature(send_fn)
+            params = sig.parameters
+            has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+            extra = {k: v for k, v in extra.items() if has_var_kw or k in params}
+        except (TypeError, ValueError):
+            pass
+    return send_fn(
         str(team_id or ""),
         str(message or ""),
         agent_ids if isinstance(agent_ids, list) else None,
         str(visibility or "group"),
+        **extra,
     )
 
 
@@ -1016,8 +1121,11 @@ def team_create(
     """Create a standing Agent Team (persists across chats; shown in the Team menu).
 
     Optional preset='web_audit'|'recon_sweep'|'reverse_triage' auto-spawns the
-    built-in squad when objective is provided. Returns the new team with its team_id.
+    built-in squad (falling back to the team name when objective is omitted).
+    Returns the new team with its team_id.
     """
+    if channel_turn_session_allowlist(api, kwargs) is not None:
+        return {"ok": False, "error": "cannot create a standing team from a restricted channel turn"}
     return api.create_team(
         {"name": str(name or ""), "objective": str(objective or ""), "preset": str(preset or "")}
     )
@@ -1027,6 +1135,9 @@ def team_update(
     api: Any, team_id: str = "", name: str = "", objective: str = "", **kwargs: Any
 ) -> dict[str, Any]:
     """Rename a standing Agent Team or update its objective."""
+    denied = _deny_if_team_not_in_channel_allowlist(api, team_id, kwargs)
+    if denied is not None:
+        return denied
     patch: dict[str, Any] = {}
     if str(name or "").strip():
         patch["name"] = str(name).strip()
@@ -1037,7 +1148,13 @@ def team_update(
 
 def team_delete(api: Any, team_id: str = "", **kwargs: Any) -> dict[str, Any]:
     """Permanently delete a standing Agent Team and stop all its member Agents."""
+    denied = _deny_if_team_not_in_channel_allowlist(api, team_id, kwargs)
+    if denied is not None:
+        return denied
     return api.delete_team(str(team_id or ""))
+
+
+_VALID_TEAM_APPROVAL_MODES = frozenset({"", "manual", "leader_auto"})
 
 
 def team_add_member(
@@ -1055,6 +1172,8 @@ def team_add_member(
     backend: str = "native",
     runtime_id: str = "",
     use_worktree: bool = False,
+    scope_ref: str = "",
+    confirm_high_risk: bool = False,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Recruit one member into a standing team. The member waits for the first command.
@@ -1062,29 +1181,54 @@ def team_add_member(
     permission='readonly' (safe default) or 'scoped' (then requested_tools is the
     exact tool whitelist). Members are leaves — they cannot recruit further Agents.
     """
-    return api.add_team_member(
-        str(team_id or ""),
-        {
-            "role": str(role or ""),
-            "objective": str(objective or ""),
-            "context": str(context or ""),
-            "expected_output": str(expected_output or ""),
-            "permission": str(permission or "readonly"),
-            "requested_tools": requested_tools if isinstance(requested_tools, list) else [],
-            "model": str(model or ""),
-            "approval_mode": str(approval_mode or "leader_auto"),
-            "allow_web_search": bool(allow_web_search),
-            "backend": str(backend or "native").strip().lower(),
-            "runtime_id": str(runtime_id or "").strip(),
-            "use_worktree": bool(use_worktree),
-        },
-    )
+    denied = _deny_if_team_not_in_channel_allowlist(api, team_id, kwargs)
+    if denied is not None:
+        return denied
+    backend_norm = str(backend or "native").strip().lower()
+    if backend_norm == "native" and bool(use_worktree):
+        return {
+            "ok": False,
+            "error": (
+                "use_worktree is supported only when backend='acp'; "
+                "set backend='acp' with a runtime_id or pass use_worktree=False."
+            ),
+        }
+    approval_mode_norm = str(approval_mode or "").lower()
+    if approval_mode_norm not in _VALID_TEAM_APPROVAL_MODES:
+        return {
+            "ok": False,
+            "error": (
+                f"invalid approval_mode: {approval_mode!r} "
+                "(expected 'manual' or 'leader_auto')"
+            ),
+        }
+    payload: dict[str, Any] = {
+        "role": str(role or ""),
+        "objective": str(objective or ""),
+        "context": str(context or ""),
+        "expected_output": str(expected_output or ""),
+        "permission": str(permission or "readonly"),
+        "requested_tools": requested_tools if isinstance(requested_tools, list) else [],
+        "model": str(model or ""),
+        "approval_mode": approval_mode_norm or "leader_auto",
+        "allow_web_search": bool(allow_web_search),
+        "backend": backend_norm,
+        "runtime_id": str(runtime_id or "").strip(),
+        "use_worktree": bool(use_worktree),
+        "scope_ref": str(scope_ref or "").strip(),
+    }
+    if confirm_high_risk:
+        payload["confirm_high_risk"] = True
+    return api.add_team_member(str(team_id or ""), payload)
 
 
 def team_member_get(
     api: Any, team_id: str = "", agent_id: str = "", **kwargs: Any
 ) -> dict[str, Any]:
     """Read one standing-team member's status, summary, events, and conversation history."""
+    denied = _deny_if_team_not_in_channel_allowlist(api, team_id, kwargs)
+    if denied is not None:
+        return denied
     return api.get_team_member(str(team_id or ""), str(agent_id or ""))
 
 
@@ -1094,28 +1238,56 @@ def team_member_update(
     agent_id: str = "",
     role: str = "",
     objective: str = "",
+    context: str | None = None,
+    expected_output: str | None = None,
+    scope_ref: str | None = None,
     permission: str = "",
     requested_tools: list[str] | None = None,
     model: str | None = None,
+    clear_model: bool = False,
     approval_mode: str = "",
     allow_web_search: bool | None = None,
+    confirm_high_risk: bool = False,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Edit one standing-team member's assignment, capability projection, and model."""
+    denied = _deny_if_team_not_in_channel_allowlist(api, team_id, kwargs)
+    if denied is not None:
+        return denied
     patch: dict[str, Any] = {}
     if str(role or "").strip():
         patch["role"] = str(role).strip()
     if str(objective or "").strip():
         patch["objective"] = str(objective).strip()
+    if context is not None:
+        patch["context"] = str(context)
+    if expected_output is not None:
+        patch["expected_output"] = str(expected_output)
+    if scope_ref is not None:
+        patch["scope_ref"] = str(scope_ref).strip()
     if str(permission or "").strip():
         patch["permission"] = str(permission).strip()
+    if requested_tools is not None:
         patch["requested_tools"] = requested_tools if isinstance(requested_tools, list) else []
-    if model is not None:
+    if clear_model:
+        patch["model"] = ""
+    elif model is not None and str(model).strip() != "":
         patch["model"] = str(model)
-    if str(approval_mode or "").strip():
-        patch["approval_mode"] = str(approval_mode)
+    approval_mode_norm = str(approval_mode or "").lower()
+    if approval_mode_norm not in _VALID_TEAM_APPROVAL_MODES:
+        return {
+            "ok": False,
+            "error": (
+                f"invalid approval_mode: {approval_mode!r} "
+                "(expected '', 'manual', or 'leader_auto')"
+            ),
+        }
+    if approval_mode_norm:
+        patch["approval_mode"] = approval_mode_norm
     if allow_web_search is not None:
         patch["allow_web_search"] = bool(allow_web_search)
+    if confirm_high_risk:
+        patch["confirm_high_risk"] = True
     return api.update_team_member(str(team_id or ""), str(agent_id or ""), patch)
 
 
@@ -1133,6 +1305,9 @@ def team_member_send_input(
     if paused/completed/failed and ``resume=True``, wakes and resumes the member
     with ``message`` as its new instruction.
     """
+    denied = _deny_if_team_not_in_channel_allowlist(api, team_id, kwargs)
+    if denied is not None:
+        return denied
     tid = str(team_id or "")
     aid = str(agent_id or "")
     msg = str(message or "").strip()
@@ -1156,6 +1331,9 @@ def team_member_control(
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Manage a standing-team member's lifecycle: action='pause'|'resume'|'close'|'delete'."""
+    denied = _deny_if_team_not_in_channel_allowlist(api, team_id, kwargs)
+    if denied is not None:
+        return denied
     tid = str(team_id or "")
     aid = str(agent_id or "")
     act = str(action or "pause").strip().lower()
@@ -1168,6 +1346,985 @@ def team_member_control(
     if act in {"delete", "remove"}:
         return api.delete_team_member(tid, aid)
     return {"ok": False, "error": f"unknown action: {act} (expected pause|resume|close|delete)"}
+
+
+def _resolve_team_id(api: Any, team_id: str = "", kwargs: dict[str, Any] | None = None) -> str:
+    """Resolve an explicit ``team_id`` or fall back to ``team-<id>`` session context."""
+    from argusai.core.assistant.team_room import LEAD_SESSION_PREFIX, validate_team_id
+
+    raw_team_id = str(team_id or "").strip()
+    ctx = kwargs if isinstance(kwargs, dict) else {}
+    sess_objs: list[Any] = []
+    active_sess: Any = None
+    try:
+        from argusai.core.assistant.tools import tool_session_obj_override
+
+        active_sess = tool_session_obj_override.get()
+        if active_sess is not None:
+            sess_objs.append(active_sess)
+    except Exception:
+        pass
+    ctx_sess = ctx.get("_session")
+    if ctx_sess is not None:
+        sess_objs.append(ctx_sess)
+
+    parent_candidates: list[str] = []
+    session_candidates: list[str] = []
+    is_child_depth = False
+    for sess in sess_objs:
+        if sess is None:
+            continue
+        reg = getattr(sess, "registry", None)
+        reg_sid = str(getattr(reg, "session_id", "") or "").strip()
+        if reg_sid:
+            session_candidates.append(reg_sid)
+        parent_candidates.append(str(getattr(sess, "_parent_session_id", "") or "").strip())
+        parent_candidates.append(str(getattr(sess, "parent_session_id", "") or "").strip())
+        parent_candidates.append(str(getattr(reg, "_parent_session_id", "") or "").strip())
+        try:
+            if int(getattr(sess, "_subagent_depth", 0) or 0) > 0:
+                is_child_depth = True
+        except (TypeError, ValueError):
+            pass
+
+    active_is_non_team_child = False
+    if active_sess is not None and is_child_depth:
+        active_reg = getattr(active_sess, "registry", None)
+        active_parents = [
+            str(getattr(active_sess, "_parent_session_id", "") or "").strip(),
+            str(getattr(active_sess, "parent_session_id", "") or "").strip(),
+            str(getattr(active_reg, "_parent_session_id", "") or "").strip(),
+        ]
+        active_reg_sid = str(getattr(active_reg, "session_id", "") or "").strip()
+        if not any(p.startswith(LEAD_SESSION_PREFIX) for p in active_parents if p) and not active_reg_sid.startswith(LEAD_SESSION_PREFIX):
+            active_is_non_team_child = True
+
+    if not active_is_non_team_child:
+        parent_candidates.append(str(ctx.get("_parent_session_id") or "").strip())
+    session_candidates.extend([
+        str(ctx.get("_session_id") or "").strip(),
+        str(ctx.get("session_id") or "").strip(),
+    ])
+
+    bound_team_id = ""
+    has_non_team_parent = False
+    for psid in parent_candidates:
+        if not psid:
+            continue
+        if psid.startswith(LEAD_SESSION_PREFIX):
+            try:
+                bound_team_id = validate_team_id(psid[len(LEAD_SESSION_PREFIX):])
+                break
+            except ValueError:
+                continue
+        else:
+            has_non_team_parent = True
+            break
+
+    if not bound_team_id and (
+        has_non_team_parent
+        or (
+            is_child_depth
+            and not any(s.startswith(LEAD_SESSION_PREFIX) for s in session_candidates if s)
+        )
+    ):
+        raise ValueError("non-team child session cannot access team coordination tools")
+
+    if raw_team_id:
+        explicit_tid = validate_team_id(raw_team_id)
+        if bound_team_id and explicit_tid != bound_team_id:
+            raise ValueError("cannot access another team from this member session")
+        return explicit_tid
+
+    if bound_team_id:
+        return bound_team_id
+
+    for sid in session_candidates:
+        if sid.startswith(LEAD_SESSION_PREFIX):
+            try:
+                return validate_team_id(sid[len(LEAD_SESSION_PREFIX):])
+            except ValueError:
+                continue
+    raise ValueError("team_id is required (no team-<id> session context found)")
+
+
+def _get_team_room_store(api: Any) -> Any | None:
+    return getattr(api, "_team_room_store", None)
+
+
+def _get_team_roster(api: Any, team_id: str) -> list[dict[str, Any]]:
+    last_error: Exception | None = None
+    get_team_fn = getattr(api, "get_team", None)
+    if callable(get_team_fn):
+        try:
+            res = get_team_fn(team_id)
+        except Exception as exc:
+            last_error = exc
+        else:
+            if isinstance(res, dict) and res.get("ok") and isinstance(res.get("team"), dict):
+                members = res["team"].get("members")
+                if isinstance(members, list):
+                    return [m for m in members if isinstance(m, dict)]
+            err_msg = (
+                str(res.get("error") or "failed to load team roster")
+                if isinstance(res, dict)
+                else "invalid team roster response"
+            )
+            last_error = RuntimeError(err_msg)
+    team_mgr_fn = getattr(api, "_team_manager", None)
+    if callable(team_mgr_fn):
+        try:
+            res = team_mgr_fn(team_id).list()
+        except Exception as exc:
+            last_error = exc
+        else:
+            if isinstance(res, dict) and isinstance(res.get("agents"), list):
+                return [m for m in res["agents"] if isinstance(m, dict)]
+            last_error = RuntimeError("invalid team roster response")
+    if last_error is not None:
+        raise RuntimeError(f"failed to load team roster: {last_error}") from last_error
+    return []
+
+
+def _active_roster_members(roster: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [m for m in roster if str(m.get("status") or "").strip().lower() != "closed"]
+
+
+def _match_members_by_role(roster: list[dict[str, Any]], role_name: str) -> list[dict[str, Any]]:
+    target = str(role_name or "").strip().lstrip("@").lower()
+    if not target:
+        return []
+    return [
+        m for m in _active_roster_members(roster)
+        if str(m.get("role") or "").strip().lower() == target
+    ]
+
+
+def _resolve_caller_identity(
+    roster: list[dict[str, Any]],
+    role_name: str,
+    kwargs: dict[str, Any],
+) -> tuple[str, str]:
+    injected_agent_id = str(kwargs.get("_agent_id") or "").strip()
+    injected_role = str(kwargs.get("_role_name") or "").strip().lstrip("@")
+    injected_sid = str(kwargs.get("_session_id") or "").strip()
+    has_runtime_identity = bool(injected_agent_id or injected_sid)
+
+    active = _active_roster_members(roster)
+    agent_id = injected_agent_id
+    role = injected_role or str(role_name or "").strip().lstrip("@")
+
+    # Prefer runtime-injected session identity before any model-supplied argument.
+    if not agent_id and injected_sid:
+        match = next(
+            (
+                m for m in active
+                if injected_sid in {str(m.get("child_session_id") or ""), str(m.get("agent_id") or "")}
+            ),
+            None,
+        )
+        if match is not None:
+            agent_id = str(match.get("agent_id") or "").strip()
+            if not injected_role:
+                role = str(match.get("role") or role).strip()
+
+    # Ignore model-supplied agent_id whenever runtime identity is injected.
+    if not agent_id and not has_runtime_identity:
+        agent_id = str(kwargs.get("agent_id") or "").strip()
+
+    if agent_id and not role:
+        match = next((m for m in active if str(m.get("agent_id") or "") == agent_id), None)
+        if match is not None:
+            role = str(match.get("role") or "").strip()
+    elif agent_id and injected_role:
+        role = injected_role
+
+    if not agent_id and not injected_agent_id and role:
+        matches = _match_members_by_role(roster, role)
+        if matches:
+            agent_id = str(matches[0].get("agent_id") or "").strip()
+            role = str(matches[0].get("role") or role).strip()
+
+    return agent_id, role
+
+
+def _normalize_string_list(value: Any) -> list[str]:
+    if not isinstance(value, (list, tuple, set)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        text = str(item or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            out.append(text)
+    return out
+
+
+def _notify_team_changed(api: Any, team_id: str, event_kind: str = "updated") -> None:
+    notifier = getattr(api, "notify_team_changed_for_session", None)
+    if callable(notifier):
+        try:
+            from argusai.core.assistant.team_room import lead_session_id
+
+            sid = lead_session_id(team_id)
+            try:
+                sig = inspect.signature(notifier)
+            except (TypeError, ValueError):
+                sig = None
+            if sig is not None:
+                params = sig.parameters
+                if "event_kind" in params or any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    notifier(sid, event_kind=event_kind)
+                else:
+                    notifier(sid)
+            else:
+                notifier(sid, event_kind=event_kind)
+        except Exception:
+            pass
+
+
+def team_task_list(api: Any, team_id: str = "", **kwargs: Any) -> dict[str, Any]:
+    """List shared task-board items (with computed blocked_by dependencies) for a standing team."""
+    try:
+        tid = _resolve_team_id(api, team_id, kwargs)
+        denied = _deny_if_team_not_in_channel_allowlist(api, tid, kwargs, tasks=[])
+        if denied is not None:
+            return denied
+        list_fn = getattr(api, "list_team_tasks", None)
+        if callable(list_fn):
+            res = list_fn(tid)
+            if isinstance(res, dict):
+                return res if "ok" in res else {"ok": True, "team_id": tid, **res}
+            if isinstance(res, list):
+                return {"ok": True, "team_id": tid, "tasks": res}
+        store = _get_team_room_store(api)
+        if store is None:
+            return {"ok": False, "error": "team room store unavailable", "tasks": []}
+        return {"ok": True, "team_id": tid, "tasks": store.list_tasks(tid)}
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        return {"ok": False, "error": str(exc), "tasks": []}
+
+
+def team_task_create(
+    api: Any,
+    team_id: str = "",
+    title: str = "",
+    description: str = "",
+    owner_role: str = "",
+    depends_on: list[str] | None = None,
+    acceptance_criteria: str = "",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Create a task on a standing team's shared task board."""
+    clean_title = str(title or "").strip()
+    if not clean_title:
+        return {"ok": False, "error": "title is required"}
+    try:
+        tid = _resolve_team_id(api, team_id, kwargs)
+        denied = _deny_if_team_not_in_channel_allowlist(api, tid, kwargs)
+        if denied is not None:
+            return denied
+        clean_owner_role = str(owner_role or "").strip().lstrip("@")
+        owner_agent_id = ""
+        if clean_owner_role:
+            matches = _match_members_by_role(_get_team_roster(api, tid), clean_owner_role)
+            if matches:
+                owner_agent_id = str(matches[0].get("agent_id") or "").strip()
+                clean_owner_role = str(matches[0].get("role") or clean_owner_role).strip()
+        payload: dict[str, Any] = {
+            "title": clean_title,
+            "description": str(description or "").strip(),
+            "owner_agent_id": owner_agent_id,
+            "owner_role": clean_owner_role,
+            "depends_on": _normalize_string_list(depends_on),
+            "acceptance_criteria": str(acceptance_criteria or "").strip(),
+        }
+        upsert_fn = getattr(api, "upsert_team_task", None)
+        if callable(upsert_fn):
+            res = upsert_fn(tid, payload)
+            if isinstance(res, dict):
+                return res if "ok" in res else {"ok": True, "team_id": tid, "task": res}
+        store = _get_team_room_store(api)
+        if store is None:
+            return {"ok": False, "error": "team room store unavailable"}
+        task = store.create_task(tid, **payload)
+        _notify_team_changed(api, tid, event_kind="updated")
+        return {"ok": True, "team_id": tid, "task": task}
+    except (FileNotFoundError, ValueError, OSError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def team_task_claim(
+    api: Any,
+    team_id: str = "",
+    task_id: str = "",
+    role_name: str = "",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Claim an unblocked task on a standing team's shared task board."""
+    clean_task_id = str(task_id or "").strip()
+    if not clean_task_id:
+        return {"ok": False, "error": "task_id is required"}
+    try:
+        tid = _resolve_team_id(api, team_id, kwargs)
+        denied = _deny_if_team_not_in_channel_allowlist(api, tid, kwargs)
+        if denied is not None:
+            return denied
+        roster = _get_team_roster(api, tid)
+        agent_id, resolved_role = _resolve_caller_identity(roster, role_name, kwargs)
+        if not agent_id:
+            if resolved_role:
+                return {
+                    "ok": False,
+                    "error": f"no matching active team member for role: {resolved_role}",
+                }
+            return {"ok": False, "error": "agent_id or role_name is required to claim a task"}
+        upsert_fn = getattr(api, "upsert_team_task", None)
+        if callable(upsert_fn):
+            res = upsert_fn(
+                tid,
+                {
+                    "id": clean_task_id,
+                    "action": "claim",
+                    "agent_id": agent_id,
+                    "role_name": resolved_role,
+                },
+            )
+            if isinstance(res, dict):
+                return res if "ok" in res else {"ok": True, "team_id": tid, "task": res}
+        store = _get_team_room_store(api)
+        if store is None:
+            return {"ok": False, "error": "team room store unavailable"}
+        task = store.claim_task(tid, clean_task_id, agent_id=agent_id, role_name=resolved_role)
+        _notify_team_changed(api, tid, event_kind="updated")
+        return {"ok": True, "team_id": tid, "task": task}
+    except (FileNotFoundError, KeyError, ValueError, OSError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def team_task_update(
+    api: Any,
+    team_id: str = "",
+    task_id: str = "",
+    status: str = "",
+    result_summary: str = "",
+    owner_role: str = "",
+    depends_on: list[str] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Update status, result_summary, owner_role, or depends_on for a standing-team task."""
+    clean_task_id = str(task_id or "").strip()
+    if not clean_task_id:
+        return {"ok": False, "error": "task_id is required"}
+    try:
+        tid = _resolve_team_id(api, team_id, kwargs)
+        denied = _deny_if_team_not_in_channel_allowlist(api, tid, kwargs)
+        if denied is not None:
+            return denied
+        patch: dict[str, Any] = {}
+        clean_status = str(status or "").strip().lower()
+        if clean_status:
+            patch["status"] = clean_status
+        clean_summary = str(result_summary or "").strip()
+        if clean_summary:
+            patch["result_summary"] = clean_summary
+        clean_owner_role = str(owner_role or "").strip().lstrip("@")
+        if clean_owner_role:
+            matches = _match_members_by_role(_get_team_roster(api, tid), clean_owner_role)
+            if matches:
+                patch["owner_agent_id"] = str(matches[0].get("agent_id") or "").strip()
+                patch["owner_role"] = str(matches[0].get("role") or clean_owner_role).strip()
+            else:
+                patch["owner_agent_id"] = ""
+                patch["owner_role"] = clean_owner_role
+        if depends_on is not None:
+            patch["depends_on"] = _normalize_string_list(depends_on)
+        if not patch:
+            return {"ok": False, "error": "at least one field to update is required"}
+        upsert_fn = getattr(api, "upsert_team_task", None)
+        if callable(upsert_fn):
+            res = upsert_fn(tid, {"id": clean_task_id, **patch})
+            if isinstance(res, dict):
+                return res if "ok" in res else {"ok": True, "team_id": tid, "task": res}
+        store = _get_team_room_store(api)
+        if store is None:
+            return {"ok": False, "error": "team room store unavailable"}
+        task = store.update_task(tid, clean_task_id, patch)
+        _notify_team_changed(api, tid, event_kind="updated")
+        return {"ok": True, "team_id": tid, "task": task}
+    except (FileNotFoundError, KeyError, ValueError, OSError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def team_task_delete(
+    api: Any,
+    team_id: str = "",
+    task_id: str = "",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Delete a task from a standing team's shared task board and strip deleted dependency refs."""
+    clean_task_id = str(task_id or "").strip()
+    if not clean_task_id:
+        return {"ok": False, "error": "task_id is required", "deleted": False, "tasks": []}
+    try:
+        tid = _resolve_team_id(api, team_id, kwargs)
+        denied = _deny_if_team_not_in_channel_allowlist(api, tid, kwargs, deleted=False, tasks=[])
+        if denied is not None:
+            return denied
+        delete_fn = getattr(api, "delete_team_task", None)
+        if callable(delete_fn):
+            res = delete_fn(tid, clean_task_id)
+            if isinstance(res, dict):
+                return res if "ok" in res else {"ok": True, "team_id": tid, **res}
+        store = _get_team_room_store(api)
+        if store is None:
+            return {"ok": False, "error": "team room store unavailable", "deleted": False, "tasks": []}
+        deleted = store.delete_task(tid, clean_task_id)
+        tasks = store.list_tasks(tid)
+        _notify_team_changed(api, tid, event_kind="updated")
+        return {"ok": True, "team_id": tid, "deleted": deleted, "tasks": tasks}
+    except (FileNotFoundError, KeyError, ValueError, OSError) as exc:
+        return {"ok": False, "error": str(exc), "deleted": False, "tasks": []}
+
+
+def team_resume_routing(
+    api: Any,
+    team_id: str = "",
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Reset a standing team's Team Room hop-count breaker after team_loop_capped."""
+    try:
+        tid = _resolve_team_id(api, team_id, kwargs)
+        denied = _deny_if_team_not_in_channel_allowlist(api, tid, kwargs)
+        if denied is not None:
+            return denied
+        resume_fn = getattr(api, "resume_team_routing", None)
+        if callable(resume_fn):
+            res = resume_fn(tid)
+            if isinstance(res, dict):
+                return res if "ok" in res else {"ok": True, "team_id": tid, **res}
+        store = _get_team_room_store(api)
+        if store is None:
+            return {"ok": False, "error": "team room store unavailable"}
+        counts = store.reset_routing_breaker(tid)
+        _notify_team_changed(api, tid, event_kind="updated")
+        return {"ok": True, "team_id": tid, "member_hop_counts": counts}
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def team_handoff(
+    api: Any,
+    team_id: str = "",
+    to_role: str = "",
+    summary: str = "",
+    task_id: str = "",
+    task_status: str = "",
+    evidence_refs: list[Any] | None = None,
+    artifacts: list[Any] | None = None,
+    findings: list[Any] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Record structured handoff evidence in the team ledger and notify only the target role."""
+    clean_to_role = str(to_role or "").strip().lstrip("@")
+    clean_summary = str(summary or "").strip()
+    if not clean_to_role:
+        return {"ok": False, "error": "to_role is required"}
+    if not clean_summary:
+        return {"ok": False, "error": "summary is required"}
+    try:
+        tid = _resolve_team_id(api, team_id, kwargs)
+        denied = _deny_if_team_not_in_channel_allowlist(api, tid, kwargs)
+        if denied is not None:
+            return denied
+        store = _get_team_room_store(api)
+        if store is None:
+            return {"ok": False, "error": "team room store unavailable"}
+        try:
+            roster = _get_team_roster(api, tid)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": str(exc) or "failed to load team roster",
+                "team_id": tid,
+                "to_role": clean_to_role,
+                "ledger_updated": False,
+                "delivered": [],
+                "message_sent": False,
+                "message_recorded": False,
+            }
+        if not roster:
+            return {
+                "ok": False,
+                "error": "team roster is empty or unavailable",
+                "team_id": tid,
+                "to_role": clean_to_role,
+                "ledger_updated": False,
+                "delivered": [],
+                "message_sent": False,
+                "message_recorded": False,
+            }
+        sender_agent_id, sender_role = _resolve_caller_identity(roster, "", kwargs)
+        active_ids = {
+            str(m.get("agent_id") or "").strip()
+            for m in _active_roster_members(roster)
+            if str(m.get("agent_id") or "").strip()
+        }
+        has_injected_agent_id = bool(str(kwargs.get("_agent_id") or "").strip())
+        if (
+            sender_agent_id.lower() == "leader"
+            and not has_injected_agent_id
+            and sender_agent_id not in active_ids
+        ):
+            sender_agent_id = ""
+            sender_role = "leader"
+        target_members = _match_members_by_role(roster, clean_to_role)
+        raw_target_ids = [
+            str(m.get("agent_id") or "").strip()
+            for m in target_members
+            if str(m.get("agent_id") or "").strip()
+        ]
+        filtered_members = [
+            m for m in target_members
+            if str(m.get("agent_id") or "").strip()
+            and (not sender_agent_id or str(m.get("agent_id") or "").strip() != sender_agent_id)
+        ]
+        target_ids = [str(m.get("agent_id") or "").strip() for m in filtered_members]
+        target_roles = [str(m.get("role") or clean_to_role).strip() for m in filtered_members]
+
+        # Validate target role and exclude self-handoff before mutating ledger or tasks.
+        if raw_target_ids and not target_ids:
+            available_roles = sorted({
+                str(m.get("role") or "").strip()
+                for m in _active_roster_members(roster)
+                if str(m.get("role") or "").strip()
+                and str(m.get("agent_id") or "").strip() != sender_agent_id
+            })
+            return {
+                "ok": False,
+                "error": f"self-handoff is not allowed (role: {clean_to_role})",
+                "team_id": tid,
+                "to_role": clean_to_role,
+                "available_roles": available_roles,
+                "ledger_updated": False,
+                "delivered": [],
+                "message_sent": False,
+                "message_recorded": False,
+            }
+        if not target_ids:
+            available_roles = sorted({
+                str(m.get("role") or "").strip()
+                for m in _active_roster_members(roster)
+                if str(m.get("role") or "").strip()
+            })
+            return {
+                "ok": False,
+                "error": f"no matching active team member for role: {clean_to_role}",
+                "team_id": tid,
+                "to_role": clean_to_role,
+                "available_roles": available_roles,
+                "ledger_updated": False,
+                "delivered": [],
+                "message_sent": False,
+                "message_recorded": False,
+            }
+
+        target_label = target_roles[0] if target_roles else clean_to_role
+
+        # Validate task_status and task_id BEFORE delivering or mutating ledger/task.
+        clean_task_id = str(task_id or "").strip()
+        explicit_status = str(task_status or "").strip().lower()
+        if explicit_status:
+            from argusai.core.assistant.team_room import TEAM_TASK_STATUSES
+
+            if explicit_status not in TEAM_TASK_STATUSES:
+                return {
+                    "ok": False,
+                    "error": f"invalid task_status: {explicit_status}",
+                    "team_id": tid,
+                    "to_role": target_label,
+                    "ledger_updated": False,
+                    "delivered": [],
+                    "message_sent": False,
+                    "message_recorded": False,
+                }
+        if clean_task_id:
+            try:
+                list_fn = getattr(api, "list_team_tasks", None)
+                if callable(list_fn):
+                    res = list_fn(tid)
+                    if isinstance(res, dict):
+                        if res.get("ok") is False:
+                            return {
+                                "ok": False,
+                                "error": str(res.get("error") or "failed to list team tasks"),
+                                "team_id": tid,
+                                "to_role": target_label,
+                                "ledger_updated": False,
+                                "delivered": [],
+                                "message_sent": False,
+                                "message_recorded": False,
+                            }
+                        existing_tasks = res.get("tasks") if isinstance(res.get("tasks"), list) else []
+                    elif isinstance(res, list):
+                        existing_tasks = res
+                    else:
+                        return {
+                            "ok": False,
+                            "error": "invalid team tasks response",
+                            "team_id": tid,
+                            "to_role": target_label,
+                            "ledger_updated": False,
+                            "delivered": [],
+                            "message_sent": False,
+                            "message_recorded": False,
+                        }
+                else:
+                    existing_tasks = store.list_tasks(tid)
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "error": f"failed to validate task_id: {exc}",
+                    "team_id": tid,
+                    "to_role": target_label,
+                    "ledger_updated": False,
+                    "delivered": [],
+                    "message_sent": False,
+                    "message_recorded": False,
+                }
+            if not any(
+                isinstance(t, dict) and str(t.get("id") or "").strip() == clean_task_id
+                for t in existing_tasks
+            ):
+                return {
+                    "ok": False,
+                    "error": f"task not found: {clean_task_id}",
+                    "team_id": tid,
+                    "to_role": target_label,
+                    "ledger_updated": False,
+                    "delivered": [],
+                    "message_sent": False,
+                    "message_recorded": False,
+                }
+
+        # Pre-check hop limit for member callers BEFORE delivering or mutating ledger/task.
+        if sender_agent_id:
+            from argusai.core.assistant.team_room import TEAM_ROOM_MAX_HOPS
+
+            hop_count = 0
+            get_hop_fn = getattr(store, "get_member_hop_count", None)
+            load_meta_fn = getattr(store, "load_meta", None)
+            if callable(get_hop_fn):
+                try:
+                    hop_count = max(0, int(get_hop_fn(tid, sender_agent_id) or 0))
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "error": f"failed to read member hop count: {exc}",
+                        "error_code": "team_hop_check_failed",
+                        "team_id": tid,
+                        "to_role": target_label,
+                        "ledger_updated": False,
+                        "delivered": [],
+                        "message_sent": False,
+                        "message_recorded": False,
+                    }
+            elif callable(load_meta_fn):
+                try:
+                    meta = load_meta_fn(tid)
+                    if not isinstance(meta, dict):
+                        raise ValueError("invalid team metadata")
+                    hops = meta.get("member_hop_counts")
+                    if hops is not None and not isinstance(hops, dict):
+                        raise ValueError("invalid member_hop_counts")
+                    if isinstance(hops, dict):
+                        hop_count = max(0, int(hops.get(sender_agent_id) or 0))
+                except Exception as exc:
+                    return {
+                        "ok": False,
+                        "error": f"failed to read team hop metadata: {exc}",
+                        "error_code": "team_hop_check_failed",
+                        "team_id": tid,
+                        "to_role": target_label,
+                        "ledger_updated": False,
+                        "delivered": [],
+                        "message_sent": False,
+                        "message_recorded": False,
+                    }
+            if hop_count >= TEAM_ROOM_MAX_HOPS:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Team Room routing capped after {hop_count} hops (max {TEAM_ROOM_MAX_HOPS}); "
+                        "send a leader message or call team_resume_routing to resume."
+                    ),
+                    "error_code": "team_loop_capped",
+                    "loop_capped": True,
+                    "room_hop_count": hop_count,
+                    "team_id": tid,
+                    "to_role": target_label,
+                    "ledger_updated": False,
+                    "delivered": [],
+                    "message_sent": False,
+                    "message_recorded": False,
+                }
+
+        findings_list = list(findings) if isinstance(findings, (list, tuple)) else []
+        artifacts_list = list(artifacts) if isinstance(artifacts, (list, tuple)) else []
+        evidence_list = list(evidence_refs) if isinstance(evidence_refs, (list, tuple)) else []
+
+        from_label = f" from @{sender_role}" if sender_role else ""
+        lines = [f"@{target_label} [Handoff{from_label}] {clean_summary}"]
+        if clean_task_id:
+            lines.append(f"Task: {clean_task_id}")
+        if findings_list:
+            lines.append(f"Findings recorded: {len(findings_list)}")
+        if artifacts_list:
+            lines.append(f"Artifacts recorded: {len(artifacts_list)}")
+        if evidence_list:
+            lines.append(f"Evidence refs recorded: {len(evidence_list)}")
+        if findings_list or artifacts_list or evidence_list:
+            lines.append("Call team_ledger_read for full deduplicated details.")
+        handoff_text = "\n".join(lines)
+
+        # Deliver BEFORE mutating ledger or task so atomic hop-limit checks inside
+        # team_lock (or hard delivery failures) leave ledger and task untouched.
+        delivered: list[str] = []
+        deferred: list[Any] = []
+        skipped: list[Any] = []
+        delivery_errors: list[Any] = []
+        message_sent = False
+        message_recorded = False
+        send_error = ""
+        loop_capped = False
+        error_code = ""
+        deliver_fn = getattr(api, "deliver_team_handoff", None)
+        send_fn = getattr(api, "send_team_message", None)
+        try:
+            if target_ids and callable(deliver_fn):
+                send_res = deliver_fn(
+                    tid,
+                    from_agent_id=sender_agent_id,
+                    from_role=sender_role,
+                    to_agent_ids=target_ids,
+                    message=handoff_text,
+                    visibility="group",
+                )
+                if isinstance(send_res, dict):
+                    delivered = [str(aid) for aid in (send_res.get("delivered") or []) if str(aid)]
+                    raw_deferred = send_res.get("deferred")
+                    if isinstance(raw_deferred, (list, tuple)) and raw_deferred:
+                        deferred = list(raw_deferred)
+                    raw_skipped = send_res.get("skipped")
+                    if isinstance(raw_skipped, (list, tuple)) and raw_skipped:
+                        skipped = list(raw_skipped)
+                    raw_errors = send_res.get("errors")
+                    if isinstance(raw_errors, (list, tuple)) and raw_errors:
+                        delivery_errors = list(raw_errors)
+                    error_code = str(send_res.get("error_code") or "")
+                    loop_capped = bool(send_res.get("loop_capped")) or error_code == "team_loop_capped"
+                    message_sent = bool(send_res.get("ok")) and error_code != "team_loop_capped"
+                    message_recorded = message_sent or bool(send_res.get("message"))
+                    if not message_sent:
+                        send_error = str(send_res.get("error") or "targeted handoff delivery failed")
+                else:
+                    send_error = "targeted handoff delivery failed"
+            elif sender_agent_id:
+                # Fail closed for member callers when atomic deliver_team_handoff is unavailable
+                # so hop limits and routing guards cannot be bypassed via unguarded append_message.
+                error_code = "team_delivery_unavailable"
+                send_error = "deliver_team_handoff unavailable for member handoff"
+            elif target_ids and callable(send_fn):
+                # External operator fallback only: never spoof leader identity for members.
+                send_res = send_fn(tid, handoff_text, target_ids, "group")
+                if isinstance(send_res, dict):
+                    delivered = [str(aid) for aid in (send_res.get("delivered") or []) if str(aid)]
+                    raw_deferred = send_res.get("deferred")
+                    if isinstance(raw_deferred, (list, tuple)) and raw_deferred:
+                        deferred = list(raw_deferred)
+                    raw_skipped = send_res.get("skipped")
+                    if isinstance(raw_skipped, (list, tuple)) and raw_skipped:
+                        skipped = list(raw_skipped)
+                    raw_errors = send_res.get("errors")
+                    if isinstance(raw_errors, (list, tuple)) and raw_errors:
+                        delivery_errors = list(raw_errors)
+                    message_sent = bool(send_res.get("ok"))
+                    message_recorded = message_sent or bool(send_res.get("message"))
+                    if not message_sent:
+                        send_error = str(send_res.get("error") or "targeted handoff delivery failed")
+                else:
+                    send_error = "targeted handoff delivery failed"
+            else:
+                store.append_message(
+                    tid,
+                    content=handoff_text,
+                    target_agent_ids=target_ids,
+                    target_roles=target_roles or [clean_to_role],
+                    role="assistant" if sender_agent_id else "user",
+                    sender="member" if sender_agent_id else "leader",
+                    sender_agent_id=sender_agent_id,
+                    sender_role=sender_role,
+                    visibility="group",
+                )
+                message_recorded = True
+                _notify_team_changed(api, tid, event_kind="room_message")
+        except Exception as exc:
+            send_error = str(exc) or "targeted handoff delivery failed"
+
+        if send_error:
+            out_fail: dict[str, Any] = {
+                "ok": False,
+                "team_id": tid,
+                "to_role": target_label,
+                "target_agent_ids": target_ids,
+                "delivered": delivered,
+                "message_sent": message_sent,
+                "message_recorded": message_recorded,
+                "ledger_updated": False,
+                "error": send_error,
+                "note": (
+                    f"Targeted handoff delivery failed ({send_error}); "
+                    "ledger and task were not updated. Do not repeat @mention in your final reply."
+                ),
+            }
+            if loop_capped:
+                out_fail["loop_capped"] = True
+            if error_code:
+                out_fail["error_code"] = error_code
+            if deferred:
+                out_fail["deferred"] = deferred
+            if skipped:
+                out_fail["skipped"] = skipped
+            if delivery_errors:
+                out_fail["errors"] = delivery_errors
+            return out_fail
+
+        ledger_role = sender_role if sender_agent_id else (sender_role or "leader")
+        ledger = store.append_ledger(
+            tid,
+            agent_id=sender_agent_id,
+            role_name=ledger_role,
+            findings=findings_list,
+            artifacts=artifacts_list,
+            evidence_refs=evidence_list,
+        )
+        ledger_counts = {
+            "findings": len(ledger.get("findings") or []),
+            "artifacts": len(ledger.get("artifacts") or []),
+            "evidence_refs": len(ledger.get("evidence_refs") or []),
+        }
+        if findings_list or artifacts_list or evidence_list:
+            _notify_team_changed(api, tid, event_kind="updated")
+
+        updated_task: dict[str, Any] | None = None
+        task_error = ""
+        if clean_task_id:
+            task_patch: dict[str, Any] = {"result_summary": clean_summary}
+            if explicit_status:
+                task_patch["status"] = explicit_status
+            try:
+                upsert_fn = getattr(api, "upsert_team_task", None)
+                if callable(upsert_fn):
+                    res = upsert_fn(tid, {"id": clean_task_id, **task_patch})
+                    if isinstance(res, dict) and res.get("ok") is False:
+                        task_error = str(res.get("error") or "task update failed")
+                    elif isinstance(res, dict):
+                        updated_task = res.get("task") if isinstance(res.get("task"), dict) else res
+                else:
+                    updated_task = store.update_task(tid, clean_task_id, task_patch)
+                    _notify_team_changed(api, tid, event_kind="updated")
+            except (FileNotFoundError, KeyError, ValueError, OSError) as exc:
+                task_error = str(exc)
+
+        ok = not task_error
+        partial_parts: list[str] = []
+        if delivery_errors:
+            partial_parts.append(f"{len(delivery_errors)} error(s)")
+        if deferred:
+            partial_parts.append(f"{len(deferred)} deferred")
+        if task_error:
+            if partial_parts:
+                note = (
+                    f"Targeted handoff partially routed ({', '.join(partial_parts)}), "
+                    f"and task update failed ({task_error})."
+                )
+            else:
+                note = f"Targeted handoff routed, but task update failed ({task_error})."
+        elif partial_parts:
+            note = (
+                f"Targeted handoff recorded in ledger and partially routed ({', '.join(partial_parts)}); "
+                "do not repeat @mention in your final reply."
+            )
+        else:
+            note = (
+                "Targeted handoff recorded in ledger and routed only to the matching role; "
+                "do not repeat @mention in your final reply."
+            )
+
+        out: dict[str, Any] = {
+            "ok": ok,
+            "team_id": tid,
+            "to_role": target_label,
+            "target_agent_ids": target_ids,
+            "delivered": delivered,
+            "message_sent": message_sent,
+            "message_recorded": message_recorded,
+            "ledger_updated": True,
+            "ledger_counts": ledger_counts,
+            "note": note,
+        }
+        if deferred:
+            out["deferred"] = deferred
+        if skipped:
+            out["skipped"] = skipped
+        if delivery_errors:
+            out["errors"] = delivery_errors
+        if updated_task is not None:
+            out["task"] = updated_task
+        if task_error:
+            out["task_error"] = task_error
+        return out
+    except (FileNotFoundError, ValueError, OSError, RuntimeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def team_ledger_read(api: Any, team_id: str = "", **kwargs: Any) -> dict[str, Any]:
+    """Read deduplicated findings, artifacts, and evidence_refs from a standing team's ledger."""
+    try:
+        tid = _resolve_team_id(api, team_id, kwargs)
+        denied = _deny_if_team_not_in_channel_allowlist(api, tid, kwargs)
+        if denied is not None:
+            return denied
+        ledger_fn = getattr(api, "get_team_ledger", None)
+        if callable(ledger_fn):
+            res = ledger_fn(tid)
+            if isinstance(res, dict):
+                if res.get("ok") is False:
+                    return res
+                inner = res.get("ledger") if isinstance(res.get("ledger"), dict) else res
+                return {
+                    "ok": True,
+                    "team_id": str(res.get("team_id") or tid),
+                    "findings": list(inner.get("findings") or []),
+                    "artifacts": list(inner.get("artifacts") or []),
+                    "evidence_refs": list(inner.get("evidence_refs") or []),
+                }
+        store = _get_team_room_store(api)
+        if store is None:
+            return {"ok": False, "error": "team room store unavailable"}
+        ledger = store.get_ledger(tid)
+        return {
+            "ok": True,
+            "team_id": tid,
+            "findings": list(ledger.get("findings") or []),
+            "artifacts": list(ledger.get("artifacts") or []),
+            "evidence_refs": list(ledger.get("evidence_refs") or []),
+        }
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        return {"ok": False, "error": str(exc)}
 
 
 def get_settings(api: Any, **kwargs: Any) -> dict[str, Any]:

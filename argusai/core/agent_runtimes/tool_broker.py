@@ -542,7 +542,7 @@ class ArgusAIToolBroker:
                     "error_code": "tool_permission_denied",
                     "error": f"user denied tool call: {name}",
                 }
-            if verdict == "allow_session":
+            if verdict == "allow_session" and not ticket.always_confirm:
                 binding.session.set_auto_approve_tool(name, True)
         if binding.on_tool_start is not None:
             try:

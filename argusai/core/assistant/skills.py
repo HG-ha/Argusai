@@ -253,6 +253,9 @@ TOOL_GROUPS: dict[str, list[str]] = {
         "team_create", "team_update", "team_delete",
         "team_add_member", "team_member_get", "team_member_update",
         "team_member_send_input", "team_member_control",
+        "team_task_list", "team_task_create", "team_task_claim",
+        "team_task_update", "team_task_delete", "team_handoff",
+        "team_ledger_read", "team_resume_routing",
     ],
     "network": [
         "domain_inventory", "artifact_add", "artifact_read", "evidence_add",
@@ -855,17 +858,22 @@ EXPLICIT_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "team_chat_get": {
         "team_id": {"type": "string", "description": "Standing team id; returns one merged chronological group chat."},
+        "since_seq": {"type": "integer", "description": "Optional sequence cursor; return only messages after this sequence number.", "default": 0},
+        "since_ts": {"type": "number", "description": "Optional unix timestamp cursor; return only messages newer than this timestamp.", "default": 0},
+        "limit": {"type": "integer", "description": "Optional max number of messages to return (0 = store default).", "default": 0},
     },
     "team_message_send": {
         "team_id": {"type": "string", "description": "Standing team id."},
         "message": {"type": "string", "description": "Command or context to send into the team group chat."},
         "agent_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional recipient member ids; empty sends to every member.", "default": []},
         "visibility": {"type": "string", "enum": ["group", "private"], "description": "group is visible to the room; private requires exactly one agent_id and is visible only to leader + that member.", "default": "group"},
+        "allow_web_search": {"type": "boolean", "description": "Optional per-message override for recipient web-search access; omit to keep member setting."},
+        "reply_to": {"type": "string", "description": "Optional room message id this command replies to.", "default": ""},
     },
     "team_create": {
         "name": {"type": "string", "description": "Persistent Team-sidebar name. Not spawn_team (that squad lives only in the current chat)."},
         "objective": {"type": "string", "description": "What the team is for; becomes default context for members.", "default": ""},
-        "preset": {"type": "string", "description": "Optional squad preset ('web_audit' | 'recon_sweep' | 'reverse_triage') to auto-spawn roles when objective is provided.", "default": ""},
+        "preset": {"type": "string", "description": "Optional squad preset ('web_audit' | 'recon_sweep' | 'reverse_triage') to auto-spawn roles (falls back to team name when objective is blank).", "default": ""},
     },
     "team_update": {
         "team_id": {"type": "string", "description": "Target team id."},
@@ -881,6 +889,7 @@ EXPLICIT_SCHEMAS: dict[str, dict[str, Any]] = {
         "objective": {"type": "string", "description": "The member's bounded objective."},
         "context": {"type": "string", "description": "Optional extra context for the member.", "default": ""},
         "expected_output": {"type": "string", "description": "What the member should return.", "default": ""},
+        "scope_ref": {"type": "string", "description": "Optional scope reference binding for a scoped member.", "default": ""},
         "permission": {"type": "string", "enum": ["readonly", "scoped"], "description": "readonly (safe default) or scoped (then requested_tools is the exact whitelist).", "default": "readonly"},
         "requested_tools": {"type": "array", "items": {"type": "string"}, "description": "Exact tool whitelist for a scoped member.", "default": []},
         "model": {"type": "string", "description": "Optional model override.", "default": ""},
@@ -888,7 +897,7 @@ EXPLICIT_SCHEMAS: dict[str, dict[str, Any]] = {
         "allow_web_search": {"type": "boolean", "description": "Allow public web search for this member.", "default": True},
         "backend": {"type": "string", "enum": ["native", "acp"], "description": "Execution backend: native (default) or acp (external runtime).", "default": "native"},
         "runtime_id": {"type": "string", "description": "Optional enabled ACP runtime id when backend='acp'.", "default": ""},
-        "use_worktree": {"type": "boolean", "description": "Optional isolated git worktree for the member when supported.", "default": False},
+        "use_worktree": {"type": "boolean", "description": "Optional isolated git worktree (supported only when backend='acp').", "default": False},
     },
     "team_member_get": {
         "team_id": {"type": "string", "description": "Standing team id."},
@@ -899,9 +908,13 @@ EXPLICIT_SCHEMAS: dict[str, dict[str, Any]] = {
         "agent_id": {"type": "string", "description": "Member agent_id from team_get."},
         "role": {"type": "string", "description": "Optional new role name.", "default": ""},
         "objective": {"type": "string", "description": "Optional new assignment objective.", "default": ""},
+        "context": {"type": "string", "description": "Optional replacement context; omit to keep current."},
+        "expected_output": {"type": "string", "description": "Optional replacement expected output; omit to keep current."},
+        "scope_ref": {"type": "string", "description": "Optional scope reference binding; omit to keep current."},
         "permission": {"type": "string", "enum": ["", "readonly", "scoped"], "description": "Optional new permission projection.", "default": ""},
-        "requested_tools": {"type": "array", "items": {"type": "string"}, "description": "Exact whitelist when permission='scoped'.", "default": []},
-        "model": {"type": "string", "description": "Optional configured endpoint name/model for this member.", "default": ""},
+        "requested_tools": {"type": "array", "items": {"type": "string"}, "description": "Exact whitelist when updating a scoped member's tools (may be passed standalone without permission)."},
+        "model": {"type": "string", "description": "Optional configured endpoint name/model for this member (empty string is ignored unless clear_model=true).", "default": ""},
+        "clear_model": {"type": "boolean", "description": "Set true to explicitly clear the member's configured model override.", "default": False},
         "approval_mode": {"type": "string", "enum": ["", "leader_auto", "manual"], "description": "Optional confirmation mode.", "default": ""},
         "allow_web_search": {"type": "boolean", "description": "Optional web-search toggle; omit to keep current."},
     },
@@ -916,6 +929,50 @@ EXPLICIT_SCHEMAS: dict[str, dict[str, Any]] = {
         "agent_id": {"type": "string", "description": "Member agent_id from team_get."},
         "action": {"type": "string", "enum": ["pause", "resume", "close", "delete"], "description": "Lifecycle action on the member.", "default": "pause"},
         "message": {"type": "string", "description": "Optional message when action='resume'.", "default": ""},
+    },
+    "team_task_list": {
+        "team_id": {"type": "string", "description": "Standing team id (optional inside a team-<id> session).", "default": ""},
+    },
+    "team_task_create": {
+        "team_id": {"type": "string", "description": "Standing team id (optional inside a team-<id> session).", "default": ""},
+        "title": {"type": "string", "description": "Concise task title."},
+        "description": {"type": "string", "description": "Optional task scope and details.", "default": ""},
+        "owner_role": {"type": "string", "description": "Optional target role name to assign (mapped to owner_agent_id when matched).", "default": ""},
+        "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Optional task IDs that must be completed before this task can be claimed.", "default": []},
+        "acceptance_criteria": {"type": "string", "description": "Optional criteria defining when the task is done.", "default": ""},
+    },
+    "team_task_claim": {
+        "team_id": {"type": "string", "description": "Standing team id (optional inside a team-<id> session).", "default": ""},
+        "task_id": {"type": "string", "description": "Task id from team_task_list / team_task_create."},
+        "role_name": {"type": "string", "description": "Optional caller role name used to resolve owner when agent_id is not injected.", "default": ""},
+    },
+    "team_task_update": {
+        "team_id": {"type": "string", "description": "Standing team id (optional inside a team-<id> session).", "default": ""},
+        "task_id": {"type": "string", "description": "Task id to update."},
+        "status": {"type": "string", "enum": ["", "pending", "in_progress", "blocked", "completed"], "description": "Optional new task status.", "default": ""},
+        "result_summary": {"type": "string", "description": "Optional concise outcome summary or blocker note.", "default": ""},
+        "owner_role": {"type": "string", "description": "Optional new owner role name.", "default": ""},
+        "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Optional replacement list of dependency task IDs."},
+    },
+    "team_task_delete": {
+        "team_id": {"type": "string", "description": "Standing team id (leader-only; required from the leader session)."},
+        "task_id": {"type": "string", "description": "Task id to delete (also strips deleted dependency references from other tasks)."},
+    },
+    "team_handoff": {
+        "team_id": {"type": "string", "description": "Standing team id (optional inside a team-<id> session).", "default": ""},
+        "to_role": {"type": "string", "description": "Exact role name to hand off to; routes only to matching active member(s), never broadcasts."},
+        "summary": {"type": "string", "description": "Concise handoff summary for the recipient role."},
+        "task_id": {"type": "string", "description": "Optional task id to annotate with summary.", "default": ""},
+        "task_status": {"type": "string", "enum": ["", "pending", "in_progress", "blocked", "completed"], "description": "Optional new status for task_id when handing off.", "default": ""},
+        "evidence_refs": {"type": "array", "items": {"type": "string"}, "description": "Optional evidence references to append (deduplicated) to the team ledger.", "default": []},
+        "artifacts": {"type": "array", "items": {"type": "string"}, "description": "Optional artifact references to append (deduplicated) to the team ledger.", "default": []},
+        "findings": {"type": "array", "items": {"type": "object"}, "description": "Optional structured finding objects to append (deduplicated) to the team ledger.", "default": []},
+    },
+    "team_ledger_read": {
+        "team_id": {"type": "string", "description": "Standing team id (optional inside a team-<id> session).", "default": ""},
+    },
+    "team_resume_routing": {
+        "team_id": {"type": "string", "description": "Standing team id whose Team Room hop-count breaker should be reset."},
     },
     "parse_document": {
         "path": {
@@ -3519,13 +3576,19 @@ def _build_system_prompt(
         "outcome with `channel_delivery_status` before telling the user a file arrived; a failed delivery carries the "
         "provider's own reason. Do not invent an MCP tool for channel send — these native tools are the API.",
         "- Read `multi-agent-orchestration` before delegating. 小队/团队 means the persistent Team sidebar (`team_*`): "
-        "cross-chat members share a room and start on the first command. `spawn_agent`/`spawn_team`/`run_subagent` "
-        "split THIS chat only; children cannot talk to each other. Default `readonly`; `scoped` needs exact "
-        "`requested_tools` (`scope_ref` optional). Spawning authorizes that projection; mandatory confirmations remain. "
+        "cross-chat members share a room, task board (`team_task_*`), handoffs (`team_handoff`), and ledger (`team_ledger_read`); "
+        "they start on the first command. Use `team_chat_get(since_seq=...)` for incremental room reads and "
+        "`team_resume_routing` to reset `team_loop_capped` (and leader input for `peer_resume_blocked`). "
+        "Standing-team members keep the 6 coordination tools (`team_task_list`/`create`/`claim`/`update`, `team_handoff`, "
+        "`team_ledger_read`); leader controls (`team_create`/`update`/`delete`, `team_add_member`, `team_member_*`, "
+        "`team_task_delete`, `team_resume_routing`, `spawn_*`) are excluded from children. "
+        "`spawn_agent`/`spawn_team`/`run_subagent` split THIS chat only; children cannot talk to each other. "
+        "Default `readonly`; `scoped` needs exact `requested_tools` (`scope_ref` optional). "
+        "Spawning authorizes that projection; mandatory confirmations remain. "
         "Use child lifecycle tools to wait, steer, pause/resume or close.",
-        "- A standing member's `completed` means turn ended, not team goal met. Validate todos, coverage and evidence; "
-        "follow up on unfinished work. Team completions do not wake this operator chat. Read `assistant-cron` for "
-        "cross-turn supervision; never invent an until-complete run cap.",
+        "- A standing member's `completed` means turn ended, not team goal met. Check `task_count`/`ledger_counts`, "
+        "validate todos, coverage and evidence; follow up on unfinished work. Team completions do not wake this operator chat. "
+        "Read `assistant-cron` for cross-turn supervision; never invent an until-complete run cap.",
         "- Delegation is proactive: for non-trivial work with at least two independent, judgeable branches, "
         "prefer launching bounded child Agents early without waiting for the user to request it. Readonly delegation "
         "needs no separate user question. Keep tightly sequential work, shared mutable edits, integration, and the final "

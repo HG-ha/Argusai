@@ -27,10 +27,16 @@ const statusFilter = ref('all')
 const activeTeamId = ref('')
 const teamDetail = ref(null)
 const teamChat = ref([])
+const pendingOutgoing = ref([])
+let pendingOutgoingSeq = 0
 const teamChatLoading = ref(false)
 const activeMemberId = ref('')
 const memberDetail = ref(null)
 const memberSearch = ref('')
+const memberAttentionOnly = ref(false)
+const expandedConfirmMembers = ref(new Set())
+const stagedBannerDecisions = reactive({})
+const resumingRouting = ref(false)
 const chatSearchOpen = ref(false)
 const chatSearchQuery = ref('')
 const decisionBusy = ref(false)
@@ -42,6 +48,7 @@ const chatStreamEl = ref(null)
 const bottomChromeEl = ref(null)
 const jumpBottomOffset = ref(112)
 const composerEl = ref(null)
+const mentionMenuEl = ref(null)
 const mentionOpen = ref(false)
 const mentionQuery = ref('')
 const mentionIndex = ref(0)
@@ -112,6 +119,15 @@ const showMemberModelPicker = ref(false)
 const showTeamSandboxes = ref(false)
 const teamSandboxes = ref([])
 const teamSandboxesLoading = ref(false)
+const showTasksLedger = ref(false)
+const tasksLedgerTab = ref('tasks')
+const teamTasks = ref([])
+const teamTasksLoading = ref(false)
+const teamTasksBusy = ref(false)
+const newTaskTitle = ref('')
+const newTaskOwnerRole = ref('')
+const teamLedger = ref({ findings: [], artifacts: [], evidence_refs: [] })
+const teamLedgerLoading = ref(false)
 const teamSandboxSummary = computed(() => {
   const rows = Array.isArray(teamSandboxes.value) ? teamSandboxes.value : []
   let files = 0
@@ -131,6 +147,9 @@ let teamChatSeq = 0
 let memberSeq = 0
 let tokenStatsSeq = 0
 let sandboxesSeq = 0
+let tasksSeq = 0
+let teamTasksBusySeq = 0
+let ledgerSeq = 0
 let greenlightSeq = 0
 let diffSeq = 0
 let dirtyWhileHidden = false
@@ -258,6 +277,16 @@ const toolRiskByName = computed(() => {
 function toolRiskFor(tool) {
   if (tool?.risk) return String(tool.risk)
   return toolRiskByName.value.get(String(tool?.name || '')) || 'medium'
+}
+
+function highestRiskForTools(tools) {
+  if (!Array.isArray(tools) || !tools.length) return 'low'
+  let best = 'low'
+  for (const tl of tools) {
+    const r = toolRiskFor(tl)
+    if (riskRank(r) < riskRank(best)) best = r
+  }
+  return best
 }
 
 async function loadToolCatalog() {
@@ -402,8 +431,15 @@ const members = computed(() => (teamDetail.value?.members) || [])
 
 const filteredMembers = computed(() => {
   const q = memberSearch.value.trim().toLowerCase()
-  if (!q) return members.value
-  return members.value.filter(m =>
+  let list = members.value
+  if (memberAttentionOnly.value) {
+    list = list.filter(m => {
+      const tools = m?.pending_confirmation?.pending_tools
+      return Array.isArray(tools) && tools.length > 0
+    })
+  }
+  if (!q) return list
+  return list.filter(m =>
     [m.role, m.objective, m.summary, m.status_message]
       .filter(Boolean)
       .some(v => String(v).toLowerCase().includes(q)),
@@ -427,6 +463,10 @@ const membersNeedingConfirmation = computed(() =>
     return Array.isArray(tools) && tools.length > 0
   }),
 )
+
+watch(() => membersNeedingConfirmation.value.length, (count) => {
+  if (count === 0 && memberAttentionOnly.value) memberAttentionOnly.value = false
+})
 
 const chatTargetOptions = computed(() => [
   {
@@ -554,7 +594,6 @@ async function pickMention(candidate) {
   const atIndex = cursor - (match[1]?.length || 0) - 1
   const token = candidate.agent_id === 'all' ? '@all ' : `@${candidate.role} `
   steerDraft.value = steerDraft.value.slice(0, atIndex) + token + steerDraft.value.slice(cursor)
-  chatTargetId.value = candidate.agent_id === 'all' ? 'all' : candidate.agent_id
   mentionOpen.value = false
   mentionQuery.value = ''
   await nextTick()
@@ -564,17 +603,32 @@ async function pickMention(candidate) {
   el?.setSelectionRange?.(caret, caret)
 }
 
+function scrollMentionIntoView() {
+  nextTick(() => {
+    const el = mentionMenuEl.value?.querySelector?.(`[data-mention-index="${mentionIndex.value}"]`)
+    el?.scrollIntoView?.({ block: 'nearest' })
+  })
+}
+
+function onComposerKeyup(event) {
+  if (isImeKeydown(event)) return
+  if (['ArrowDown', 'ArrowUp', 'Enter', 'Escape'].includes(event.key)) return
+  updateMentionState(event)
+}
+
 function onComposerKeydown(event) {
   if (isImeKeydown(event)) return
   if (mentionOpen.value && mentionCandidates.value.length) {
     if (event.key === 'ArrowDown') {
       event.preventDefault()
       mentionIndex.value = (mentionIndex.value + 1) % mentionCandidates.value.length
+      scrollMentionIntoView()
       return
     }
     if (event.key === 'ArrowUp') {
       event.preventDefault()
       mentionIndex.value = (mentionIndex.value - 1 + mentionCandidates.value.length) % mentionCandidates.value.length
+      scrollMentionIntoView()
       return
     }
     if (event.key === 'Enter' && !event.shiftKey) {
@@ -618,15 +672,93 @@ const MENTION_LEFT = '(?<![A-Za-z0-9_@])@'
 const MENTION_RIGHT = '(?![\\p{L}\\p{N}_·-]|\\.[A-Za-z0-9])'
 const MENTION_ALL_RE = new RegExp(`${MENTION_LEFT}(?:all|everyone|全体成员|全体|全员)${MENTION_RIGHT}`, 'iu')
 
+function stripCodeSpans(text) {
+  const src = String(text || '')
+  if (!src.includes('`') && !src.includes('~')) return src
+  let out = ''
+  let i = 0
+  const n = src.length
+  while (i < n) {
+    const ch = src[i]
+    const atLineStart = i === 0 || src[i - 1] === '\n'
+    if (atLineStart) {
+      let j = i
+      while (j < n && (src[j] === ' ' || src[j] === '\t')) j += 1
+      if (j < n && (src[j] === '`' || src[j] === '~')) {
+        const fenceChar = src[j]
+        let k = j
+        while (k < n && src[k] === fenceChar) k += 1
+        const fenceLen = k - j
+        if (fenceLen >= 3) {
+          const nl = src.indexOf('\n', k)
+          const info = nl === -1 ? src.slice(k) : src.slice(k, nl)
+          if (fenceChar !== '`' || !info.includes('`')) {
+            if (nl === -1) {
+              out += ' '
+              break
+            }
+            let pos = nl + 1
+            let closed = false
+            while (pos < n) {
+              let lineEnd = src.indexOf('\n', pos)
+              if (lineEnd === -1) lineEnd = n
+              const line = src.slice(pos, lineEnd).replace(/^[ \t]+/, '').replace(/[ \t\r]+$/, '')
+              if (line.length >= fenceLen && [...line].every(c => c === fenceChar)) {
+                pos = lineEnd < n ? lineEnd + 1 : n
+                closed = true
+                break
+              }
+              pos = lineEnd < n ? lineEnd + 1 : n
+            }
+            out += ' '
+            i = closed ? pos : n
+            continue
+          }
+        }
+      }
+    }
+    if (ch === '`') {
+      let k = i
+      while (k < n && src[k] === '`') k += 1
+      const tickLen = k - i
+      let closePos = -1
+      let search = k
+      while (search < n) {
+        const nxt = src.indexOf('`', search)
+        if (nxt === -1) break
+        let end = nxt
+        while (end < n && src[end] === '`') end += 1
+        if (end - nxt === tickLen) {
+          closePos = end
+          break
+        }
+        search = end
+      }
+      if (closePos !== -1) {
+        out += ' '
+        i = closePos
+        continue
+      }
+      out += src.slice(i, k)
+      i = k
+      continue
+    }
+    out += ch
+    i += 1
+  }
+  return out
+}
+
 function hasExplicitAllMention(text) {
-  return MENTION_ALL_RE.test(String(text || ''))
+  return MENTION_ALL_RE.test(stripCodeSpans(text))
 }
 
 function mentionRecipientIds(text) {
-  const source = String(text || '').toLowerCase()
-  if (hasExplicitAllMention(source)) return []
+  const source = stripCodeSpans(text).toLowerCase()
+  if (MENTION_ALL_RE.test(source)) return []
   const matches = []
   for (const m of members.value) {
+    if (String(m?.status || '') === 'closed') continue
     const role = String(m.role || '').trim().toLowerCase()
     if (!role) continue
     const re = new RegExp(`${MENTION_LEFT}${escapeRegExp(role)}${MENTION_RIGHT}`, 'giu')
@@ -659,7 +791,40 @@ const visibleTypingMembers = computed(() =>
     : runningTeamMembers.value,
 )
 
+function memberSessionId(agentId) {
+  const id = String(agentId || '')
+  if (id) {
+    const m = members.value.find(x => String(x.agent_id || '') === id)
+    const detail = memberDetail.value && String(memberDetail.value.agent_id || '') === id
+      ? memberDetail.value
+      : null
+    const sid = String(detail?.child_session_id || m?.child_session_id || '').trim()
+    if (sid) return sid
+  }
+  return activeTeamId.value ? `team-${activeTeamId.value}` : ''
+}
+
+function messageSessionId(item) {
+  const direct = String(item?.child_session_id || '').trim()
+  if (direct) return direct
+  if (item?.agent_id) {
+    const id = String(item.agent_id)
+    const m = members.value.find(x => String(x.agent_id || '') === id)
+    const detail = memberDetail.value && String(memberDetail.value.agent_id || '') === id
+      ? memberDetail.value
+      : null
+    const sid = String(detail?.child_session_id || m?.child_session_id || '').trim()
+    if (sid) return sid
+  }
+  if (activeMemberId.value) {
+    const activeSid = String(memberDetail.value?.child_session_id || activeFilterMember.value?.child_session_id || '').trim()
+    if (activeSid) return activeSid
+  }
+  return activeTeamId.value ? `team-${activeTeamId.value}` : ''
+}
+
 const visibleStreamingMembers = computed(() => {
+  if (chatSearchQuery.value.trim()) return []
   const rows = visibleTeamChat.value
   const out = []
   for (const member of visibleTypingMembers.value) {
@@ -670,6 +835,9 @@ const visibleStreamingMembers = computed(() => {
     const detailTs = Number(detail?.streaming_updated_at || 0)
     const merged = detail ? { ...member, ...detail } : member
     const source = detail && summaryTs > detailTs ? member : merged
+    const streamVis = String(source?.streaming_visibility ?? source?.visibility ?? '').trim().toLowerCase()
+    if (!activeMemberId.value && streamVis === 'private') continue
+    if (activeMemberId.value && streamVis === 'group') continue
     const fullText = String(source?.streaming_text ?? '').trim()
     const preview = String(source?.streaming_preview ?? '').trim()
     const status = String(source?.streaming_status ?? '').trim()
@@ -679,10 +847,12 @@ const visibleStreamingMembers = computed(() => {
     let finalized = false
     for (let i = rows.length - 1; i >= Math.max(0, rows.length - 12); i -= 1) {
       const row = rows[i]
-      if (!row || row.type === 'activity' || row.role === 'user') continue
+      if (!row || row.type === 'activity' || row.type === 'event' || row.type === 'pass' || row.role === 'user') continue
       if (row.agent_id !== member.agent_id) continue
       const content = String(row.content || '').replace(/\s+/g, ' ').trim()
-      if (content && content === normalized) finalized = true
+      if (content && (content === normalized || (normalized.length >= 3800 && content.endsWith(normalized)))) {
+        finalized = true
+      }
       break
     }
     if (finalized) continue
@@ -714,11 +884,17 @@ const TEAM_TOOL_BLOCK_TYPES = new Set([
   'request_replay',
   'oob_event',
   'desktop_observe',
+  'proxy_result',
+  'api_inventory',
+  'security_card',
+  'case_evidence',
+  'file_resource_view',
 ])
 
 function isTeamToolBlock(block) {
   if (!block || typeof block !== 'object') return false
   if (block.render_policy === 'model_authored' || block.source === 'model') return false
+  if (block.type === 'file_resource_view' && block.source_tool === 'show_file_resource_view') return false
   return TEAM_TOOL_BLOCK_TYPES.has(block.type)
 }
 
@@ -744,9 +920,27 @@ function partitionTeamBlocks(item) {
 const visibleTeamChat = computed(() => {
   const selected = activeMemberId.value
   const q = chatSearchQuery.value.trim().toLowerCase()
+  const tid = activeTeamId.value
+  const serverIds = new Set(teamChat.value.map(item => String(item?.id || '')).filter(Boolean))
+  const extraPending = pendingOutgoing.value
+    .filter(p => p.teamId === tid && !serverIds.has(String(p.serverId || p.message?.id || '')))
+    .map(p => p.message)
+  const combined = extraPending.length
+    ? [...teamChat.value, ...extraPending].sort((a, b) => {
+        const tsDiff = Number(a?.timestamp || 0) - Number(b?.timestamp || 0)
+        if (tsDiff !== 0) return tsDiff
+        const seqA = Number(a?.sequence || 0)
+        const seqB = Number(b?.sequence || 0)
+        const hasSeqA = seqA > 0
+        const hasSeqB = seqB > 0
+        if (hasSeqA !== hasSeqB) return hasSeqA ? -1 : 1
+        if (hasSeqA && seqA !== seqB) return seqA - seqB
+        return String(a?.id || '').localeCompare(String(b?.id || ''))
+      })
+    : teamChat.value
   const rows = !selected
-    ? teamChat.value.filter(item => String(item.visibility || 'group') !== 'private')
-    : teamChat.value.filter(item => {
+    ? combined.filter(item => String(item.visibility || 'group') !== 'private')
+    : combined.filter(item => {
         if (String(item.visibility || 'group') !== 'private') return false
         const participants = Array.isArray(item.participant_agent_ids)
           ? item.participant_agent_ids
@@ -762,21 +956,28 @@ const visibleTeamChat = computed(() => {
           item.sender_role,
           Array.isArray(item.tool_names) ? item.tool_names.join(' ') : '',
           Array.isArray(item.target_roles) ? item.target_roles.join(' ') : '',
+          Array.isArray(item.attachments) ? item.attachments.map(a => a?.name || '').join(' ') : '',
         ].filter(Boolean).join(' ').toLowerCase()
         return hay.includes(q)
       })
     : rows
 
-  // Consecutive tool-only turns from the same member are one compact activity
-  // row instead of a wall of separate pills.
+  // Consecutive tool-only turns from the same member within 5 minutes collapse
+  // into one compact activity row instead of a wall of separate pills.
   const merged = []
   for (const raw of filteredRows) {
     const item = { ...raw }
     const previous = merged[merged.length - 1]
+    const prevTs = Number(previous?.timestamp || 0)
+    const itemTs = Number(item?.timestamp || 0)
+    const prevMs = prevTs ? (prevTs < 1e12 ? prevTs * 1000 : prevTs) : 0
+    const itemMs = itemTs ? (itemTs < 1e12 ? itemTs * 1000 : itemTs) : 0
+    const withinGap = !prevMs || !itemMs || Math.abs(itemMs - prevMs) <= 5 * 60_000
     if (
       item.type === 'activity'
       && previous?.type === 'activity'
       && previous.agent_id === item.agent_id
+      && withinGap
     ) {
       previous.tool_names = [
         ...new Set([...(previous.tool_names || []), ...(item.tool_names || [])]),
@@ -786,11 +987,61 @@ const visibleTeamChat = computed(() => {
       continue
     }
     if (item.type === 'activity') item.activity_count = Number(item.activity_count || 1)
-    else item.blockGroups = partitionTeamBlocks(item)
+    else if (item.type !== 'event' && item.type !== 'pass') item.blockGroups = partitionTeamBlocks(item)
     merged.push(item)
   }
   return merged
 })
+
+function shouldShowChatTime(item, index) {
+  if (!item || item.type === 'activity' || item.type === 'event' || item.type === 'pass') return false
+  const ts = Number(item.timestamp)
+  if (!ts || formatTime(ts) === '—') return false
+  const rows = visibleTeamChat.value
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const prev = rows[i]
+    if (!prev || prev.type === 'activity' || prev.type === 'event' || prev.type === 'pass') continue
+    const prevTs = Number(prev.timestamp)
+    if (!prevTs) break
+    const ms = ts < 1e12 ? ts * 1000 : ts
+    const prevMs = prevTs < 1e12 ? prevTs * 1000 : prevTs
+    if (Math.floor(ms / 60_000) === Math.floor(prevMs / 60_000)) return false
+    break
+  }
+  return true
+}
+
+function toggleChatSearch() {
+  if (chatSearchOpen.value) {
+    chatSearchOpen.value = false
+    chatSearchQuery.value = ''
+  } else {
+    chatSearchOpen.value = true
+  }
+}
+
+function formatEventDetail(ev) {
+  const raw = ev?.detail
+  if (raw == null || raw === '') return ''
+  if (typeof raw === 'string') return raw
+  try {
+    return JSON.stringify(raw)
+  } catch (_) {
+    return String(raw)
+  }
+}
+
+function messageTargetsText(item) {
+  const roles = Array.isArray(item?.target_roles) ? item.target_roles.filter(Boolean) : []
+  if (!roles.length) return ''
+  const isBroadcast = item?.broadcast === true
+    || item?.target_scope === 'all'
+    || (members.value.length > 0 && roles.length >= members.value.length)
+  if (isBroadcast) {
+    return item?.role === 'user' ? t('team.targetEveryone') : ''
+  }
+  return roles.map(role => `@${role}`).join(', ')
+}
 
 const filteredTeams = computed(() => {
   const q = searchQuery.value.trim().toLowerCase()
@@ -825,14 +1076,25 @@ const overviewStats = computed(() => {
 function stripMarkdownPreview(text) {
   return String(text || '')
     .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/```[\s\S]*$/g, ' ')
+    .replace(/~~~[\s\S]*?~~~/g, ' ')
+    .replace(/~~~[\s\S]*$/g, ' ')
     .replace(/`([^`]*)`/g, '$1')
-    .replace(/^\s{0,3}(?:#{1,6}|>+|\*+|-+|\d+\.)\s+/gm, '')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/__([^_]+)__/g, '$1')
-    .replace(/\*([^*\n]+)\*/g, '$1')
-    .replace(/~~([^~]+)~~/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .replace(/[*#`]+/g, '')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*$/g, '$1')
+    .replace(/^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/gm, ' ')
+    .replace(/^\s*\|\s*/gm, '')
+    .replace(/\s*\|\s*$/gm, '')
+    .replace(/\s*\|\s*/g, ' ')
+    .replace(/^\s{0,3}(?:#{1,6}\s+|(?:>+\s*)+|(?:[-*+]|\d+\.)\s+)/gm, '')
+    .replace(/<\/?[A-Za-z][A-Za-z0-9-]*(?:\s+[^<>]*)?\/?>/g, '')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/__([^_\n]+)__/g, '$1')
+    .replace(/~~([^~\n]+)~~/g, '$1')
+    .replace(/(^|[\s([{"'])_([^_\n]+)_(?=$|[\s.,!?;:)\]}"'])/g, '$1$2')
+    .replace(/(^|[\s([{"'])\*([^*\n]+)\*(?=$|[\s.,!?;:)\]}"'])/g, '$1$2')
+    .replace(/`+/g, '')
     .replace(/\s+/g, ' ')
     .trim()
 }
@@ -841,6 +1103,7 @@ function monogram(text) {
   const s = String(text || '').trim()
   if (!s) return 'TM'
   const prefix = s.split(/[·・:：/]+/)[0].trim()
+  if (!prefix) return 'TM'
   // Chinese specialist names like "漏洞猎人B·注入与输入面" -> "猎B", "验证员A" -> "验A"
   const cjkIndexed = prefix.match(/[\u4e00-\u9fff]*?([\u4e00-\u9fff])(?:员|者|师|手|人)?([A-Za-z0-9])$/)
   if (cjkIndexed) {
@@ -850,9 +1113,17 @@ function monogram(text) {
   if (cjkAny && /[\u4e00-\u9fff]/.test(prefix)) {
     return `${cjkAny[1]}${cjkAny[2].toUpperCase()}`
   }
+  const prefixChars = Array.from(prefix)
+  if (/[\u4e00-\u9fff]/.test(prefix)) {
+    return prefixChars.find(ch => /[\u4e00-\u9fff]/.test(ch)) || prefixChars[0]
+  }
   const parts = prefix.split(/[\s\-_/]+/).filter(Boolean)
-  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase()
-  return prefix.slice(0, 2).toUpperCase()
+  if (parts.length >= 2) {
+    const a = Array.from(parts[0])[0] || ''
+    const b = Array.from(parts[1])[0] || ''
+    return (a + b).toUpperCase()
+  }
+  return prefixChars.slice(0, 2).join('').toUpperCase()
 }
 
 const AVATAR_TONES = ['tone-blue', 'tone-violet', 'tone-teal', 'tone-amber', 'tone-rose', 'tone-emerald']
@@ -867,12 +1138,11 @@ function avatarToneClass(text) {
 async function copyTeamObjective() {
   const text = String(teamDetail.value?.objective || '').trim()
   if (!text) return
-  try {
-    await navigator.clipboard.writeText(text)
-    showToast(t('team.copied', null, 'Copied'), 'ok')
-  } catch {
-    showToast(t('team.copyFailed', null, 'Failed to copy'), 'err')
-  }
+  const ok = await copyTextToClipboard(text)
+  showToast(
+    ok ? t('team.copied', null, 'Copied') : t('team.copyFailed', null, 'Failed to copy'),
+    ok ? 'ok' : 'error',
+  )
 }
 
 function statusKind(overall) {
@@ -885,10 +1155,10 @@ function statusKind(overall) {
 
 function statusPillClass(overall) {
   return {
-    running: 'run',
+    running: 'info',
     attention: 'warn',
     failed: 'err',
-    idle: 'info',
+    idle: '',
     empty: '',
   }[overall] || ''
 }
@@ -922,12 +1192,12 @@ function memberStatusKind(m) {
 
 function memberPillClass(m) {
   return {
-    running: 'run',
+    running: 'info',
     closing: 'warn',
     attention: 'warn',
     paused: 'warn',
     failed: 'err',
-    done: 'info',
+    done: 'ok',
     standby: '',
     closed: '',
     idle: '',
@@ -965,7 +1235,7 @@ function latestPrivatePreview(agentId) {
       || String(item?.agent_id || '') === id
       || String(item?.sender_agent_id || '') === id
     if (!involved) continue
-    const text = String(item?.content || '').replace(/\s+/g, ' ').trim()
+    const text = String(item?.content || '').trim()
     if (text) return text
   }
   return ''
@@ -1111,8 +1381,17 @@ function formatPartialErrors(errors) {
 }
 
 function formatPrettyJson(value) {
+  let target = value
+  if (typeof target === 'string') {
+    const trimmed = target.trim()
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        target = JSON.parse(trimmed)
+      } catch (_) { /* keep original string */ }
+    }
+  }
   try {
-    return JSON.stringify(value ?? {}, null, 2)
+    return JSON.stringify(target ?? {}, null, 2)
   } catch (_) {
     return String(value ?? '')
   }
@@ -1205,11 +1484,19 @@ function exportChat(format) {
         const count = Number(item.activity_count || 1) > 1 ? ` ×${item.activity_count}` : ''
         lines.push(`> [${ts}] **${item.role_name || 'member'}** ${t('team.usedTools')} \`${(item.tool_names || []).join(', ')}\`${count}`)
         lines.push('')
+      } else if (item.type === 'event') {
+        const text = String(item.content || '').trim()
+        if (text) lines.push(`> [${ts}] ${text}`)
+        else lines.push(`> [${ts}]`)
+        lines.push('')
+      } else if (item.type === 'pass') {
+        const reason = String(item.reason || item.content || '').trim()
+        lines.push(`> [${ts}] @${item.role_name || item.sender_role || 'member'} ${t('team.passedLabel')}${reason ? ` · ${reason}` : ''}`)
+        lines.push('')
       } else {
         const who = item.role === 'user' ? t('team.roleLead') : `@${item.role_name || 'member'}`
-        const targets = item.role === 'user' && (item.target_roles || []).length
-          ? ` → ${(item.target_roles || []).map(r => `@${r}`).join(', ')}`
-          : ''
+        const targetsText = messageTargetsText(item)
+        const targets = targetsText ? ` → ${targetsText}` : ''
         lines.push(`### ${who}${targets} (${ts})`)
         if (String(item.content || '').trim()) lines.push('', String(item.content || ''))
         if ((item.tool_names || []).length) lines.push('', `${t('team.usedTools')}: \`${item.tool_names.join(', ')}\``)
@@ -1228,7 +1515,7 @@ function exportChat(format) {
   document.body.appendChild(a)
   a.click()
   document.body.removeChild(a)
-  URL.revokeObjectURL(url)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
   showToast(t('team.exported', { format: ext.toUpperCase() }, `Exported ${ext.toUpperCase()}`), 'ok')
 }
 
@@ -1281,6 +1568,11 @@ async function loadTeamDetail(teamId, { quiet = false } = {}) {
         activeMemberId.value = ''
         memberDetail.value = null
         showInspector.value = false
+        chatTargetId.value = 'all'
+      } else if (
+        chatTargetId.value !== 'all'
+        && !ms.some(m => m.agent_id === chatTargetId.value && m.status !== 'closed')
+      ) {
         chatTargetId.value = 'all'
       }
       if (ms.some(m => Array.isArray(m?.pending_confirmation?.pending_tools) && m.pending_confirmation.pending_tools.length)) {
@@ -1352,6 +1644,7 @@ function jumpTeamChatToBottom() {
 
 let chatResizeObserver = null
 let bottomChromeObserver = null
+let prevChromeHeight = 0
 function bindTeamChatFollow() {
   chatResizeObserver?.disconnect()
   chatResizeObserver = null
@@ -1367,26 +1660,51 @@ function bindTeamChatFollow() {
   const chrome = bottomChromeEl.value
   if (chrome && typeof ResizeObserver !== 'undefined') {
     const updateOffset = () => {
-      jumpBottomOffset.value = Math.ceil(chrome.getBoundingClientRect().height || 112)
+      const nextOffset = Math.ceil(chrome.getBoundingClientRect().height || 112)
+      const delta = prevChromeHeight ? nextOffset - prevChromeHeight : 0
+      prevChromeHeight = nextOffset
+      jumpBottomOffset.value = nextOffset
+      if (delta > 0 && (chatFollowScroll.value || isTeamChatNearBottom(80 + delta))) {
+        chatFollowScroll.value = true
+        scrollTeamChatToBottom()
+      } else if (delta !== 0 && chatFollowScroll.value) {
+        scrollTeamChatToBottom()
+      }
     }
+    prevChromeHeight = 0
     updateOffset()
     bottomChromeObserver = new ResizeObserver(updateOffset)
     bottomChromeObserver.observe(chrome)
   }
 }
 
+watch([chatStreamEl, bottomChromeEl], () => {
+  bindTeamChatFollow()
+}, { flush: 'post' })
+
 async function loadTeamChat(teamId, { quiet = false, scrollBottom = false } = {}) {
   if (!teamId) return
   const seq = ++teamChatSeq
-  const stick = scrollBottom || chatFollowScroll.value
-  teamChatLoading.value = true
+  if (!quiet) teamChatLoading.value = true
   try {
     const res = await api.call('get_team_chat', teamId)
     if (seq !== teamChatSeq || activeTeamId.value !== teamId) return
     if (res?.ok) {
-      teamChat.value = Array.isArray(res.messages) ? res.messages : []
-      if (stick) {
-        chatFollowScroll.value = true
+      const nextMessages = Array.isArray(res.messages) ? res.messages : []
+      teamChat.value = nextMessages
+      if (pendingOutgoing.value.length) {
+        const now = Date.now()
+        const presentIds = new Set(nextMessages.map(item => String(item?.id || '')).filter(Boolean))
+        pendingOutgoing.value = pendingOutgoing.value.filter((p) => {
+          if (p.teamId !== teamId) return true
+          if (!p.serverId) return true
+          if (presentIds.has(String(p.serverId))) return false
+          if (p.serverAcceptedAt && now - p.serverAcceptedAt > 5000) return false
+          return true
+        })
+      }
+      if (scrollBottom) chatFollowScroll.value = true
+      if (scrollBottom || chatFollowScroll.value) {
         await nextTick()
         bindTeamChatFollow()
         pinTeamChatToBottom()
@@ -1427,6 +1745,266 @@ function browseMemberSandbox(row) {
   if (!sessionId) return
   showTeamSandboxes.value = false
   sandboxBrowser.openPanel(sessionId)
+}
+
+function dedupeLedgerItems(items, keyFn) {
+  const list = Array.isArray(items) ? items : []
+  const seen = new Set()
+  const out = []
+  for (const item of list) {
+    if (item == null) continue
+    const key = keyFn(item)
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    out.push(item)
+  }
+  return out
+}
+
+const ledgerFallbackIds = new WeakMap()
+let nextLedgerFallbackId = 1
+
+function ledgerFallbackKey(item) {
+  let objId = ledgerFallbackIds.get(item)
+  if (!objId) {
+    objId = nextLedgerFallbackId++
+    ledgerFallbackIds.set(item, objId)
+  }
+  return `obj:${objId}`
+}
+
+function ledgerItemKey(item) {
+  if (typeof item === 'string') {
+    const val = item.trim()
+    return val ? `str:${val}` : ''
+  }
+  if (item && typeof item === 'object') {
+    for (const idKey of ['id', 'finding_id', 'fingerprint']) {
+      const val = String(item[idKey] ?? '').trim()
+      if (val) return `${idKey}:${val.toLowerCase()}`
+    }
+    for (const refKey of ['artifact_id', 'evidence_id', 'ref', 'path']) {
+      const val = String(item[refKey] ?? '').trim()
+      if (val) return `${refKey}:${val}`
+    }
+    const firstNonEmpty = (...values) => {
+      for (const value of values) {
+        const trimmed = String(value ?? '').trim()
+        if (trimmed) return trimmed
+      }
+      return ''
+    }
+    const title = firstNonEmpty(item.title, item.name, item.summary).toLowerCase()
+    const severity = String(item.severity ?? '').trim().toLowerCase()
+    const target = firstNonEmpty(item.location, item.url, item.target, item.endpoint)
+    if (title || target) return `sig:${JSON.stringify([title, severity, target])}`
+    try {
+      const sorted = Object.fromEntries(Object.keys(item).sort().map(k => [k, item[k]]))
+      return `json:${JSON.stringify(sorted)}`
+    } catch (_) {
+      return ledgerFallbackKey(item)
+    }
+  }
+  const val = String(item ?? '').trim()
+  return val ? `str:${val}` : ''
+}
+
+function ledgerItemTitle(item) {
+  if (typeof item === 'string') return item
+  if (item && typeof item === 'object') {
+    return String(item.title || item.name || item.path || item.ref || item.summary || item.id || JSON.stringify(item))
+  }
+  return String(item ?? '')
+}
+
+function ledgerItemDetail(item) {
+  if (!item || typeof item !== 'object') return ''
+  const title = ledgerItemTitle(item)
+  const desc = String(item.summary || item.description || item.note || item.evidence || '').trim()
+  return desc && desc !== title ? desc : ''
+}
+
+const dedupedLedger = computed(() => ({
+  findings: dedupeLedgerItems(teamLedger.value?.findings, ledgerItemKey),
+  artifacts: dedupeLedgerItems(teamLedger.value?.artifacts, ledgerItemKey),
+  evidence_refs: dedupeLedgerItems(teamLedger.value?.evidence_refs, ledgerItemKey),
+}))
+
+const hasAnyLedgerEntries = computed(() =>
+  dedupedLedger.value.findings.length > 0
+  || dedupedLedger.value.artifacts.length > 0
+  || dedupedLedger.value.evidence_refs.length > 0,
+)
+
+function taskStatusLabel(status) {
+  return {
+    pending: t('team.taskStatusPending'),
+    in_progress: t('team.taskStatusInProgress'),
+    blocked: t('team.taskStatusBlocked'),
+    completed: t('team.taskStatusCompleted'),
+  }[String(status || 'pending')] || t('team.taskStatusPending')
+}
+
+function taskStatusClass(task) {
+  const s = String(task?.status || 'pending')
+  if (s === 'completed') return 'ok'
+  if (s === 'in_progress') return 'info'
+  if (s === 'blocked' || (Array.isArray(task?.blocked_by) && task.blocked_by.length)) return 'warn'
+  return ''
+}
+
+async function loadTeamTasks(teamId) {
+  if (!teamId) return
+  const seq = ++tasksSeq
+  teamTasksLoading.value = true
+  try {
+    const res = await api.listTeamTasks(teamId)
+    if (seq !== tasksSeq || activeTeamId.value !== teamId) return
+    if (res && res.ok === false) throw new Error(res?.error || t('team.taskLoadFailed'))
+    const rows = Array.isArray(res) ? res : (Array.isArray(res?.tasks) ? res.tasks : [])
+    teamTasks.value = rows
+  } catch (e) {
+    if (seq !== tasksSeq || activeTeamId.value !== teamId) return
+    showToast(t('toast.error', { msg: e.message || e }), 'error')
+  } finally {
+    if (seq === tasksSeq) teamTasksLoading.value = false
+  }
+}
+
+async function loadTeamLedger(teamId) {
+  if (!teamId) return
+  const seq = ++ledgerSeq
+  teamLedgerLoading.value = true
+  try {
+    const res = await api.getTeamLedger(teamId)
+    if (seq !== ledgerSeq || activeTeamId.value !== teamId) return
+    if (res && res.ok === false) throw new Error(res?.error || t('team.ledgerLoadFailed'))
+    const raw = (res && typeof res.ledger === 'object' && res.ledger) ? res.ledger : (res || {})
+    teamLedger.value = {
+      findings: Array.isArray(raw.findings) ? raw.findings : [],
+      artifacts: Array.isArray(raw.artifacts) ? raw.artifacts : [],
+      evidence_refs: Array.isArray(raw.evidence_refs) ? raw.evidence_refs : [],
+    }
+  } catch (e) {
+    if (seq !== ledgerSeq || activeTeamId.value !== teamId) return
+    showToast(t('toast.error', { msg: e.message || e }), 'error')
+  } finally {
+    if (seq === ledgerSeq) teamLedgerLoading.value = false
+  }
+}
+
+function openTasksLedger(tab = 'tasks') {
+  const teamId = activeTeamId.value
+  if (!teamId) return
+  tasksLedgerTab.value = tab === 'ledger' ? 'ledger' : 'tasks'
+  showTasksLedger.value = true
+  loadTeamTasks(teamId)
+  loadTeamLedger(teamId)
+}
+
+function onTasksLedgerTabKeydown(event) {
+  let nextTab = ''
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+    nextTab = tasksLedgerTab.value === 'tasks' ? 'ledger' : 'tasks'
+  } else if (event.key === 'Home') {
+    nextTab = 'tasks'
+  } else if (event.key === 'End') {
+    nextTab = 'ledger'
+  } else {
+    return
+  }
+  event.preventDefault()
+  const tablist = event.currentTarget
+  tasksLedgerTab.value = nextTab
+  nextTick(() => {
+    const nextEl = tablist?.querySelector?.(`#team-tasks-ledger-tab-${nextTab}`)
+    nextEl?.focus?.()
+  })
+}
+
+async function createTeamTask() {
+  const teamId = activeTeamId.value
+  const title = newTaskTitle.value.trim()
+  if (!teamId || !title || teamTasksBusy.value) return
+  const seq = ++teamTasksBusySeq
+  teamTasksBusy.value = true
+  try {
+    const ownerId = newTaskOwnerRole.value.trim()
+    const ownerMember = ownerId ? members.value.find(m => String(m.agent_id || '') === ownerId) : null
+    const payload = { title }
+    if (ownerMember?.role) payload.owner_role = String(ownerMember.role)
+    if (ownerMember?.agent_id) payload.owner_agent_id = String(ownerMember.agent_id)
+    const res = await api.upsertTeamTask(teamId, payload)
+    if (seq !== teamTasksBusySeq || activeTeamId.value !== teamId) return
+    if (!res || res.ok === false) throw new Error(res?.error || t('team.taskSaveFailed'))
+    newTaskTitle.value = ''
+    newTaskOwnerRole.value = ''
+    await loadTeamTasks(teamId)
+  } catch (e) {
+    if (seq !== teamTasksBusySeq || activeTeamId.value !== teamId) return
+    showToast(t('toast.error', { msg: e.message || e }), 'error')
+  } finally {
+    if (seq === teamTasksBusySeq) teamTasksBusy.value = false
+  }
+}
+
+async function transitionTeamTask(task, nextStatus) {
+  const teamId = activeTeamId.value
+  const taskId = String(task?.id || '')
+  if (!teamId || !taskId || teamTasksBusy.value) return
+  const seq = ++teamTasksBusySeq
+  teamTasksBusy.value = true
+  try {
+    const res = await api.upsertTeamTask(teamId, { id: taskId, status: nextStatus })
+    if (seq !== teamTasksBusySeq || activeTeamId.value !== teamId) return
+    if (!res || res.ok === false) throw new Error(res?.error || t('team.taskSaveFailed'))
+    await loadTeamTasks(teamId)
+  } catch (e) {
+    if (seq !== teamTasksBusySeq || activeTeamId.value !== teamId) return
+    showToast(t('toast.error', { msg: e.message || e }), 'error')
+  } finally {
+    if (seq === teamTasksBusySeq) teamTasksBusy.value = false
+  }
+}
+
+async function removeTeamTask(task) {
+  const teamId = activeTeamId.value
+  const taskId = String(task?.id || '')
+  if (!teamId || !taskId || teamTasksBusy.value) return
+  const seq = ++teamTasksBusySeq
+  teamTasksBusy.value = true
+  try {
+    const res = await api.deleteTeamTask(teamId, taskId)
+    if (seq !== teamTasksBusySeq || activeTeamId.value !== teamId) return
+    if (!res || res.ok === false) throw new Error(res?.error || t('team.taskDeleteFailed'))
+    await loadTeamTasks(teamId)
+  } catch (e) {
+    if (seq !== teamTasksBusySeq || activeTeamId.value !== teamId) return
+    showToast(t('toast.error', { msg: e.message || e }), 'error')
+  } finally {
+    if (seq === teamTasksBusySeq) teamTasksBusy.value = false
+  }
+}
+
+async function resumeTeamRouting() {
+  const teamId = activeTeamId.value
+  if (!teamId || resumingRouting.value) return
+  resumingRouting.value = true
+  try {
+    const res = await api.resumeTeamRouting(teamId)
+    if (activeTeamId.value !== teamId) return
+    if (!res?.ok) throw new Error(res?.error || t('team.resumeRoutingFailed'))
+    showToast(t('team.resumeRoutingDone'), 'ok')
+    await Promise.all([
+      loadTeamDetail(teamId, { quiet: true }),
+      loadTeamChat(teamId, { quiet: true }),
+    ])
+  } catch (e) {
+    if (activeTeamId.value !== teamId) return
+    showToast(t('toast.error', { msg: e.message || e }), 'error')
+  } finally {
+    resumingRouting.value = false
+  }
 }
 
 async function loadMember(agentId, { quiet = false, scrollBottom = false } = {}) {
@@ -1491,12 +2069,22 @@ function openTeam(teamId, initialMemberId = '', { syncRoute = true } = {}) {
   chatSearchOpen.value = false
   chatSearchQuery.value = ''
   exportMenuOpen.value = false
+  memberAttentionOnly.value = false
+  expandedConfirmMembers.value = new Set()
+  for (const k of Object.keys(stagedBannerDecisions)) delete stagedBannerDecisions[k]
+  showTasksLedger.value = false
+  teamTasksBusySeq += 1
+  teamTasksBusy.value = false
+  teamTasks.value = []
+  newTaskTitle.value = ''
+  newTaskOwnerRole.value = ''
+  teamLedger.value = { findings: [], artifacts: [], evidence_refs: [] }
   if (!chatTargetByTeam[teamId]) chatTargetByTeam[teamId] = 'all'
-  chatFollowScroll.value = true
+  const shouldScroll = followScrollByConv[conversationKey.value] !== false
   if (syncRoute) syncRouteForTeam(teamId, initialMemberId || '')
   const tasks = [
     loadTeamDetail(teamId),
-    loadTeamChat(teamId, { scrollBottom: true }),
+    loadTeamChat(teamId, { scrollBottom: shouldScroll }),
   ]
   if (initialMemberId) tasks.push(loadMember(initialMemberId, { quiet: true }))
   Promise.all(tasks)
@@ -1519,6 +2107,16 @@ function backToTeams({ syncRoute = true } = {}) {
   chatSearchOpen.value = false
   chatSearchQuery.value = ''
   exportMenuOpen.value = false
+  memberAttentionOnly.value = false
+  expandedConfirmMembers.value = new Set()
+  for (const k of Object.keys(stagedBannerDecisions)) delete stagedBannerDecisions[k]
+  showTasksLedger.value = false
+  teamTasksBusySeq += 1
+  teamTasksBusy.value = false
+  teamTasks.value = []
+  newTaskTitle.value = ''
+  newTaskOwnerRole.value = ''
+  teamLedger.value = { findings: [], artifacts: [], evidence_refs: [] }
   if (syncRoute) syncRouteForTeam('', '')
   loadTeams()
 }
@@ -1533,12 +2131,11 @@ function openGroupChat({ syncRoute = true } = {}) {
   mentionOpen.value = false
   mentionQuery.value = ''
   exportMenuOpen.value = false
-  chatFollowScroll.value = true
   if (syncRoute) syncRouteForTeam(activeTeamId.value, '')
   nextTick(() => {
     bindTeamChatFollow()
     resizeComposer()
-    pinTeamChatToBottom()
+    if (chatFollowScroll.value) pinTeamChatToBottom()
   })
 }
 
@@ -1551,13 +2148,12 @@ function openMember(agentId, { syncRoute = true } = {}) {
   mentionOpen.value = false
   mentionQuery.value = ''
   exportMenuOpen.value = false
-  chatFollowScroll.value = true
   if (syncRoute) syncRouteForTeam(activeTeamId.value, agentId)
   loadMember(agentId)
   nextTick(() => {
     bindTeamChatFollow()
     resizeComposer()
-    pinTeamChatToBottom()
+    if (chatFollowScroll.value) pinTeamChatToBottom()
   })
 }
 
@@ -1822,9 +2418,62 @@ async function addMember() {
       if (!editingMemberId.value) payload.backend = 'native'
     }
     const wasEditingId = editingMemberId.value
-    const res = wasEditingId
+    if (wasEditingId) {
+      const prevMember = members.value.find(m => m.agent_id === wasEditingId)
+      const prevApproval = String(prevMember?.approval_mode || 'leader_auto').toLowerCase()
+      const selectedList = memberPermission.value === 'scoped' ? [...selectedTools.value] : []
+      const highRiskSelected = selectedList.filter(name => riskClass(toolRiskFor({ name })) === 'high')
+      if (prevApproval === 'manual' && memberApprovalMode.value !== 'manual' && highRiskSelected.length) {
+        const ok = await confirmDialog({
+          title: t('team.confirmHighRiskTitle'),
+          content: t('team.confirmHighRiskBody', { tools: highRiskSelected.join(', ') }),
+          positiveText: t('team.allow'),
+          negativeText: t('common.cancel'),
+          type: 'warning',
+        })
+        if (!ok) return
+        payload.confirm_high_risk = true
+      }
+    }
+    let res = wasEditingId
       ? await api.call('update_team_member', targetId, wasEditingId, payload)
       : await api.call('add_team_member', targetId, payload)
+    if (
+      !res?.ok
+      && !payload.confirm_high_risk
+      && (
+        res?.error_code === 'high_risk_tool_confirmation_required'
+        || res?.requires_parent_confirmation === true
+      )
+    ) {
+      const toolsList = Array.isArray(res?.high_risk_tools) && res.high_risk_tools.length
+        ? res.high_risk_tools.join(', ')
+        : ''
+      const isManualMode = String(memberApprovalMode.value || '').toLowerCase() === 'manual'
+      const ok = await confirmDialog({
+        title: isManualMode
+          ? t('team.confirmHighRiskTitleManual', null, 'Confirm high-risk tool access?')
+          : t('team.confirmHighRiskTitle'),
+        content: isManualMode
+          ? (toolsList
+            ? t('team.confirmHighRiskBodyManual', { tools: toolsList }, `Grant these high-risk tools to this member (manual approval remains required before execution): ${toolsList}. Continue?`)
+            : t('team.confirmHighRiskBodyManualGeneric', null, 'Grant high-risk tools to this member (manual approval remains required before execution). Continue?'))
+          : (toolsList
+            ? t('team.confirmHighRiskBody', { tools: toolsList })
+            : t('team.confirmHighRiskBodyGeneric')),
+        positiveText: t('team.allow'),
+        negativeText: t('common.cancel'),
+        type: 'warning',
+      })
+      if (!ok) return
+      const retryPayload = {
+        ...payload,
+        confirm_high_risk: true,
+      }
+      res = wasEditingId
+        ? await api.call('update_team_member', targetId, wasEditingId, retryPayload)
+        : await api.call('add_team_member', targetId, retryPayload)
+    }
     if (!res || !res.ok) {
       throw new Error(res?.error || (wasEditingId ? t('team.updateMemberFailed') : t('team.addMemberFailed')))
     }
@@ -1858,6 +2507,9 @@ async function deleteTeam(teamId) {
   try {
     const res = await api.call('delete_team', teamId)
     if (!res || !res.ok) throw new Error(res?.error || t('team.deleteFailed'))
+    if (pendingOutgoing.value.length) {
+      pendingOutgoing.value = pendingOutgoing.value.filter(p => p.teamId !== teamId)
+    }
     if (activeTeamId.value === teamId) backToTeams()
     else await loadTeams()
   } catch (e) {
@@ -1979,30 +2631,70 @@ async function sendSteer() {
   const attachments = [...pendingAttachments.value]
   if ((!msg && !attachments.length) || !teamId || sendingSteer.value) return
   const sameChat = () => activeTeamId.value === teamId && activeMemberId.value === memberId
+  const explicitAll = hasExplicitAllMention(msg)
+  const mentioned = mentionRecipientIds(msg)
+  const privateMode = Boolean(memberId)
+  const webOverride = privateMode ? privateWebOverride.value : groupWebOverride.value
+  const recipients = privateMode
+    ? [memberId]
+    : explicitAll
+      ? []
+      : mentioned.length
+        ? mentioned
+        : targetId === 'all'
+          ? []
+          : [targetId]
+  const optimisticContent = msg || '请处理本条消息附带的文件。'
+  const optimisticTargets = recipients.length
+    ? recipients
+    : members.value.map(m => String(m?.agent_id || '')).filter(Boolean)
+  const optimisticTargetRoles = optimisticTargets.map(
+    id => members.value.find(m => m.agent_id === id)?.role || 'member',
+  )
+  const tempId = `local-pending-${Date.now()}-${++pendingOutgoingSeq}`
+  const pendingEntry = reactive({
+    id: tempId,
+    serverId: '',
+    serverAcceptedAt: 0,
+    teamId,
+    message: {
+      id: tempId,
+      type: 'message',
+      role: 'user',
+      sender: 'leader',
+      visibility: privateMode ? 'private' : 'group',
+      participant_agent_ids: privateMode ? [memberId] : [],
+      target_agent_ids: optimisticTargets,
+      target_roles: optimisticTargetRoles,
+      broadcast: !privateMode && recipients.length === 0,
+      content: optimisticContent,
+      attachments: attachments.map(item => ({
+        name: String(item?.name || ''),
+        type: String(item?.type || 'file'),
+        mime: String(item?.mime || ''),
+        size: Number(item?.size || 0),
+      })),
+      timestamp: Date.now() / 1000,
+      _pending: true,
+    },
+  })
   let accepted = false
+  let acceptedWithoutMessageId = false
   sendingSteer.value = true
-  // Consume this submission now; a later response must not clear a new draft.
+  // Consume this submission now and show the user bubble immediately so it never
+  // disappears while send_team_message or get_team_chat are still in flight.
   draftByConv[convKey] = ''
   attachmentsByConv[convKey] = []
   mentionOpen.value = false
   mentionQuery.value = ''
-  await nextTick()
-  resizeComposer()
+  pendingOutgoing.value = [...pendingOutgoing.value, pendingEntry]
+  chatFollowScroll.value = true
+  pinTeamChatToBottom()
+  nextTick(() => {
+    if (sameChat()) resizeComposer()
+  })
   try {
-    const explicitAll = hasExplicitAllMention(msg)
-    const mentioned = mentionRecipientIds(msg)
-    const privateMode = Boolean(memberId)
-    const recipients = privateMode
-      ? [memberId]
-      : explicitAll
-        ? []
-        : mentioned.length
-          ? mentioned
-          : targetId === 'all'
-            ? []
-            : [targetId]
     const options = {}
-    const webOverride = privateMode ? privateWebOverride.value : groupWebOverride.value
     if (webOverride !== null) options.allow_web_search = webOverride
     const res = await api.call(
       'send_team_message',
@@ -2015,6 +2707,17 @@ async function sendSteer() {
     )
     // A persisted room receipt is accepted even if no member could receive it.
     accepted = Boolean(res?.ok || res?.message?.id)
+    acceptedWithoutMessageId = Boolean(res?.ok && !res?.message?.id)
+    if (res?.message?.id) {
+      const serverId = String(res.message.id)
+      if (teamChat.value.some(item => String(item?.id || '') === serverId)) {
+        pendingOutgoing.value = pendingOutgoing.value.filter(p => p.id !== tempId)
+      } else {
+        pendingEntry.serverId = serverId
+        pendingEntry.serverAcceptedAt = Date.now()
+        pendingEntry.message = { ...res.message, _pending: false }
+      }
+    }
     if (!res?.ok) {
       const detail = formatPartialErrors(res?.errors)
       throw new Error(res?.error || detail || t('team.steerFailed'))
@@ -2026,13 +2729,26 @@ async function sendSteer() {
         'error',
       )
     }
-    if (privateMode) privateWebOverride.value = null
-    else groupWebOverride.value = null
+    if (sameChat()) {
+      if (privateMode) privateWebOverride.value = null
+      else groupWebOverride.value = null
+    }
   } catch (e) {
-    if (!accepted && !draftByConv[convKey] && !(attachmentsByConv[convKey] || []).length) {
+    if (!accepted) {
+      pendingOutgoing.value = pendingOutgoing.value.filter(p => p.id !== tempId)
+    }
+    if (
+      !accepted
+      && sameChat()
+      && chatTargetId.value === targetId
+      && !draftByConv[convKey]
+      && !(attachmentsByConv[convKey] || []).length
+    ) {
       draftByConv[convKey] = draft
       attachmentsByConv[convKey] = attachments
-      if (sameChat()) nextTick(resizeComposer)
+      nextTick(() => {
+        if (sameChat()) resizeComposer()
+      })
     }
     const message = String(e?.message || e)
     showToast(
@@ -2043,12 +2759,19 @@ async function sendSteer() {
     )
   } finally {
     sendingSteer.value = false
-    if (accepted && sameChat()) {
-      await Promise.all([
-        loadTeamDetail(teamId, { quiet: true }),
-        loadTeamChat(teamId, { quiet: true, scrollBottom: true }),
-      ])
-      if (memberId && sameChat()) await loadMember(memberId, { quiet: true })
+    if (accepted) {
+      if (sameChat()) {
+        await Promise.all([
+          loadTeamDetail(teamId, { quiet: true }),
+          loadTeamChat(teamId, { quiet: true, scrollBottom: true }),
+        ])
+        if (acceptedWithoutMessageId) {
+          pendingOutgoing.value = pendingOutgoing.value.filter(p => p.id !== tempId)
+        }
+        if (memberId && sameChat()) await loadMember(memberId, { quiet: true })
+      } else if (acceptedWithoutMessageId) {
+        pendingOutgoing.value = pendingOutgoing.value.filter(p => p.id !== tempId)
+      }
     }
   }
 }
@@ -2086,7 +2809,7 @@ function canAllowSession(tool) {
 }
 
 async function submitConfirmation(teamId, agentId, confirmation) {
-  if (!teamId || !agentId) return
+  if (!teamId || !agentId) return false
   decisionBusyByMember[agentId] = true
   if (agentId === activeMemberId.value) decisionBusy.value = true
   try {
@@ -2094,8 +2817,10 @@ async function submitConfirmation(teamId, agentId, confirmation) {
     if (!res || !res.ok) throw new Error(res?.error || t('assistant.agentConfirmationFailed'))
     await loadTeamDetail(teamId, { quiet: true })
     if (activeMemberId.value === agentId) await loadMember(agentId, { quiet: true })
+    return true
   } catch (e) {
     showToast(t('toast.error', { msg: e.message || e }), 'error')
+    return false
   } finally {
     delete decisionBusyByMember[agentId]
     if (agentId === activeMemberId.value) decisionBusy.value = false
@@ -2198,6 +2923,119 @@ async function decideMemberQuick(member, verdict) {
   await submitConfirmation(activeTeamId.value, agentId, confirmation)
 }
 
+function toggleConfirmMemberExpand(agentId) {
+  const id = String(agentId || '')
+  if (!id) return
+  const next = new Set(expandedConfirmMembers.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  expandedConfirmMembers.value = next
+}
+
+function bannerBatchKey(member) {
+  const tools = member?.pending_confirmation?.pending_tools || []
+  const first = tools[0]
+  if (!first) return ''
+  return `${member.agent_id}:${first.pending_id || ''}:${first.version || 0}`
+}
+
+function bannerStagedVerdict(member, tool) {
+  const key = bannerBatchKey(member)
+  if (!key) return ''
+  return stagedBannerDecisions[key]?.[String(tool?.id || '')] || ''
+}
+
+function bannerDecidedCount(member) {
+  const tools = member?.pending_confirmation?.pending_tools || []
+  const map = stagedBannerDecisions[bannerBatchKey(member)] || {}
+  return tools.filter(tl => Boolean(map[String(tl?.id || '')])).length
+}
+
+function bannerAllDecided(member) {
+  const tools = member?.pending_confirmation?.pending_tools || []
+  return tools.length > 0 && bannerDecidedCount(member) === tools.length
+}
+
+async function onBannerToolVerdict(member, tool, verdict) {
+  const agentId = String(member?.agent_id || '')
+  const tools = member?.pending_confirmation?.pending_tools || []
+  if (!agentId || !tools.length || decisionBusyByMember[agentId]) return
+  const callId = String(tool?.id || '')
+  if (tools.length === 1) {
+    const binding = getPendingBinding(tools)
+    if (!binding) return
+    await submitConfirmation(activeTeamId.value, agentId, {
+      type: 'confirmation_decision',
+      call_id: callId,
+      verdict,
+      ...binding,
+    })
+    return
+  }
+  const key = bannerBatchKey(member)
+  if (!key) return
+  if (!stagedBannerDecisions[key]) stagedBannerDecisions[key] = {}
+  stagedBannerDecisions[key][callId] = verdict
+}
+
+async function submitBannerStagedDecisions(member) {
+  const agentId = String(member?.agent_id || '')
+  const tools = member?.pending_confirmation?.pending_tools || []
+  if (!agentId || !tools.length || !bannerAllDecided(member) || decisionBusyByMember[agentId]) return
+  const binding = getPendingBinding(tools)
+  if (!binding) return
+  const key = bannerBatchKey(member)
+  const map = stagedBannerDecisions[key] || {}
+  const decisions = Object.fromEntries(
+    tools.map(tl => [String(tl?.id || ''), map[String(tl?.id || '')] || 'deny']),
+  )
+  const ok = await submitConfirmation(activeTeamId.value, agentId, {
+    type: 'batch_confirmation_decision',
+    decisions,
+    ...binding,
+  })
+  if (ok) delete stagedBannerDecisions[key]
+}
+
+function teamLiveFlags(payload) {
+  const eventKind = String(payload?.event_kind || '').trim().toLowerCase()
+  const reason = String(payload?.reason || '').trim().toLowerCase()
+  const kind = eventKind || reason
+  return {
+    refreshChat: payload?._refresh_chat != null
+      ? Boolean(payload._refresh_chat)
+      : (kind !== 'streaming_delta' && kind !== 'member_status'),
+    refreshTasksLedger: payload?._refresh_tasks_ledger != null
+      ? Boolean(payload._refresh_tasks_ledger)
+      : (
+        payload?.dirty_tasks_ledger === true
+        || eventKind === 'updated'
+        || reason === 'tasks_updated'
+        || reason === 'handoff'
+        || reason === 'member_handoff'
+      ),
+  }
+}
+
+function mergeTeamLivePayloads(prev, next) {
+  const activeId = activeTeamId.value
+  const prevTeam = String(prev?.team_id || '')
+  const nextTeam = String(next?.team_id || '')
+  if (activeId && prevTeam === activeId && nextTeam && nextTeam !== activeId) return prev
+  if (activeId && nextTeam === activeId && prevTeam && prevTeam !== activeId) return next
+  if (activeId && !prevTeam && nextTeam && nextTeam !== activeId) return prev
+  if (activeId && prevTeam && prevTeam !== activeId && !nextTeam) return next
+  const prevFlags = teamLiveFlags(prev)
+  const nextFlags = teamLiveFlags(next)
+  return {
+    ...prev,
+    ...next,
+    ...(nextTeam || prevTeam ? { team_id: nextTeam || prevTeam } : {}),
+    _refresh_chat: prevFlags.refreshChat || nextFlags.refreshChat,
+    _refresh_tasks_ledger: prevFlags.refreshTasksLedger || nextFlags.refreshTasksLedger,
+  }
+}
+
 useLiveChannel('teams', (payload) => {
   if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
     dirtyWhileHidden = true
@@ -2207,13 +3045,20 @@ useLiveChannel('teams', (payload) => {
     loadTeams()
     return
   }
-  if (!payload?.team_id || payload.team_id === activeTeamId.value) {
-    loadTeamDetail(activeTeamId.value, { quiet: true })
-    loadTeamChat(activeTeamId.value, { quiet: true })
-    if (activeMemberId.value) loadMember(activeMemberId.value, { quiet: true })
+  if (payload?.team_id && payload.team_id !== activeTeamId.value) {
+    return
   }
-  loadTeams()
-}, { debounceMs: 250 })
+  const { refreshChat, refreshTasksLedger } = teamLiveFlags(payload)
+  loadTeamDetail(activeTeamId.value, { quiet: true })
+  if (activeMemberId.value) loadMember(activeMemberId.value, { quiet: true })
+  if (refreshChat) {
+    loadTeamChat(activeTeamId.value, { quiet: true })
+  }
+  if (showTasksLedger.value && refreshTasksLedger) {
+    loadTeamTasks(activeTeamId.value)
+    loadTeamLedger(activeTeamId.value)
+  }
+}, { debounceMs: 250, maxWaitMs: 300, mergePayloads: mergeTeamLivePayloads })
 
 function memberByRole(role) {
   const name = String(role || '').trim().toLowerCase()
@@ -2425,6 +3270,10 @@ function onVisibilityChange() {
     loadTeamDetail(activeTeamId.value, { quiet: true })
     loadTeamChat(activeTeamId.value, { quiet: true })
     if (activeMemberId.value) loadMember(activeMemberId.value, { quiet: true })
+    if (showTasksLedger.value) {
+      loadTeamTasks(activeTeamId.value)
+      loadTeamLedger(activeTeamId.value)
+    }
   }
 }
 
@@ -2477,7 +3326,7 @@ onMounted(() => {
         loadMember(activeMemberId.value, { quiet: true })
       }
     }
-  }, 2200)
+  }, 5000)
 })
 onUnmounted(() => {
   if (pollTimer) clearInterval(pollTimer)
@@ -2524,7 +3373,7 @@ onUnmounted(() => {
         </div>
         <div class="status-cell">
           <span class="status-cell-label">{{ t('team.statRunningMembers') }}</span>
-          <strong class="status-cell-value" :class="{ 'tone-ok': overviewStats.runningMembers > 0 }">
+          <strong class="status-cell-value" :class="{ 'tone-accent': overviewStats.runningMembers > 0 }">
             <span v-if="overviewStats.runningMembers > 0" class="inline-live-dot" aria-hidden="true"></span>
             {{ overviewStats.runningMembers }}
           </strong>
@@ -2637,10 +3486,14 @@ onUnmounted(() => {
                   <strong class="roster-role" :title="mp.role">{{ mp.role }}</strong>
                   <span
                     class="roster-activity"
-                    :title="mp.status_message || mp.summary || mp.objective || memberStatusLabel(mp)"
-                  >{{ mp.status_message || mp.summary || mp.objective || memberStatusLabel(mp) }}</span>
+                    :title="stripMarkdownPreview(mp.status_message || mp.summary || mp.objective || memberStatusLabel(mp))"
+                  >{{ stripMarkdownPreview(mp.status_message || mp.summary || mp.objective || memberStatusLabel(mp)) }}</span>
                   <span v-if="mp.tool_calls" class="roster-tools mono">{{ t('team.toolCallCount', { n: mp.tool_calls }, `${mp.tool_calls} tools`) }}</span>
-                  <span class="roster-state" :class="memberStatusKind(mp)">{{ memberStatusLabel(mp) }}</span>
+                  <span
+                    v-if="['running', 'closing', 'attention', 'failed', 'paused', 'standby'].includes(memberStatusKind(mp))"
+                    class="roster-state"
+                    :class="memberStatusKind(mp)"
+                  >{{ memberStatusLabel(mp) }}</span>
                   <div v-if="['running', 'closing'].includes(memberStatusKind(mp))" class="roster-progress-bar" aria-hidden="true">
                     <i></i>
                   </div>
@@ -2659,7 +3512,7 @@ onUnmounted(() => {
 
             <!-- Footer -->
             <div class="team-card-foot">
-              <span class="mono team-id-tag">#{{ team.team_id.slice(0, 8) }}</span>
+              <span class="mono team-id-tag">#{{ team.team_id?.slice?.(0, 8) || '—' }}</span>
               <span class="team-enter-link">{{ t('team.enterWorkspace') }} →</span>
             </div>
           </article>
@@ -2718,6 +3571,9 @@ onUnmounted(() => {
           <button type="button" class="ghost sm" @click="openEditTeamModal">
             {{ t('team.editTeam', null, 'Edit team') }}
           </button>
+          <button type="button" class="ghost sm" @click="openTasksLedger('tasks')">
+            {{ t('team.tasksAndLedger') }}
+          </button>
           <button type="button" class="ghost sm" @click="openTeamSandboxes">
             {{ t('team.teamSandbox') }}
           </button>
@@ -2739,6 +3595,19 @@ onUnmounted(() => {
               type="search"
               :placeholder="t('team.searchMembersPlaceholder')"
             />
+            <button
+              v-if="membersNeedingConfirmation.length"
+              type="button"
+              class="rail-attention-pill"
+              :class="{ active: memberAttentionOnly }"
+              :aria-pressed="memberAttentionOnly"
+              :title="t('team.filterNeedsAttention')"
+              @click="memberAttentionOnly = !memberAttentionOnly"
+            >
+              <span class="rail-attention-dot" aria-hidden="true"></span>
+              <span>{{ t('team.filterNeedsAttention') }}</span>
+              <span class="mono">{{ membersNeedingConfirmation.length }}</span>
+            </button>
           </div>
 
           <button
@@ -2811,6 +3680,12 @@ onUnmounted(() => {
               <div class="member-copy">
                 <div class="member-top-line">
                   <strong :title="m.role">{{ m.role }}</strong>
+                  <span
+                    v-if="m.peer_resume_blocked"
+                    class="peer-blocked-dot"
+                    :title="t('team.peerResumeBlocked')"
+                    :aria-label="t('team.peerResumeBlocked')"
+                  ></span>
                   <span v-if="m.backend === 'acp'" class="member-backend-tag mono" :title="m.runtime_id || 'ACP'">ACP</span>
                   <span
                     v-if="['running', 'closing', 'attention', 'failed', 'paused', 'standby'].includes(memberStatusKind(m))"
@@ -2832,6 +3707,7 @@ onUnmounted(() => {
         <!-- Right: true merged group chat (member click only filters it) -->
         <section class="team-chat-pane">
           <template v-if="members.length">
+            <div class="team-chat-main">
             <header class="team-chat-head">
               <div v-if="!activeMemberId" class="team-chat-identity">
                 <div class="team-group-mark large">
@@ -2862,7 +3738,7 @@ onUnmounted(() => {
               </div>
 
               <div v-else-if="activeFilterMember" class="team-chat-identity">
-                <div class="member-avatar" :class="`is-${memberStatusKind(activeFilterMember)}`">
+                <div class="member-avatar" :class="[`is-${memberStatusKind(activeFilterMember)}`, avatarToneClass(activeFilterMember.role)]">
                   <span>{{ monogram(activeFilterMember.role) }}</span>
                   <i class="member-avatar-dot" :class="memberStatusKind(activeFilterMember)" aria-hidden="true"></i>
                 </div>
@@ -2872,7 +3748,16 @@ onUnmounted(() => {
                     <span class="pill" :class="memberPillClass(activeFilterMember)">
                       {{ memberStatusLabel(activeFilterMember) }}
                     </span>
-                    <span v-if="activeFilterMember.backend === 'acp'" class="pill mono" :title="activeFilterMember.runtime_id || 'ACP'">
+                    <span
+                      v-if="activeFilterMember.peer_resume_blocked"
+                      class="peer-blocked-badge"
+                      :title="t('team.peerResumeBlocked')"
+                      :aria-label="t('team.peerResumeBlocked')"
+                    >
+                      <span class="peer-blocked-dot" aria-hidden="true"></span>
+                      {{ t('team.peerResumeBlocked') }}
+                    </span>
+                    <span v-if="activeFilterMember.backend === 'acp'" class="pill mono team-runtime-pill" :title="activeFilterMember.runtime_id || 'ACP'">
                       ACP{{ activeFilterMember.runtime_id ? ` · ${activeFilterMember.runtime_id}` : '' }}
                     </span>
                     <span class="pill mono">{{ activeFilterMember.permission || 'readonly' }}</span>
@@ -2887,7 +3772,7 @@ onUnmounted(() => {
                   :class="{ active: chatSearchOpen || chatSearchQuery }"
                   :aria-pressed="chatSearchOpen"
                   :title="t('team.searchChat', null, 'Search messages')"
-                  @click="chatSearchOpen = !chatSearchOpen"
+                  @click="toggleChatSearch"
                 >{{ t('team.searchChatShort', null, 'Find') }}</button>
                 <div class="export-menu-wrap" @pointerdown.stop>
                   <button
@@ -2907,6 +3792,7 @@ onUnmounted(() => {
                   <button
                     type="button"
                     class="ghost sm"
+                    :class="{ 'is-inspector-open': showInspector }"
                     :aria-pressed="showInspector"
                     @click="toggleInspector"
                   >{{ t('team.inspector', null, 'Inspector') }}</button>
@@ -2965,7 +3851,7 @@ onUnmounted(() => {
               <button v-if="chatSearchQuery" type="button" class="ghost sm" @click="chatSearchQuery = ''">
                 {{ t('team.clearSelected') }}
               </button>
-              <button type="button" class="ghost sm" :aria-label="t('common.close')" @click="chatSearchOpen = false">×</button>
+              <button type="button" class="ghost sm" :aria-label="t('common.close')" @click="chatSearchOpen = false; chatSearchQuery = ''">×</button>
             </div>
 
             <!-- Merged chronological stream across every member -->
@@ -2981,14 +3867,20 @@ onUnmounted(() => {
                     <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-5 4v-4.5A2.5 2.5 0 0 1 4 13.5z"/>
                   </svg>
                 </span>
-                <strong>{{ activeMemberId ? t('team.noPrivateMessages') : t('team.noGroupMessages') }}</strong>
-                <p>{{ activeMemberId
-                  ? t('team.noPrivateMessagesHint', { role: activeFilterMember?.role || 'member' })
-                  : t('team.noGroupMessagesHint') }}</p>
+                <template v-if="chatSearchQuery.trim()">
+                  <strong>{{ t('common.noMatch') }}</strong>
+                  <p>{{ t('common.noMatchHint') }}</p>
+                </template>
+                <template v-else>
+                  <strong>{{ activeMemberId ? t('team.noPrivateMessages') : t('team.noGroupMessages') }}</strong>
+                  <p>{{ activeMemberId
+                    ? t('team.noPrivateMessagesHint', { role: activeFilterMember?.role || 'member' })
+                    : t('team.noGroupMessagesHint') }}</p>
+                </template>
               </div>
 
-              <template v-for="item in visibleTeamChat" :key="item.id">
-                <div v-if="item.type !== 'activity'" class="team-chat-time">
+              <template v-for="(item, idx) in visibleTeamChat" :key="item.id">
+                <div v-if="shouldShowChatTime(item, idx)" class="team-chat-time">
                   <time :title="formatFullTime(item.timestamp)">{{ formatTime(item.timestamp) }}</time>
                 </div>
                 <div v-if="item.type === 'activity'" class="group-activity-row">
@@ -3004,11 +3896,35 @@ onUnmounted(() => {
                   <time :title="formatFullTime(item.timestamp)">{{ formatTime(item.timestamp) }}</time>
                 </div>
 
-                <div v-else class="msg" :class="[item.role, { 'is-summary': item.type === 'summary' }]">
+                <div v-else-if="item.type === 'event'" class="team-event-row" :class="{ 'is-loop-capped': item.event === 'team_loop_capped' }">
+                  <span class="team-event-text">{{ item.content }}</span>
+                  <button
+                    v-if="item.event === 'team_loop_capped'"
+                    type="button"
+                    class="ghost sm team-resume-routing-btn"
+                    :disabled="resumingRouting"
+                    @click="resumeTeamRouting"
+                  >{{ t('team.resumeRouting') }}</button>
+                  <time v-if="Number(item.timestamp) && formatTime(item.timestamp) !== '—'" :title="formatFullTime(item.timestamp)">
+                    {{ formatTime(item.timestamp) }}
+                  </time>
+                </div>
+
+                <div v-else-if="item.type === 'pass'" class="team-pass-row">
+                  <span class="team-pass-role">@{{ item.role_name || item.sender_role || 'member' }}</span>
+                  <span class="team-pass-label">{{ t('team.passedLabel') }}</span>
+                  <span v-if="String(item.reason || item.content || '').trim()" class="team-pass-reason">· {{ item.reason || item.content }}</span>
+                  <time v-if="Number(item.timestamp) && formatTime(item.timestamp) !== '—'" :title="formatFullTime(item.timestamp)">
+                    {{ formatTime(item.timestamp) }}
+                  </time>
+                </div>
+
+                <div v-else class="msg" :class="[item.role, { 'is-summary': item.type === 'summary', 'is-pending': item._pending }]">
                   <button
                     v-if="item.role !== 'user'"
                     type="button"
                     class="msg-avatar actionable"
+                    :class="avatarToneClass(item.role_name)"
                     :title="t('team.avatarMenuHint')"
                     :aria-label="`${item.role_name || 'member'} — ${t('team.avatarMenuHint')}`"
                     aria-haspopup="menu"
@@ -3024,10 +3940,8 @@ onUnmounted(() => {
                   <div class="msg-content">
                     <div class="msg-label">
                       <span>{{ item.role === 'user' ? t('team.roleLead') : item.role_name }}</span>
-                      <span v-if="item.role === 'user' && (item.target_roles || []).length" class="msg-target">
-                        → {{ (item.target_roles || []).length === members.length
-                          ? t('team.targetEveryone')
-                          : (item.target_roles || []).map(role => `@${role}`).join(', ') }}
+                      <span v-if="messageTargetsText(item)" class="msg-target">
+                        → {{ messageTargetsText(item) }}
                       </span>
                       <span
                         v-if="item.truncated || item.content_truncated"
@@ -3043,23 +3957,7 @@ onUnmounted(() => {
                         @click="copyMessage(item)"
                       >{{ t('team.copy', null, 'Copy') }}</button>
                     </div>
-                    <div v-if="String(item.content || '').trim()" class="msg-text">
-                      <MarkdownText :text="String(item.content || '')" />
-                    </div>
-                    <div v-if="(item.attachments || []).length" class="msg-attachment-list">
-                      <span v-for="(att, ai) in item.attachments" :key="`${item.id}-att-${ai}`" class="msg-attachment-row">
-                        <span>📎</span>
-                        <strong>{{ att.name || 'attachment' }}</strong>
-                        <small>{{ formatBytes(att.size || 0) }}</small>
-                      </span>
-                    </div>
-                    <div v-if="item.blockGroups && (item.blockGroups.primary.length || item.blockGroups.toolResults.length)" class="msg-blocks">
-                      <AssistantCard
-                        v-for="(block, bi) in item.blockGroups.primary"
-                        :key="block.id || `p-${bi}`"
-                        :block="block"
-                        :actions-disabled="true"
-                      />
+                    <div v-if="item.blockGroups && item.blockGroups.toolResults.length" class="msg-blocks">
                       <details
                         v-if="item.blockGroups.foldTools"
                         class="tool-calls tool-calls-panel"
@@ -3072,6 +3970,7 @@ onUnmounted(() => {
                             v-for="(block, bi) in item.blockGroups.toolResults"
                             :key="block.id || `t-${bi}`"
                             :block="block"
+                            :session-id="messageSessionId(item)"
                             :actions-disabled="true"
                           />
                         </div>
@@ -3081,13 +3980,33 @@ onUnmounted(() => {
                           v-for="(block, bi) in item.blockGroups.toolResults"
                           :key="block.id || `t-${bi}`"
                           :block="block"
+                          :session-id="messageSessionId(item)"
                           :actions-disabled="true"
                         />
                       </template>
                     </div>
+                    <div v-if="String(item.content || '').trim()" class="msg-text">
+                      <MarkdownText :text="String(item.content || '')" :session-id="messageSessionId(item)" />
+                    </div>
+                    <div v-if="(item.attachments || []).length" class="msg-attachment-list">
+                      <span v-for="(att, ai) in item.attachments" :key="`${item.id}-att-${ai}`" class="msg-attachment-row">
+                        <span>📎</span>
+                        <strong>{{ att.name || 'attachment' }}</strong>
+                        <small>{{ formatBytes(att.size || 0) }}</small>
+                      </span>
+                    </div>
+                    <div v-if="item.blockGroups && item.blockGroups.primary.length" class="msg-blocks">
+                      <AssistantCard
+                        v-for="(block, bi) in item.blockGroups.primary"
+                        :key="block.id || `p-${bi}`"
+                        :block="block"
+                        :session-id="messageSessionId(item)"
+                        :actions-disabled="true"
+                      />
+                    </div>
                     <div v-if="(item.tool_names || []).length && !(item.blockGroups && item.blockGroups.toolResults.length)" class="msg-tool-line">
                       <span>{{ t('team.usedTools') }}</span>
-                      <code>{{ item.tool_names.join(', ') }}</code>
+                      <code :title="item.tool_names.join(', ')">{{ item.tool_names.join(', ') }}</code>
                     </div>
                   </div>
                 </div>
@@ -3099,16 +4018,18 @@ onUnmounted(() => {
                 class="msg assistant is-streaming-preview"
                 aria-live="polite"
               >
-                <div class="msg-avatar">{{ monogram(stream.role) }}</div>
+                <div class="msg-avatar" :class="avatarToneClass(stream.role)">{{ monogram(stream.role) }}</div>
                 <div class="msg-content">
                   <div class="msg-label">
-                    <span>@{{ stream.role }}</span>
+                    <span>{{ stream.role }}</span>
                     <span class="team-stream-live-badge">
                       <span class="team-stream-live-dot" aria-hidden="true"></span>
                       <span>{{ stream.status || t('team.streamingLive', null, 'Streaming') }}</span>
                     </span>
                   </div>
-                  <div class="msg-text team-stream-text">{{ stream.body }}</div>
+                  <div class="msg-text team-stream-text">
+                    <MarkdownText :text="stream.body" :session-id="memberSessionId(stream.agent_id)" />
+                  </div>
                 </div>
               </div>
 
@@ -3152,31 +4073,97 @@ onUnmounted(() => {
                   <div
                     v-for="wm in membersNeedingConfirmation"
                     :key="wm.agent_id"
-                    class="team-pending-banner-row"
+                    class="team-pending-banner-card"
                   >
-                    <span class="group-activity-avatar">{{ monogram(wm.role) }}</span>
-                    <div class="team-pending-banner-copy">
-                      <strong>@{{ wm.role }}</strong>
-                      <code :title="(wm.pending_confirmation?.pending_tools || []).map(x => x.name).join(', ')">
-                        {{ (wm.pending_confirmation?.pending_tools || []).map(x => x.name).join(', ') }}
-                      </code>
+                    <div class="team-pending-banner-row">
+                      <span class="group-activity-avatar">{{ monogram(wm.role) }}</span>
+                      <div class="team-pending-banner-copy">
+                        <strong class="team-pending-banner-role" :title="wm.role">{{ wm.role }}</strong>
+                        <span
+                          class="tool-pick-risk"
+                          :class="riskClass(highestRiskForTools(wm.pending_confirmation?.pending_tools))"
+                        >{{ riskLabel(highestRiskForTools(wm.pending_confirmation?.pending_tools)) }}</span>
+                        <span class="team-pending-banner-count mono">×{{ (wm.pending_confirmation?.pending_tools || []).length }}</span>
+                        <code :title="(wm.pending_confirmation?.pending_tools || []).map(x => x.name).join(', ')">
+                          {{ (wm.pending_confirmation?.pending_tools || []).map(x => x.name).join(', ') }}
+                        </code>
+                      </div>
+                      <div class="row-actions">
+                        <button
+                          type="button"
+                          class="ghost sm"
+                          :aria-expanded="expandedConfirmMembers.has(wm.agent_id)"
+                          @click="toggleConfirmMemberExpand(wm.agent_id)"
+                        >{{ expandedConfirmMembers.has(wm.agent_id) ? t('team.collapseTools') : t('team.expandTools') }}</button>
+                        <button type="button" class="ghost sm" @click="openMember(wm.agent_id)">
+                          {{ t('team.jumpToMember', null, 'Jump') }}
+                        </button>
+                        <button
+                          type="button"
+                          class="ghost danger sm"
+                          :disabled="Boolean(decisionBusyByMember[wm.agent_id])"
+                          @click="decideMemberQuick(wm, 'deny')"
+                        >{{ t('team.deny') }}</button>
+                        <button
+                          type="button"
+                          class="primary sm"
+                          :disabled="Boolean(decisionBusyByMember[wm.agent_id])"
+                          @click="decideMemberQuick(wm, 'allow')"
+                        >{{ t('team.allow') }}</button>
+                      </div>
                     </div>
-                    <div class="row-actions">
-                      <button type="button" class="ghost sm" @click="openMember(wm.agent_id)">
-                        {{ t('team.jumpToMember', null, 'Jump') }}
-                      </button>
-                      <button
-                        type="button"
-                        class="ghost danger sm"
-                        :disabled="Boolean(decisionBusyByMember[wm.agent_id])"
-                        @click="decideMemberQuick(wm, 'deny')"
-                      >{{ t('team.deny') }}</button>
-                      <button
-                        type="button"
-                        class="primary sm"
-                        :disabled="Boolean(decisionBusyByMember[wm.agent_id])"
-                        @click="decideMemberQuick(wm, 'allow')"
-                      >{{ t('team.allow') }}</button>
+                    <div v-if="expandedConfirmMembers.has(wm.agent_id)" class="team-pending-banner-tools">
+                      <div
+                        v-for="(tl, ti) in wm.pending_confirmation?.pending_tools || []"
+                        :key="tl.id || `${wm.agent_id}-${tl.name}-${ti}`"
+                        class="team-pending-tool-item"
+                      >
+                        <div class="team-pending-tool-top">
+                          <code class="team-pending-tool-name">{{ tl.name }}</code>
+                          <span class="tool-pick-risk" :class="riskClass(toolRiskFor(tl))">{{ riskLabel(toolRiskFor(tl)) }}</span>
+                          <span class="tool-picker-spacer"></span>
+                          <div class="team-pending-tool-btns">
+                            <button
+                              type="button"
+                              class="ghost danger sm"
+                              :class="{ 'is-selected': (wm.pending_confirmation?.pending_tools || []).length > 1 && bannerStagedVerdict(wm, tl) === 'deny' }"
+                              :aria-pressed="(wm.pending_confirmation?.pending_tools || []).length > 1 ? bannerStagedVerdict(wm, tl) === 'deny' : undefined"
+                              :disabled="Boolean(decisionBusyByMember[wm.agent_id])"
+                              @click="onBannerToolVerdict(wm, tl, 'deny')"
+                            >{{ t('team.deny') }}</button>
+                            <button
+                              v-if="canAllowSession(tl)"
+                              type="button"
+                              class="ghost sm"
+                              :class="{ 'is-selected': (wm.pending_confirmation?.pending_tools || []).length > 1 && bannerStagedVerdict(wm, tl) === 'allow_session' }"
+                              :aria-pressed="(wm.pending_confirmation?.pending_tools || []).length > 1 ? bannerStagedVerdict(wm, tl) === 'allow_session' : undefined"
+                              :disabled="Boolean(decisionBusyByMember[wm.agent_id])"
+                              :title="t('team.allowSessionHint', null, 'Auto-allow this tool for this member only')"
+                              @click="onBannerToolVerdict(wm, tl, 'allow_session')"
+                            >{{ t('team.allowSession', null, 'Allow session') }}</button>
+                            <button
+                              type="button"
+                              class="primary sm"
+                              :class="{ 'is-selected': (wm.pending_confirmation?.pending_tools || []).length > 1 && bannerStagedVerdict(wm, tl) === 'allow' }"
+                              :aria-pressed="(wm.pending_confirmation?.pending_tools || []).length > 1 ? bannerStagedVerdict(wm, tl) === 'allow' : undefined"
+                              :disabled="Boolean(decisionBusyByMember[wm.agent_id])"
+                              @click="onBannerToolVerdict(wm, tl, 'allow')"
+                            >{{ t('team.allowOnce') }}</button>
+                          </div>
+                        </div>
+                        <details class="team-pending-args-details">
+                          <summary class="mono team-pending-args-summary">{{ formatCompactArgs(tl.arguments) }}</summary>
+                          <pre class="mono team-pending-args-json">{{ formatPrettyJson(tl.arguments) }}</pre>
+                        </details>
+                      </div>
+                      <div v-if="(wm.pending_confirmation?.pending_tools || []).length > 1" class="team-pending-banner-submit">
+                        <button
+                          type="button"
+                          class="primary sm"
+                          :disabled="Boolean(decisionBusyByMember[wm.agent_id]) || !bannerAllDecided(wm)"
+                          @click="submitBannerStagedDecisions(wm)"
+                        >{{ t('team.submitDecisions', { done: bannerDecidedCount(wm), total: (wm.pending_confirmation?.pending_tools || []).length }) }}</button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -3188,7 +4175,7 @@ onUnmounted(() => {
                 class="team-pending-bar team-pending-multi"
                 role="region"
                 aria-live="polite"
-                :aria-label="t('team.pendingBannerTitle', { n: pendingTools.length }, `${pendingTools.length} tool(s) pending confirmation`)"
+                :aria-label="t('team.pendingToolsCount', { n: pendingTools.length }, `${pendingTools.length} tool request(s)`)"
               >
                 <div class="team-pending-banner-head">
                   <span class="pill warn">{{ t('team.statusAttention') }}</span>
@@ -3215,7 +4202,7 @@ onUnmounted(() => {
                   </div>
                 </div>
                 <div class="team-pending-tool-list">
-                  <div v-for="tl in pendingTools" :key="tl.id || tl.name" class="team-pending-tool-item">
+                  <div v-for="(tl, ti) in pendingTools" :key="tl.id || `${tl.name}-${ti}`" class="team-pending-tool-item">
                     <div class="team-pending-tool-top">
                       <code class="team-pending-tool-name">{{ tl.name }}</code>
                       <span class="tool-pick-risk" :class="riskClass(toolRiskFor(tl))">{{ riskLabel(toolRiskFor(tl)) }}</span>
@@ -3236,7 +4223,7 @@ onUnmounted(() => {
                           :class="{ 'is-selected': pendingTools.length > 1 && stagedVerdict(tl) === 'allow_session' }"
                           :aria-pressed="pendingTools.length > 1 ? stagedVerdict(tl) === 'allow_session' : undefined"
                           :disabled="decisionBusy"
-                          :title="t('team.allowSessionHint', null, 'Allow this tool for the rest of the team session (high-risk tools remain single-call).')"
+                          :title="t('team.allowSessionHint', null, 'Auto-allow this tool for this member only')"
                           @click="onToolVerdict(tl, 'allow_session')"
                         >{{ t('team.allowSession', null, 'Allow session') }}</button>
                         <button
@@ -3260,7 +4247,7 @@ onUnmounted(() => {
               <!-- Group composer with explicit recipients -->
               <footer class="team-composer">
               <div class="team-input-wrap">
-                <div v-if="mentionOpen" class="mention-menu" role="listbox" :aria-label="t('team.mentionMembers')">
+                <div v-if="mentionOpen" ref="mentionMenuEl" class="mention-menu" role="listbox" :aria-label="t('team.mentionMembers')">
                   <div class="mention-menu-head">
                     <strong>{{ t('team.mentionMembers') }}</strong>
                     <span>{{ t('team.fuzzyMatchHint') }}</span>
@@ -3268,6 +4255,7 @@ onUnmounted(() => {
                   <button
                     v-for="(candidate, index) in mentionCandidates"
                     :key="candidate.agent_id"
+                    :data-mention-index="index"
                     type="button"
                     role="option"
                     :aria-selected="index === mentionIndex"
@@ -3310,6 +4298,7 @@ onUnmounted(() => {
                     : t('team.groupComposerPlaceholder')"
                   @input="updateMentionState"
                   @click="updateMentionState"
+                  @keyup="onComposerKeyup"
                   @keydown="onComposerKeydown"
                   @paste="onComposerPaste"
                 ></textarea>
@@ -3374,8 +4363,15 @@ onUnmounted(() => {
               </div>
               </footer>
             </div>
+            </div>
 
             <!-- Member Inspector & Worktree Diff Drawer -->
+            <div
+              v-if="showInspector && activeMemberId && inspectedMember"
+              class="team-inspector-scrim"
+              aria-hidden="true"
+              @click="showInspector = false"
+            />
             <aside
               v-if="showInspector && activeMemberId && inspectedMember"
               class="team-inspector-drawer"
@@ -3383,7 +4379,7 @@ onUnmounted(() => {
             >
               <header class="inspector-head">
                 <div>
-                  <strong :title="inspectedMember.role">@{{ inspectedMember.role }}</strong>
+                  <strong :title="inspectedMember.role">{{ inspectedMember.role }}</strong>
                   <small>{{ t('team.inspector', null, 'Inspector') }}</small>
                 </div>
                 <button type="button" class="ghost sm" :aria-label="t('common.close')" @click="showInspector = false">×</button>
@@ -3406,7 +4402,7 @@ onUnmounted(() => {
                     <dd class="mono">{{ inspectedMember.permission || 'readonly' }}</dd>
                     <template v-if="inspectedMember.stopped_reason">
                       <dt>{{ t('team.inspectorStoppedReason', null, 'Stopped reason') }}</dt>
-                      <dd>{{ inspectedMember.stopped_reason }}</dd>
+                      <dd :title="inspectedMember.stopped_reason">{{ inspectedMember.stopped_reason }}</dd>
                     </template>
                     <template v-if="inspectedMember.waiting_for_slot">
                       <dt>{{ t('team.inspectorWaitingSlot', null, 'Queue state') }}</dt>
@@ -3475,8 +4471,7 @@ onUnmounted(() => {
                       v-for="(line, li) in String(memberDiff.diff || '').split('\n')"
                       :key="li"
                       :class="diffLineClass(line)"
-                    >{{ line }}
-</span></pre>
+                    >{{ line || ' ' }}</span></pre>
                     <p v-else class="inspector-muted">{{ t('team.noWorktreeChanges', null, 'No changes in worktree.') }}</p>
                   </div>
                 </section>
@@ -3493,7 +4488,7 @@ onUnmounted(() => {
                         <time :title="formatFullTime(ev.timestamp)">{{ formatTime(ev.timestamp) }}</time>
                       </div>
                       <p v-if="ev.message || ev.status_message || ev.reason || ev.detail" class="inspector-event-msg">
-                        {{ ev.message || ev.status_message || ev.reason || (typeof ev.detail === 'string' ? ev.detail : JSON.stringify(ev.detail)) }}
+                        {{ ev.message || ev.status_message || ev.reason || formatEventDetail(ev) }}
                       </p>
                     </li>
                   </ul>
@@ -3543,6 +4538,191 @@ onUnmounted(() => {
       </template>
     </WorkbenchModal>
 
+    <!-- ===================== Team Tasks & Ledger ===================== -->
+    <WorkbenchModal
+      :open="showTasksLedger"
+      :title="t('team.tasksAndLedger')"
+      size="lg"
+      @close="showTasksLedger = false"
+    >
+      <div class="tasks-ledger-tabs">
+        <div class="tasks-ledger-tablist" role="tablist" aria-label="Tasks and ledger" @keydown="onTasksLedgerTabKeydown">
+          <button
+            id="team-tasks-ledger-tab-tasks"
+            type="button"
+            role="tab"
+            class="tasks-ledger-tab"
+            :class="{ active: tasksLedgerTab === 'tasks' }"
+            :aria-selected="tasksLedgerTab === 'tasks'"
+            :tabindex="tasksLedgerTab === 'tasks' ? 0 : -1"
+            aria-controls="team-tasks-ledger-panel-tasks"
+            @click="tasksLedgerTab = 'tasks'"
+          >
+            {{ t('team.tasksTab') }}
+            <span v-if="teamTasks.length" class="tasks-ledger-count mono">{{ teamTasks.length }}</span>
+          </button>
+          <button
+            id="team-tasks-ledger-tab-ledger"
+            type="button"
+            role="tab"
+            class="tasks-ledger-tab"
+            :class="{ active: tasksLedgerTab === 'ledger' }"
+            :aria-selected="tasksLedgerTab === 'ledger'"
+            :tabindex="tasksLedgerTab === 'ledger' ? 0 : -1"
+            aria-controls="team-tasks-ledger-panel-ledger"
+            @click="tasksLedgerTab = 'ledger'"
+          >
+            {{ t('team.ledgerTab') }}
+            <span
+              v-if="hasAnyLedgerEntries"
+              class="tasks-ledger-count mono"
+            >{{ dedupedLedger.findings.length + dedupedLedger.artifacts.length + dedupedLedger.evidence_refs.length }}</span>
+          </button>
+        </div>
+        <span class="tool-picker-spacer"></span>
+        <button
+          type="button"
+          class="ghost sm"
+          :disabled="teamTasksLoading || teamLedgerLoading"
+          @click="loadTeamTasks(activeTeamId); loadTeamLedger(activeTeamId)"
+        >{{ t('common.refresh') }}</button>
+      </div>
+
+      <!-- Tasks tab -->
+      <div
+        v-if="tasksLedgerTab === 'tasks'"
+        id="team-tasks-ledger-panel-tasks"
+        class="tasks-pane"
+        role="tabpanel"
+        aria-labelledby="team-tasks-ledger-tab-tasks"
+      >
+        <form class="task-create-row" @submit.prevent="createTeamTask">
+          <input
+            v-model="newTaskTitle"
+            type="text"
+            class="task-create-input"
+            :placeholder="t('team.taskNewPlaceholder')"
+            :disabled="teamTasksBusy"
+          />
+          <select v-model="newTaskOwnerRole" class="task-owner-select" :disabled="teamTasksBusy">
+            <option value="">{{ t('team.taskOwnerUnassigned') }}</option>
+            <option v-for="m in members" :key="m.agent_id" :value="m.agent_id">@{{ m.role }}</option>
+          </select>
+          <button
+            type="submit"
+            class="primary sm"
+            :disabled="teamTasksBusy || !newTaskTitle.trim()"
+          >{{ t('team.taskCreate') }}</button>
+        </form>
+
+        <div v-if="teamTasksLoading && !teamTasks.length" class="team-sandbox-state">{{ t('common.loading') }}</div>
+        <div v-else-if="!teamTasks.length" class="team-sandbox-state">{{ t('team.taskEmpty') }}</div>
+        <div v-else class="task-board-list">
+          <div
+            v-for="task in teamTasks"
+            :key="task.id"
+            class="task-board-row"
+            :class="`is-${task.status || 'pending'}`"
+          >
+            <div class="task-board-main">
+              <div class="task-board-title-row">
+                <span class="pill" :class="taskStatusClass(task)">{{ taskStatusLabel(task.status) }}</span>
+                <strong class="task-board-title" :title="task.title">{{ task.title }}</strong>
+                <span v-if="task.owner_role" class="task-owner-chip mono">@{{ task.owner_role }}</span>
+              </div>
+              <div v-if="(task.blocked_by || []).length && task.status !== 'completed'" class="task-blocked-row">
+                <span class="task-blocked-pill mono">{{ t('team.taskBlockedBy', { ids: task.blocked_by.join(', ') }) }}</span>
+              </div>
+            </div>
+            <div class="row-actions">
+              <button
+                v-if="task.status === 'pending' || task.status === 'blocked'"
+                type="button"
+                class="ghost sm"
+                :disabled="teamTasksBusy"
+                @click="transitionTeamTask(task, 'in_progress')"
+              >{{ t('team.taskStart') }}</button>
+              <button
+                v-if="task.status !== 'completed'"
+                type="button"
+                class="ghost sm"
+                :disabled="teamTasksBusy"
+                @click="transitionTeamTask(task, 'completed')"
+              >{{ t('team.taskComplete') }}</button>
+              <button
+                type="button"
+                class="ghost danger sm"
+                :disabled="teamTasksBusy"
+                @click="removeTeamTask(task)"
+              >{{ t('common.delete') }}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Ledger tab -->
+      <div
+        v-else
+        id="team-tasks-ledger-panel-ledger"
+        class="ledger-pane"
+        role="tabpanel"
+        aria-labelledby="team-tasks-ledger-tab-ledger"
+      >
+        <div v-if="teamLedgerLoading && !hasAnyLedgerEntries" class="team-sandbox-state">{{ t('common.loading') }}</div>
+        <div v-else-if="!hasAnyLedgerEntries" class="team-sandbox-state">{{ t('team.ledgerEmpty') }}</div>
+        <div v-else class="ledger-sections">
+          <section v-if="dedupedLedger.findings.length" class="ledger-section">
+            <h4 class="ledger-section-head">
+              {{ t('team.ledgerFindings') }}
+              <span class="tasks-ledger-count mono">{{ dedupedLedger.findings.length }}</span>
+            </h4>
+            <ul class="ledger-list">
+              <li v-for="item in dedupedLedger.findings" :key="ledgerItemKey(item)" class="ledger-row">
+                <div class="ledger-row-top">
+                  <strong class="ledger-row-title">{{ ledgerItemTitle(item) }}</strong>
+                  <span v-if="item && typeof item === 'object' && item.severity" class="pill">{{ item.severity }}</span>
+                  <span v-if="item && typeof item === 'object' && item.role_name" class="task-owner-chip mono">@{{ item.role_name }}</span>
+                </div>
+                <p v-if="ledgerItemDetail(item)" class="ledger-row-detail">{{ ledgerItemDetail(item) }}</p>
+              </li>
+            </ul>
+          </section>
+
+          <section v-if="dedupedLedger.artifacts.length" class="ledger-section">
+            <h4 class="ledger-section-head">
+              {{ t('team.ledgerArtifacts') }}
+              <span class="tasks-ledger-count mono">{{ dedupedLedger.artifacts.length }}</span>
+            </h4>
+            <ul class="ledger-list">
+              <li v-for="item in dedupedLedger.artifacts" :key="ledgerItemKey(item)" class="ledger-row">
+                <div class="ledger-row-top">
+                  <code class="ledger-row-code">{{ ledgerItemTitle(item) }}</code>
+                  <span v-if="item && typeof item === 'object' && item.role_name" class="task-owner-chip mono">@{{ item.role_name }}</span>
+                </div>
+                <p v-if="ledgerItemDetail(item)" class="ledger-row-detail">{{ ledgerItemDetail(item) }}</p>
+              </li>
+            </ul>
+          </section>
+
+          <section v-if="dedupedLedger.evidence_refs.length" class="ledger-section">
+            <h4 class="ledger-section-head">
+              {{ t('team.ledgerEvidence') }}
+              <span class="tasks-ledger-count mono">{{ dedupedLedger.evidence_refs.length }}</span>
+            </h4>
+            <ul class="ledger-list">
+              <li v-for="item in dedupedLedger.evidence_refs" :key="ledgerItemKey(item)" class="ledger-row">
+                <div class="ledger-row-top">
+                  <code class="ledger-row-code">{{ ledgerItemTitle(item) }}</code>
+                  <span v-if="item && typeof item === 'object' && item.role_name" class="task-owner-chip mono">@{{ item.role_name }}</span>
+                </div>
+                <p v-if="ledgerItemDetail(item)" class="ledger-row-detail">{{ ledgerItemDetail(item) }}</p>
+              </li>
+            </ul>
+          </section>
+        </div>
+      </div>
+    </WorkbenchModal>
+
     <!-- ===================== Team Sandboxes ===================== -->
     <WorkbenchModal
       :open="showTeamSandboxes"
@@ -3554,7 +4734,7 @@ onUnmounted(() => {
       <div v-else-if="!teamSandboxes.length" class="team-sandbox-state">{{ t('team.noSandboxes') }}</div>
       <template v-else>
         <div class="team-sandbox-summary">
-          <span class="pill">{{ teamSandboxSummary.count }}</span>
+          <span class="pill">{{ t('team.teamSandbox') }}: {{ teamSandboxSummary.count }}</span>
           <span>{{ t('team.sandboxStats', { files: teamSandboxSummary.files, size: formatBytes(teamSandboxSummary.size) }) }}</span>
         </div>
         <div class="team-sandbox-list">
@@ -3586,16 +4766,24 @@ onUnmounted(() => {
                 </strong>
               </div>
               <small class="team-sandbox-meta">
-                <template v-if="row.exists">
-                  {{ t('team.sandboxStats', { files: row.file_count || 0, size: formatBytes(row.total_size || row.size || 0) }) }}
-                </template>
-                <template v-else>{{ t('team.sandboxEmpty') }}</template>
+                <span class="team-sandbox-stats-text">
+                  <template v-if="row.exists">
+                    {{ t('team.sandboxStats', { files: row.file_count || 0, size: formatBytes(row.total_size || row.size || 0) }) }}
+                  </template>
+                  <template v-else>{{ t('team.sandboxEmpty') }}</template>
+                </span>
                 <span v-if="row.session_id" class="mono team-sandbox-short-id" :title="row.session_id">
                   · #{{ String(row.session_id).replace(/^agent-/, '').slice(0, 8) }}
                 </span>
               </small>
+              <small v-if="row.error" class="team-sandbox-error" :title="row.error">{{ row.error }}</small>
             </div>
-            <button type="button" class="ghost sm team-sandbox-browse" @click="browseMemberSandbox(row)">
+            <button
+              type="button"
+              class="ghost sm team-sandbox-browse"
+              :disabled="!row.session_id"
+              @click="browseMemberSandbox(row)"
+            >
               {{ t('team.browseSandbox') }}
             </button>
           </div>
@@ -3813,7 +5001,7 @@ onUnmounted(() => {
           <button type="button" class="model-picker-trigger" @click="openMemberModelPicker">
             <span>
               <strong>{{ selectedMemberModelLabel }}</strong>
-              <small>{{ memberModel || t('team.modelDefault') }}</small>
+              <small v-if="memberModel">{{ memberModel }}</small>
             </span>
             <span class="model-picker-chevron">›</span>
           </button>
@@ -4024,7 +5212,7 @@ onUnmounted(() => {
   height: 7px;
   margin-right: 5px;
   border-radius: 50%;
-  background: var(--ok);
+  background: var(--accent);
   animation: team-pulse 1.2s ease-in-out infinite;
 }
 
@@ -4342,6 +5530,7 @@ onUnmounted(() => {
 
 /* ── Team Detail Workbench (Split Rail + Chat) ───────────────────── */
 .team-detail-head {
+  position: relative;
   flex: 0 0 auto;
   display: flex;
   align-items: center;
@@ -4392,7 +5581,7 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 .objective-info-wrap {
-  position: relative;
+  position: static;
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
@@ -4425,19 +5614,20 @@ onUnmounted(() => {
 }
 .objective-popover {
   position: absolute;
-  top: calc(100% + 8px);
+  top: calc(100% + 4px);
   left: 0;
-  z-index: 60;
-  width: min(520px, 72vw);
-  max-height: 360px;
+  z-index: var(--z-popover);
+  width: min(520px, 100%);
+  max-width: min(520px, calc(100cqi - 32px));
+  max-height: min(360px, calc(100dvh - 140px));
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding: 12px 14px;
   border: 1px solid var(--border-strong, var(--border));
   border-radius: 12px;
-  background: var(--panel);
-  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.36);
+  background: var(--popover-bg);
+  box-shadow: var(--shadow-md);
 }
 .objective-popover-head {
   display: flex;
@@ -4485,16 +5675,68 @@ onUnmounted(() => {
 }
 .team-rail-search {
   flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   padding: 10px 10px 8px;
   border-bottom: 1px solid var(--border);
 }
 .team-rail-search input {
+  flex: 1 1 auto;
+  min-width: 0;
   width: 100%;
   height: 32px;
   line-height: 32px;
   padding: 0 10px;
   box-sizing: border-box;
   font-size: 12px;
+}
+.rail-attention-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  color: var(--warn);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.rail-attention-pill.active {
+  background: color-mix(in srgb, var(--warn) 22%, var(--card-bg));
+  border-color: var(--warn);
+}
+.rail-attention-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+.peer-blocked-dot {
+  width: 7px;
+  height: 7px;
+  flex: 0 0 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  opacity: 0.85;
+}
+.peer-blocked-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--warn) 30%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  color: var(--warn);
+  font-size: 10.5px;
+  font-weight: 500;
+  white-space: nowrap;
 }
 .team-group-entry {
   width: auto;
@@ -4612,20 +5854,35 @@ onUnmounted(() => {
   border: 1px solid var(--border);
   color: var(--fg-strong);
   font: 700 11px/1 var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
 }
-.member-avatar.tone-blue { background: color-mix(in srgb, #3b82f6 14%, var(--panel-2)); color: #60a5fa; border-color: color-mix(in srgb, #3b82f6 28%, var(--border)); }
-.member-avatar.tone-violet { background: color-mix(in srgb, #8b5cf6 14%, var(--panel-2)); color: #a78bfa; border-color: color-mix(in srgb, #8b5cf6 28%, var(--border)); }
-.member-avatar.tone-teal { background: color-mix(in srgb, #14b8a6 14%, var(--panel-2)); color: #2dd4bf; border-color: color-mix(in srgb, #14b8a6 28%, var(--border)); }
-.member-avatar.tone-amber { background: color-mix(in srgb, #f59e0b 14%, var(--panel-2)); color: #fbbf24; border-color: color-mix(in srgb, #f59e0b 28%, var(--border)); }
-.member-avatar.tone-rose { background: color-mix(in srgb, #f43f5e 14%, var(--panel-2)); color: #fb7185; border-color: color-mix(in srgb, #f43f5e 28%, var(--border)); }
-.member-avatar.tone-emerald { background: color-mix(in srgb, #10b981 14%, var(--panel-2)); color: #34d399; border-color: color-mix(in srgb, #10b981 28%, var(--border)); }
-:root[data-theme="light"] .member-avatar.tone-blue { color: #2563eb; }
-:root[data-theme="light"] .member-avatar.tone-violet { color: #7c3aed; }
-:root[data-theme="light"] .member-avatar.tone-teal { color: #0d9488; }
-:root[data-theme="light"] .member-avatar.tone-amber { color: #b45309; }
-:root[data-theme="light"] .member-avatar.tone-rose { color: #e11d48; }
-:root[data-theme="light"] .member-avatar.tone-emerald { color: #059669; }
-.member-avatar.is-running {
+.member-avatar.tone-blue,
+.msg-avatar.tone-blue { background: color-mix(in srgb, #3b82f6 14%, var(--panel-2)); color: #60a5fa; border: 1px solid color-mix(in srgb, #3b82f6 28%, var(--border)); }
+.member-avatar.tone-violet,
+.msg-avatar.tone-violet { background: color-mix(in srgb, #8b5cf6 14%, var(--panel-2)); color: #a78bfa; border: 1px solid color-mix(in srgb, #8b5cf6 28%, var(--border)); }
+.member-avatar.tone-teal,
+.msg-avatar.tone-teal { background: color-mix(in srgb, #14b8a6 14%, var(--panel-2)); color: #2dd4bf; border: 1px solid color-mix(in srgb, #14b8a6 28%, var(--border)); }
+.member-avatar.tone-amber,
+.msg-avatar.tone-amber { background: color-mix(in srgb, #f59e0b 14%, var(--panel-2)); color: #fbbf24; border: 1px solid color-mix(in srgb, #f59e0b 28%, var(--border)); }
+.member-avatar.tone-rose,
+.msg-avatar.tone-rose { background: color-mix(in srgb, #f43f5e 14%, var(--panel-2)); color: #fb7185; border: 1px solid color-mix(in srgb, #f43f5e 28%, var(--border)); }
+.member-avatar.tone-emerald,
+.msg-avatar.tone-emerald { background: color-mix(in srgb, #10b981 14%, var(--panel-2)); color: #34d399; border: 1px solid color-mix(in srgb, #10b981 28%, var(--border)); }
+:root[data-theme="light"] .member-avatar.tone-blue,
+:root[data-theme="light"] .msg-avatar.tone-blue { color: #2563eb; }
+:root[data-theme="light"] .member-avatar.tone-violet,
+:root[data-theme="light"] .msg-avatar.tone-violet { color: #7c3aed; }
+:root[data-theme="light"] .member-avatar.tone-teal,
+:root[data-theme="light"] .msg-avatar.tone-teal { color: #0d9488; }
+:root[data-theme="light"] .member-avatar.tone-amber,
+:root[data-theme="light"] .msg-avatar.tone-amber { color: #b45309; }
+:root[data-theme="light"] .member-avatar.tone-rose,
+:root[data-theme="light"] .msg-avatar.tone-rose { color: #e11d48; }
+:root[data-theme="light"] .member-avatar.tone-emerald,
+:root[data-theme="light"] .msg-avatar.tone-emerald { color: #059669; }
+.member-avatar.is-running,
+:root[data-theme="light"] .member-avatar.is-running {
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
   background: var(--accent-soft);
@@ -4639,9 +5896,12 @@ onUnmounted(() => {
   outline-offset: 2px;
 }
 .member-avatar.is-attention,
-.member-avatar.is-closing {
+.member-avatar.is-closing,
+:root[data-theme="light"] .member-avatar.is-attention,
+:root[data-theme="light"] .member-avatar.is-closing {
   color: var(--warn);
   border-color: color-mix(in srgb, var(--warn) 40%, var(--border));
+  background: color-mix(in srgb, var(--warn) 12%, var(--panel-2));
 }
 .member-avatar-dot {
   position: absolute;
@@ -4740,6 +6000,8 @@ onUnmounted(() => {
   gap: 6px;
 }
 .member-top-line strong {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 12.5px;
   color: var(--fg-strong);
   overflow: hidden;
@@ -4747,6 +6009,7 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 .member-mini-pill {
+  flex: 0 0 auto;
   min-height: 18px;
   padding: 1px 6px;
   font-size: 10px;
@@ -4765,8 +6028,24 @@ onUnmounted(() => {
   min-width: 0;
   min-height: 0;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   background: var(--card-bg);
+}
+.team-chat-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.team-chat-pane > :not(.team-chat-main):not(.team-inspector-drawer):not(.team-inspector-scrim) {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.team-chat-head button.is-inspector-open {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
 }
 .team-chat-head {
   flex: 0 0 auto;
@@ -4797,6 +6076,13 @@ onUnmounted(() => {
 .team-chat-title-row strong {
   font-size: 14px;
   color: var(--fg-strong);
+}
+.team-runtime-pill {
+  display: inline-block;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .team-chat-objective {
   margin: 3px 0 0;
@@ -4957,6 +6243,8 @@ onUnmounted(() => {
   font: 700 10.5px/1 var(--mono);
   background: var(--accent-2);
   color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
 }
 .msg.user .msg-avatar {
   background: var(--panel-2);
@@ -4964,7 +6252,6 @@ onUnmounted(() => {
   border: 1px solid var(--border);
 }
 .msg-content {
-  flex: 1 1 auto;
   min-width: 0;
   max-width: min(820px, 88%);
   display: flex;
@@ -4982,8 +6269,10 @@ onUnmounted(() => {
   gap: 6px;
   font-size: 10px;
   color: var(--muted);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.02em;
+}
+.msg.user .msg-label {
+  justify-content: flex-end;
 }
 .msg-target {
   color: var(--accent);
@@ -5013,6 +6302,9 @@ onUnmounted(() => {
   opacity: 0.65;
   cursor: pointer;
 }
+.msg.user .msg-copy-btn {
+  margin-left: 4px;
+}
 .msg:hover .msg-copy-btn,
 .msg-copy-btn:focus-visible {
   opacity: 1;
@@ -5035,11 +6327,25 @@ onUnmounted(() => {
   overflow-wrap: anywhere;
 }
 .msg.user .msg-text {
-  background: var(--accent-2);
-  color: #fff;
-  border: 0;
+  background: color-mix(in srgb, var(--accent) 16%, var(--panel-2));
+  color: var(--fg-strong);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
   border-bottom-left-radius: 14px;
   border-bottom-right-radius: 5px;
+}
+.msg.user .msg-text :deep(a.md-link),
+.msg.user .msg-text :deep(.md-link) {
+  color: var(--accent);
+  text-decoration: none;
+  border-bottom: 1px dashed color-mix(in srgb, var(--accent) 65%, transparent);
+}
+.msg.user .msg-text :deep(a.md-link:hover),
+.msg.user .msg-text :deep(.md-link:hover) {
+  border-bottom-style: solid;
+}
+.msg.user.is-pending .msg-text {
+  opacity: 0.78;
+  transition: opacity 0.16s ease;
 }
 .msg.is-summary .msg-text {
   border-color: color-mix(in srgb, var(--ok) 30%, var(--border));
@@ -5141,6 +6447,80 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 
+.team-event-row {
+  align-self: center;
+  max-width: min(680px, 92%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--panel-2) 72%, transparent);
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  text-align: center;
+}
+.team-event-text {
+  min-width: 0;
+  word-break: break-word;
+}
+.team-event-row time {
+  color: var(--muted-2);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.team-event-row.is-loop-capped {
+  border-color: color-mix(in srgb, var(--warn) 34%, var(--border));
+  background: color-mix(in srgb, var(--warn) 8%, var(--panel-2));
+  color: var(--fg);
+}
+.team-resume-routing-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: 999px;
+  color: var(--accent);
+}
+.team-pass-row {
+  align-self: center;
+  max-width: min(680px, 92%);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  color: var(--muted-2);
+  font-size: 10.5px;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.team-pass-role {
+  font-weight: 600;
+  color: var(--muted);
+}
+.team-pass-label {
+  color: var(--muted-2);
+}
+.team-pass-reason {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted-2);
+}
+.team-pass-row time {
+  flex: 0 0 auto;
+  margin-left: 3px;
+  color: var(--muted-2);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
 .group-activity-row {
   align-self: flex-start;
   max-width: min(760px, 88%);
@@ -5165,6 +6545,8 @@ onUnmounted(() => {
   background: var(--accent-soft);
   color: var(--accent);
   font: 700 8px/1 var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
 }
 .group-activity-copy {
   min-width: 0;
@@ -5214,11 +6596,8 @@ onUnmounted(() => {
   animation: team-stream-pulse 1.5s ease-in-out infinite;
 }
 .team-stream-text {
-  max-height: 220px;
-  overflow-y: auto;
   border-style: dashed;
   border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
-  white-space: pre-wrap;
   font-size: 12.5px;
 }
 
@@ -5297,15 +6676,31 @@ onUnmounted(() => {
   max-height: 220px;
   overflow-y: auto;
 }
+.team-pending-banner-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid color-mix(in srgb, var(--warn) 26%, var(--border));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--card-bg) 82%, transparent);
+}
 .team-pending-banner-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-  padding: 6px 8px;
-  border: 1px solid color-mix(in srgb, var(--warn) 26%, var(--border));
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--card-bg) 82%, transparent);
+}
+.team-pending-banner-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid color-mix(in srgb, var(--warn) 18%, var(--border));
+}
+.team-pending-banner-submit {
+  display: flex;
+  justify-content: flex-end;
 }
 .team-pending-banner-copy {
   flex: 1 1 160px;
@@ -5314,6 +6709,18 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
   font-size: 12px;
+}
+.team-pending-banner-role {
+  flex: 0 0 auto;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.team-pending-banner-count {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 11px;
 }
 .team-pending-banner-copy code {
   min-width: 0;
@@ -5352,11 +6759,27 @@ onUnmounted(() => {
 .team-pending-tool-btns button.is-selected {
   box-shadow: 0 0 0 2px var(--accent-soft);
   border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.team-pending-tool-btns button.danger.is-selected {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--err) 22%, transparent);
+  border-color: var(--err);
+  background: color-mix(in srgb, var(--err) 14%, transparent);
+  color: var(--err);
+}
+.team-pending-tool-btns button.primary.is-selected {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 24%, transparent);
+  border-color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 18%, transparent);
+  color: var(--ok);
 }
 .team-pending-args-details {
   min-width: 0;
 }
 .team-pending-args-summary {
+  padding: 2px 0;
   cursor: pointer;
   color: var(--muted);
   font-size: 11px;
@@ -5511,6 +6934,8 @@ onUnmounted(() => {
   background: var(--panel-2);
   color: var(--muted);
   font: 700 10.5px/1 var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
 }
 .mention-avatar.running,
 .mention-avatar.all {
@@ -5518,9 +6943,18 @@ onUnmounted(() => {
   color: var(--accent);
 }
 .mention-avatar.attention,
+.mention-avatar.closing,
 .mention-avatar.paused {
   background: color-mix(in srgb, var(--warn) 12%, transparent);
   color: var(--warn);
+}
+.mention-avatar.done {
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+  color: var(--ok);
+}
+.mention-avatar.failed {
+  background: color-mix(in srgb, var(--err) 12%, transparent);
+  color: var(--err);
 }
 .mention-copy {
   min-width: 0;
@@ -5594,15 +7028,21 @@ onUnmounted(() => {
   font-weight: 600;
 }
 .private-target-pill {
+  display: inline-block;
+  min-width: 0;
+  max-width: min(260px, 100%);
   min-height: 28px;
+  line-height: 26px;
   padding: 0 9px;
-  display: inline-flex;
-  align-items: center;
   border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
   border-radius: 8px;
   background: var(--accent-soft);
   color: var(--accent);
   font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
 }
 .team-composer-target small {
   min-width: 0;
@@ -5660,7 +7100,7 @@ button.sm {
   background: var(--panel-hover);
 }
 .team-sandbox-row.is-empty {
-  opacity: 0.62;
+  opacity: 0.78;
 }
 .team-sandbox-row.is-empty:hover {
   opacity: 1;
@@ -5694,17 +7134,31 @@ button.sm {
   display: flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
   color: var(--muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  overflow: hidden;
+}
+.team-sandbox-stats-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .team-sandbox-short-id {
+  flex: 0 0 auto;
   color: var(--muted);
   opacity: 0.78;
   font-size: 10.5px;
+  white-space: nowrap;
+}
+.team-sandbox-error {
+  color: var(--err);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .team-sandbox-browse {
   flex: 0 0 auto;
@@ -5736,6 +7190,7 @@ button.sm {
   font-size: 15px;
 }
 .team-token-list {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   border: 1px solid var(--border);
@@ -5760,14 +7215,31 @@ button.sm {
   display: flex;
   flex-direction: column;
 }
-.team-token-copy strong {
-  color: var(--fg-strong);
-  font-size: 12px;
+.team-token-copy strong,
+.team-token-copy small {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.team-token-copy strong {
+  color: var(--fg-strong);
+  font-size: 12px;
+}
 .team-token-row b { display: block; margin-top: 2px; font-size: 11px; }
+@container (max-width: 440px) {
+  .team-token-row {
+    grid-template-columns: 32px repeat(3, minmax(0, 1fr));
+  }
+  .team-token-copy {
+    grid-column: 2 / -1;
+  }
+  .team-token-row > span:nth-child(n + 3) {
+    text-align: left;
+  }
+  .team-token-row > span:nth-child(3) {
+    grid-column: 2;
+  }
+}
 
 /* Modal presets */
 .preset-grid {
@@ -6046,18 +7518,38 @@ button.sm {
 }
 
 /* Member Inspector & Worktree Diff Drawer */
+.team-inspector-scrim {
+  display: none;
+}
 .team-inspector-drawer {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  z-index: 6;
-  width: min(390px, 100%);
+  flex: 0 0 340px;
+  width: 340px;
+  max-width: 44%;
+  min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   border-left: 1px solid var(--border);
   background: var(--card-bg);
-  box-shadow: var(--shadow-md);
+}
+@media (max-width: 1180px) {
+  .team-inspector-scrim {
+    display: block;
+    position: absolute;
+    inset: 0;
+    z-index: calc(var(--z-popover) - 11);
+    background: rgba(0, 0, 0, 0.28);
+  }
+  .team-inspector-drawer {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: calc(var(--z-popover) - 10);
+    width: min(360px, 100%);
+    max-width: 100%;
+    box-shadow: var(--shadow-md);
+  }
 }
 .inspector-head {
   flex: 0 0 auto;
@@ -6069,10 +7561,17 @@ button.sm {
   border-bottom: 1px solid var(--border);
   background: var(--panel-2);
 }
+.inspector-head > div {
+  min-width: 0;
+  flex: 1 1 auto;
+}
 .inspector-head strong {
   display: block;
   color: var(--fg-strong);
   font-size: 13.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .inspector-head small {
   color: var(--muted);
@@ -6222,7 +7721,9 @@ button.sm {
   display: block;
   padding: 0 4px;
   white-space: pre;
-  min-width: max-content;
+  min-width: 100%;
+  width: max-content;
+  box-sizing: border-box;
 }
 .inspector-diff .diff-add {
   background: color-mix(in srgb, var(--ok) 14%, transparent);
@@ -6364,7 +7865,217 @@ button.sm {
   color: var(--warn);
 }
 
+/* Tasks & Ledger modal */
+.tasks-ledger-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.tasks-ledger-tablist {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.tasks-ledger-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.tasks-ledger-tab:hover {
+  background: var(--panel-hover);
+  color: var(--fg);
+}
+.tasks-ledger-tab.active {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.tasks-ledger-count {
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.tasks-pane,
+.ledger-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.task-create-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.task-create-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+.task-owner-select {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 112px;
+  max-width: 190px;
+  height: 32px;
+  padding: 0 28px 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background-color: var(--card-bg);
+  color: var(--fg);
+  font-size: 12px;
+}
+.task-create-row button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.task-board-list,
+.ledger-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--card-bg);
+}
+.task-board-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border);
+}
+.task-board-row:first-child,
+.ledger-row:first-child {
+  border-top: 0;
+}
+.task-board-row.is-completed {
+  opacity: 0.72;
+}
+.task-board-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.task-board-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  min-width: 0;
+}
+.task-board-title {
+  font-size: 12.5px;
+  color: var(--fg-strong);
+  word-break: break-word;
+}
+.task-owner-chip {
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 10.5px;
+}
+.task-blocked-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.task-blocked-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--border));
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+  color: var(--warn);
+  font-size: 10.5px;
+}
+.ledger-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.ledger-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ledger-section-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+.ledger-row {
+  padding: 9px 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ledger-row-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+.ledger-row-title {
+  font-size: 12.5px;
+  color: var(--fg-strong);
+  word-break: break-word;
+}
+.ledger-row-code {
+  font-size: 11.5px;
+  color: var(--accent);
+  word-break: break-all;
+}
+.ledger-row-detail {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
 @container (max-width: 820px) {
+  .team-detail-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+  .team-detail-head-left {
+    width: 100%;
+    flex: 0 0 auto;
+  }
+  .team-detail-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+  }
   .team-workbench-shell {
     grid-template-columns: 1fr;
     grid-template-rows: minmax(0, 220px) minmax(0, 1fr);

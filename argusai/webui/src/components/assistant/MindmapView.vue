@@ -12,14 +12,17 @@ const INLINE_MAX = 248
 const props = defineProps({
   tree: { type: Object, default: null },
   variant: { type: String, default: 'inline' },
+  hideCopy: { type: Boolean, default: false },
 })
 const emit = defineEmits(['expand'])
 
+const clipPrefix = `mm-${Math.random().toString(36).slice(2, 9)}`
 const rootRef = ref(null)
 const viewportRef = ref(null)
 const copyState = ref('')
 let copyBusy = false
 let copyTimer = null
+let fitTimers = []
 const scale = ref(1)
 const panX = ref(0)
 const panY = ref(0)
@@ -48,12 +51,17 @@ function clampScale(value) {
   return Math.min(MAX_SCALE, Math.max(MIN_SCALE, value))
 }
 
+function clearFitRetries() {
+  if (!fitTimers.length) return
+  fitTimers.forEach((id) => window.clearTimeout(id))
+  fitTimers = []
+}
+
 function scheduleFitRetries() {
-  ;[32, 120, 360].forEach((ms) => {
-    window.setTimeout(() => {
-      if (!userMoved.value) fitToView()
-    }, ms)
-  })
+  clearFitRetries()
+  fitTimers = [32, 120, 360].map((ms) => window.setTimeout(() => {
+    if (!userMoved.value) fitToView()
+  }, ms))
 }
 
 function fitToView() {
@@ -207,6 +215,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  clearFitRetries()
   unbindWheel()
   if (resizeObs) {
     resizeObs.disconnect()
@@ -232,6 +241,7 @@ defineExpose({ fitToView, resetView, copyAsImage })
       </div>
       <div class="mm-actions">
         <button
+          v-if="!hideCopy"
           type="button"
           class="md-expand-btn mm-copy-btn"
           :class="{ 'is-ok': copyState === 'copied' || copyState === 'downloaded', 'is-fail': copyState === 'fail' }"
@@ -287,6 +297,21 @@ defineExpose({ fitToView, resetView, copyAsImage })
           :height="layout.height"
           :viewBox="`0 0 ${layout.width} ${layout.height}`"
         >
+          <defs>
+            <clipPath
+              v-for="box in layout.boxes"
+              :id="`${clipPrefix}-c${box.id}`"
+              :key="'cp' + box.id"
+            >
+              <rect
+                x="2"
+                y="1"
+                :width="Math.max(0, box.w - 4)"
+                :height="Math.max(0, box.h - 2)"
+                rx="7"
+              />
+            </clipPath>
+          </defs>
           <path
             v-for="(link, i) in layout.links"
             :key="'l' + i"
@@ -305,6 +330,7 @@ defineExpose({ fitToView, resetView, copyAsImage })
               :x="box.w / 2"
               :y="(box.h - box.lines.length * 16) / 2 + 12"
               text-anchor="middle"
+              :clip-path="`url(#${clipPrefix}-c${box.id})`"
             >
               <tspan
                 v-for="(line, li) in box.lines"
@@ -350,9 +376,10 @@ defineExpose({ fitToView, resetView, copyAsImage })
   right: 6px;
   z-index: 2;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
   pointer-events: none;
 }
 .mm-zoom,

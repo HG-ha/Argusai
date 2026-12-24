@@ -1002,6 +1002,9 @@ _CONFIRM_LABEL_AFTER_APPROVAL: dict[str, str] = {
 }
 
 
+_CONFIRM_HIGH_RISK_TOOLS = frozenset({"team_add_member", "team_member_update"})
+
+
 def prepare_tool_arguments_for_dispatch(
     name: str,
     arguments: dict[str, Any] | None,
@@ -1009,11 +1012,16 @@ def prepare_tool_arguments_for_dispatch(
     user_approved: bool = False,
     session_auto_approved: bool = False,
 ) -> dict[str, Any]:
-    """Merge executor confirm_label tokens after explicit user approval."""
+    """Merge executor confirm_label/confirm_high_risk tokens after explicit user approval."""
     args = dict(arguments or {})
     token = _CONFIRM_LABEL_AFTER_APPROVAL.get(name)
     if token and (user_approved or session_auto_approved):
         args["confirm_label"] = token
+    if name in _CONFIRM_HIGH_RISK_TOOLS:
+        if user_approved:
+            args["confirm_high_risk"] = True
+        else:
+            args.pop("confirm_high_risk", None)
     return args
 
 
@@ -1154,6 +1162,9 @@ _NO_AUTO_APPROVE_TOOLS = {
     "proxy_rewrite_rule_save",
     # Enables interactive breakpoints that hold live requests.
     "proxy_breakpoint_config",
+    # Conservative sentinel returned by delegated_scoped_tools when escalating
+    # team_member_update approval_mode='leader_auto' without an inspectable member record.
+    "__unresolved_team_member_escalation__",
 }
 
 # Frida attach/spawn remain in ``_NO_AUTO_APPROVE_TOOLS`` (settings permanent
@@ -1196,7 +1207,12 @@ _DELEGATION_SCOPED_TOOLS = frozenset({
 })
 
 
-def delegated_scoped_tools(name: str, args: dict[str, Any] | None) -> list[str]:
+def delegated_scoped_tools(
+    name: str,
+    args: dict[str, Any] | None,
+    *,
+    api: Any = None,
+) -> list[str]:
     """Return deduplicated ``requested_tools`` delegated under ``permission='scoped'``."""
     if name not in _DELEGATION_SCOPED_TOOLS or not isinstance(args, dict):
         return []
@@ -1213,7 +1229,7 @@ def delegated_scoped_tools(name: str, args: dict[str, Any] | None) -> list[str]:
                 seen.add(tool)
                 collected.append(tool)
 
-    if perm == "scoped":
+    if perm == "scoped" or (name == "team_member_update" and perm != "readonly"):
         _add(args.get("requested_tools"))
     if name == "spawn_team":
         roles = args.get("roles")
@@ -1224,6 +1240,45 @@ def delegated_scoped_tools(name: str, args: dict[str, Any] | None) -> list[str]:
                 role_perm = str(role.get("permission") or perm or "readonly").strip().lower()
                 if role_perm == "scoped":
                     _add(role.get("requested_tools"))
+    if name == "team_member_update" and perm != "readonly":
+        # Do not strip: agent_threads checks str(approval_mode).lower() == "manual",
+        # so values like "manual " or "auto" coerce to "leader_auto".
+        approval_mode = str(args.get("approval_mode") or "").lower()
+        escalates_approval = approval_mode not in {"", "manual"}
+        team_id = str(args.get("team_id") or "").strip()
+        agent_id = str(args.get("agent_id") or "").strip()
+        resolved_api = api
+        if resolved_api is None:
+            try:
+                from .tools import tool_session_obj_override
+
+                active_sess = tool_session_obj_override.get()
+                resolved_api = getattr(getattr(active_sess, "registry", None), "api", None)
+            except Exception:
+                resolved_api = None
+        looked_up = False
+        if resolved_api is not None and team_id and agent_id:
+            get_member = getattr(resolved_api, "get_team_member", None)
+            if callable(get_member):
+                try:
+                    info = get_member(team_id, agent_id)
+                except Exception:
+                    info = None
+                if isinstance(info, dict) and info.get("ok") is not False:
+                    looked_up = True
+                    member = (
+                        info.get("agent")
+                        if isinstance(info.get("agent"), dict)
+                        else (info.get("member") if isinstance(info.get("member"), dict) else info)
+                    )
+                    existing_perm = str(member.get("permission") or "").strip().lower()
+                    if existing_perm == "scoped" and not collected and (
+                        escalates_approval
+                        or perm == "scoped"
+                    ):
+                        _add(member.get("requested_tools"))
+        if not looked_up and escalates_approval and not collected:
+            _add(["__unresolved_team_member_escalation__"])
     return collected
 
 # Tools whose return value is INHERENTLY time-dependent or queries live
@@ -1244,6 +1299,8 @@ _POLLING_TOOLS = {
     "list_tasks", "get_task_detail", "get_task_findings",
     "http_impersonate_status",
     "background_job_status", "background_job_list",
+    "team_list", "team_get", "team_chat_get", "team_member_get",
+    "team_task_list", "team_ledger_read",
 }
 
 

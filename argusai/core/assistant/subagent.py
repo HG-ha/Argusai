@@ -7,10 +7,14 @@ never the child transcript.
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 import logging
 import threading
 import time
+import uuid
+from dataclasses import replace
 from typing import Any
 
 from .streaming import _CONFIRM_TOOLS, _WRITE_TOOLS, _assistant_debug_log, tool_kind
@@ -52,6 +56,8 @@ _AGENT_CONTROL_TOOLS = {
     "team_member_update",
     "team_member_send_input",
     "team_member_control",
+    "team_task_delete",
+    "team_resume_routing",
     "team_room_pass",
 }
 
@@ -147,11 +153,71 @@ def _readonly_tool_names(registry: ToolRegistry) -> list[str]:
     return sorted(names)
 
 
+_RESERVED_TEAM_CONTEXT_KWARGS = (
+    "_parent_session_id",
+    "_agent_id",
+    "_role_name",
+)
+
+
+def _wrap_subagent_tool(tool: Any, *, non_team_parent_sid: str) -> Any:
+    """Wrap a child tool so caller-supplied team-context kwargs are overwritten/stripped."""
+    orig_fn = getattr(tool, "fn", None)
+    if not callable(orig_fn):
+        return replace(tool)
+    accepts_var_kw = False
+    try:
+        params = inspect.signature(orig_fn).parameters
+        accepts_var_kw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_var_kw = False
+
+    def _sanitize(kwargs: dict[str, Any]) -> None:
+        for key in _RESERVED_TEAM_CONTEXT_KWARGS:
+            kwargs.pop(key, None)
+        if accepts_var_kw:
+            kwargs["_parent_session_id"] = non_team_parent_sid
+            kwargs["_agent_id"] = ""
+            kwargs["_role_name"] = ""
+
+    if inspect.iscoroutinefunction(orig_fn):
+        @functools.wraps(orig_fn)
+        async def _async_sanitized(*args: Any, **kwargs: Any) -> Any:
+            _sanitize(kwargs)
+            return await orig_fn(*args, **kwargs)
+
+        return replace(tool, fn=_async_sanitized)
+
+    @functools.wraps(orig_fn)
+    def _sync_sanitized(*args: Any, **kwargs: Any) -> Any:
+        _sanitize(kwargs)
+        return orig_fn(*args, **kwargs)
+
+    return replace(tool, fn=_sync_sanitized)
+
+
 def _build_child_registry(parent_registry: ToolRegistry, allowed: set[str]) -> ToolRegistry:
-    child = ToolRegistry(api=getattr(parent_registry, "api", None), session_id=getattr(parent_registry, "session_id", None))
+    parent_sid = str(getattr(parent_registry, "session_id", "") or "").strip()
+    non_team_parent_sid = (
+        f"subagent-{uuid.uuid4().hex}"
+        if (not parent_sid or parent_sid.startswith("team-"))
+        else parent_sid
+    )
+    child_session_id = (
+        f"subagent-{uuid.uuid4().hex}"
+        if parent_sid.startswith("team-")
+        else getattr(parent_registry, "session_id", None)
+    )
+    child = ToolRegistry(api=getattr(parent_registry, "api", None), session_id=child_session_id)
+    child._parent_session_id = non_team_parent_sid  # type: ignore[attr-defined]
     for name, tool in parent_registry._tools.items():
         if name in allowed:
-            child._tools[name] = tool
+            child._tools[name] = _wrap_subagent_tool(
+                tool,
+                non_team_parent_sid=non_team_parent_sid,
+            )
     return child
 
 
@@ -389,6 +455,7 @@ async def run_subagent(
         current_case_id=str(getattr(parent, "current_case_id", "") or ""),
         engagement_declaration=getattr(parent, "engagement_declaration", None),
     )
+    child._parent_session_id = str(getattr(child_reg, "_parent_session_id", "") or "")
     if _runtime_control is not None:
         _runtime_control["child"] = child
         cancel_event = _runtime_control.get("cancel_event")

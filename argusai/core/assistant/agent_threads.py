@@ -62,8 +62,12 @@ _EPHEMERAL_RECORD_KEYS = frozenset({
     "streaming_text",
     "streaming_status",
     "streaming_updated_at",
+    "streaming_visibility",
+    "allow_web_search_override",
+    "active_turn_id",
 })
-_AGENT_EXECUTOR = ThreadPoolExecutor(max_workers=12, thread_name_prefix="argus-agent")
+# Generous pool size so concurrent standing teams do not starve each other.
+_AGENT_EXECUTOR = ThreadPoolExecutor(max_workers=24, thread_name_prefix="argus-agent")
 
 # Optional UI live-push hook. The gui layer installs this at startup so child
 # Agent state changes reach the frontend without polling. Core stays
@@ -74,6 +78,9 @@ _UI_NOTIFY: Callable[[str, dict[str, Any]], None] | None = None
 # member replies afterward. Defaults are no-ops for CLI/tests/headless hosts.
 _TEAM_ROOM_CONTEXT: Callable[..., str] | None = None
 _TEAM_ROOM_OUTPUT: Callable[..., None] | None = None
+_TEAM_ROOM_PASS: Callable[..., None] | None = None
+_TEAM_ROOM_HANDOFFS: Callable[..., None] | None = None
+_TEAM_ROOM_DRAIN_SCOPES: Callable[..., None] | None = None
 
 
 def _has_ready_continuation(record: dict[str, Any]) -> bool:
@@ -84,9 +91,17 @@ def _has_ready_continuation(record: dict[str, Any]) -> bool:
     first = pending[0]
     if isinstance(first, dict) and first.get("type") == "confirmation":
         return True
-    return str(record.get("stopped_reason") or "") in (
-        _SUCCESS_RESPONSE_STATUSES | {"paused_for_interjection"}
-    )
+    stopped = str(record.get("stopped_reason") or "")
+    if stopped in (_SUCCESS_RESPONSE_STATUSES | {"paused_for_interjection"}):
+        return True
+    if record.get("backend") == "acp" and stopped in {
+        "end_turn",
+        "stop_sequence",
+        "max_tokens",
+        "max_turn_requests",
+    }:
+        return True
+    return False
 
 
 def set_ui_notify(callback: Callable[[str, dict[str, Any]], None] | None) -> None:
@@ -98,10 +113,16 @@ def set_team_room_hooks(
     *,
     context_provider: Callable[..., str] | None = None,
     output_publisher: Callable[..., None] | None = None,
+    pass_recorder: Callable[..., None] | None = None,
+    handoff_recorder: Callable[..., None] | None = None,
+    scope_drainer: Callable[..., None] | None = None,
 ) -> None:
-    global _TEAM_ROOM_CONTEXT, _TEAM_ROOM_OUTPUT
+    global _TEAM_ROOM_CONTEXT, _TEAM_ROOM_OUTPUT, _TEAM_ROOM_PASS, _TEAM_ROOM_HANDOFFS, _TEAM_ROOM_DRAIN_SCOPES
     _TEAM_ROOM_CONTEXT = context_provider
     _TEAM_ROOM_OUTPUT = output_publisher
+    _TEAM_ROOM_PASS = pass_recorder
+    _TEAM_ROOM_HANDOFFS = handoff_recorder
+    _TEAM_ROOM_DRAIN_SCOPES = scope_drainer
 
 def _member_greenlight_declaration(enabled: bool) -> dict[str, Any] | None:
     """Same session switch as the main assistant's shield 「授权」 button."""
@@ -301,16 +322,21 @@ def _merge_structured_handoffs(
     items: Iterable[Any],
     *,
     limit: int = 40,
-) -> None:
+) -> dict[str, list[Any]]:
     new_artifacts, new_findings, new_evidence = _extract_structured_handoffs(items)
+    added: dict[str, list[Any]] = {}
     if new_artifacts:
         existing = [str(item) for item in (record.get("artifacts") or []) if item]
         seen = set(existing)
+        added_artifacts: list[str] = []
         for ref in new_artifacts:
             if ref not in seen:
                 seen.add(ref)
                 existing.append(ref)
+                added_artifacts.append(ref)
         record["artifacts"] = existing[:limit]
+        if added_artifacts:
+            added["artifacts"] = added_artifacts
     if new_findings:
         existing_findings = [
             item for item in (record.get("findings") or []) if isinstance(item, dict)
@@ -319,20 +345,29 @@ def _merge_structured_handoffs(
             json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
             for item in existing_findings
         }
+        added_findings: list[dict[str, Any]] = []
         for item in new_findings:
             sig = json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
             if sig not in seen_findings:
                 seen_findings.add(sig)
                 existing_findings.append(item)
+                added_findings.append(item)
         record["findings"] = existing_findings[:limit]
+        if added_findings:
+            added["findings"] = added_findings
     if new_evidence:
         existing_ev = [str(item) for item in (record.get("evidence_refs") or []) if item]
         seen_ev = set(existing_ev)
+        added_evidence: list[str] = []
         for ref in new_evidence:
             if ref not in seen_ev:
                 seen_ev.add(ref)
                 existing_ev.append(ref)
+                added_evidence.append(ref)
         record["evidence_refs"] = existing_ev[:limit]
+        if added_evidence:
+            added["evidence_refs"] = added_evidence
+    return added
 
 
 def _prepare_team_room_context(
@@ -342,8 +377,9 @@ def _prepare_team_room_context(
     turn_text: str,
     *,
     input_refs: list[str],
+    context_provider: Callable[..., str] | None = None,
 ) -> str:
-    room_provider = _TEAM_ROOM_CONTEXT
+    room_provider = context_provider if context_provider is not None else _TEAM_ROOM_CONTEXT
     already_prepared = isinstance(queued_item, dict) and queued_item.get("room_context_prepared")
     if room_provider is None or already_prepared:
         return turn_text
@@ -364,38 +400,280 @@ def _prepare_team_room_context(
     return turn_text
 
 
+def _filter_kwargs_for_callable(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Pass only keyword arguments accepted by ``fn`` unless it takes ``**kwargs``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return kwargs
+    params = sig.parameters
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return kwargs
+    return {
+        k: v
+        for k, v in kwargs.items()
+        if k in params
+        and params[k].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+
+
+def _normalize_approval_mode(value: Any) -> str | None:
+    """Validate approval_mode strictly against {'', 'manual', 'leader_auto'}."""
+    raw = str(value if value is not None else "").strip().lower()
+    if raw not in {"", "manual", "leader_auto"}:
+        return None
+    return raw or "leader_auto"
+
+
 def _publish_team_room_output(
     parent_id: str,
     agent_id: str,
     role: str,
     text: str,
     room_visibility: str,
+    *,
+    room_hop_count: int | None = None,
+    turn_id: str = "",
+    message_id: str = "",
+    skip_routing: bool = False,
+    keep_reply_scope: bool = False,
+    output_publisher: Callable[..., None] | None = None,
 ) -> None:
-    publisher = _TEAM_ROOM_OUTPUT
+    publisher = output_publisher if output_publisher is not None else _TEAM_ROOM_OUTPUT
     if publisher is None or not str(text or "").strip():
         return
     visibility = room_visibility if room_visibility in {"private", "group"} else None
+    extra_kwargs: dict[str, Any] = {}
+    if room_hop_count is not None:
+        extra_kwargs["room_hop_count"] = max(0, int(room_hop_count))
+    if str(turn_id or "").strip():
+        extra_kwargs["turn_id"] = str(turn_id).strip()
+    if str(message_id or "").strip():
+        extra_kwargs["message_id"] = str(message_id).strip()
+    if skip_routing:
+        extra_kwargs["skip_routing"] = True
+    if keep_reply_scope:
+        extra_kwargs["keep_reply_scope"] = True
     try:
-        publisher(parent_id, agent_id, role, text, visibility)
-    except TypeError:
-        try:
-            publisher(parent_id, agent_id, role, text)
-        except Exception:
-            log.debug("standing-team output publish failed", exc_info=True)
+        sig = inspect.signature(publisher)
+    except (TypeError, ValueError):
+        sig = None
+    try:
+        if sig is None:
+            try:
+                publisher(parent_id, agent_id, role, text, visibility, **extra_kwargs)
+            except TypeError:
+                try:
+                    publisher(parent_id, agent_id, role, text, visibility)
+                except TypeError:
+                    publisher(parent_id, agent_id, role, text)
+            return
+        params = list(sig.parameters.values())
+        has_var_pos = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in params)
+        pos_count = sum(
+            1
+            for p in params
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        )
+        accepted_kwargs = _filter_kwargs_for_callable(publisher, extra_kwargs)
+        if has_var_pos or pos_count >= 5:
+            publisher(parent_id, agent_id, role, text, visibility, **accepted_kwargs)
+        else:
+            publisher(parent_id, agent_id, role, text, **accepted_kwargs)
     except Exception:
         log.debug("standing-team output publish failed", exc_info=True)
 
 
-def _rebind_tool(tool: Tool, bound_sid: str) -> Tool:
+_TEAM_CONTEXT_TOOLS = frozenset({
+    "team_task_list",
+    "team_task_create",
+    "team_task_claim",
+    "team_task_update",
+    "team_handoff",
+    "team_ledger_read",
+})
+
+
+def _stamp_turn_history_metadata(
+    child: Any,
+    start_len: int,
+    *,
+    room_visibility: str,
+    turn_message_id: str,
+    turn_id: str,
+) -> None:
+    """Stamp visibility/room references on newly appended assistant/tool rows if unset."""
+    history = getattr(child, "history", None)
+    if not isinstance(history, list):
+        return
+    if room_visibility not in {"private", "group"} and not turn_message_id and not turn_id:
+        return
+    from dataclasses import fields as _dc_fields
+    from .messages import ChatMessage
+    from .session_loop_control import _RoomVisibleChatMessage
+
+    if not history:
+        return
+    if len(history) < start_len:
+        # Compaction shrank history mid-turn; walk back from the tail until the
+        # latest user row so newly appended assistant/tool rows still get tagged.
+        begin = len(history)
+        while begin > 0:
+            prev = history[begin - 1]
+            prev_role = str(prev.get("role") if isinstance(prev, dict) else getattr(prev, "role", "") or "")
+            if prev_role == "user":
+                break
+            begin -= 1
+    else:
+        begin = max(0, start_len)
+    for idx in range(begin, len(history)):
+        row = history[idx]
+        if isinstance(row, dict):
+            if str(row.get("role") or "") not in {"assistant", "tool"}:
+                continue
+            if room_visibility in {"private", "group"}:
+                if not row.get("visibility") and not row.get("room_visibility"):
+                    row["visibility"] = room_visibility
+                    row["room_visibility"] = room_visibility
+            if turn_message_id and not row.get("room_message_id"):
+                row["room_message_id"] = turn_message_id
+            if turn_id and not row.get("turn_id"):
+                row["turn_id"] = turn_id
+            continue
+        if isinstance(row, ChatMessage):
+            if str(row.role or "") not in {"assistant", "tool"}:
+                continue
+            meta = dict(row.source_meta or {})
+            changed = False
+            if room_visibility in {"private", "group"}:
+                if not meta.get("visibility") and not meta.get("room_visibility"):
+                    meta["visibility"] = room_visibility
+                    meta["room_visibility"] = room_visibility
+                    changed = True
+                elif meta.get("visibility") and not meta.get("room_visibility"):
+                    meta["room_visibility"] = meta["visibility"]
+                    changed = True
+                elif meta.get("room_visibility") and not meta.get("visibility"):
+                    meta["visibility"] = meta["room_visibility"]
+                    changed = True
+            if turn_message_id and not meta.get("room_message_id"):
+                meta["room_message_id"] = turn_message_id
+                changed = True
+            if turn_id and not meta.get("turn_id"):
+                meta["turn_id"] = turn_id
+                changed = True
+            if changed or not isinstance(row, _RoomVisibleChatMessage):
+                if isinstance(row, _RoomVisibleChatMessage):
+                    row.source_meta = meta
+                else:
+                    row_kwargs = {f.name: getattr(row, f.name) for f in _dc_fields(ChatMessage)}
+                    row_kwargs["source_meta"] = meta
+                    history[idx] = _RoomVisibleChatMessage(**row_kwargs)
+
+
+def _hide_interjected_assistant_rows(child: Any, start_len: int) -> None:
+    """Hide unpublished partial assistant replies produced before an interjection pause."""
+    history = getattr(child, "history", None)
+    if not isinstance(history, list) or len(history) < start_len:
+        return
+    for row in history[max(0, start_len):]:
+        if isinstance(row, dict):
+            if str(row.get("role") or "") != "assistant":
+                continue
+            if row.get("tool_calls"):
+                continue
+            row["ui_hidden"] = True
+        elif str(getattr(row, "role", "") or "") == "assistant":
+            if getattr(row, "tool_calls", None):
+                continue
+            try:
+                row.ui_hidden = True
+            except Exception:
+                pass
+
+
+def _build_confirmation_input_item(
+    record: dict[str, Any],
+    decision: dict[str, Any],
+) -> dict[str, Any]:
+    """Build a queued confirmation resume item restoring saved room metadata."""
+    pending_meta = record.pop("pending_room_meta", None)
+    meta = pending_meta if isinstance(pending_meta, dict) else {}
+    pending_vis = str(
+        meta.get("visibility") or record.pop("pending_room_visibility", "") or ""
+    ).strip().lower()
+    record.pop("pending_room_visibility", None)
+    item: dict[str, Any] = {
+        "type": "confirmation",
+        "confirmation": decision,
+        "room_visibility": pending_vis,
+    }
+    if meta.get("turn_id"):
+        item["turn_id"] = str(meta["turn_id"])
+    if meta.get("message_id"):
+        item["message_id"] = str(meta["message_id"])
+    if meta.get("room_hop_count") is not None:
+        item["room_hop_count"] = max(0, int(meta["room_hop_count"]))
+    if meta.get("allow_web_search_override") is not None:
+        item["allow_web_search_override"] = bool(meta["allow_web_search_override"])
+    if meta.get("pass_callback_id"):
+        item["pass_callback_id"] = str(meta["pass_callback_id"])
+    return item
+
+
+def _rebind_tool(
+    tool: Tool,
+    bound_sid: str,
+    *,
+    parent_session_id: str = "",
+    agent_id: str = "",
+    role_name: str = "",
+) -> Tool:
     """Wrap a copied Tool so its executor always binds ``bound_sid`` across threads."""
     orig_fn = tool.fn
-    if not bound_sid or not callable(orig_fn):
+    parent_sid = str(parent_session_id or "").strip()
+    clean_agent_id = str(agent_id or "").strip()
+    clean_role_name = str(role_name or "").strip()
+    inject_parent_sid = parent_sid.startswith("team-")
+    inject_team_ctx = tool.name in _TEAM_CONTEXT_TOOLS and callable(orig_fn)
+    if inject_team_ctx:
+        try:
+            params = inspect.signature(orig_fn).parameters
+            inject_team_ctx = any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            inject_team_ctx = False
+    if not callable(orig_fn) or (not bound_sid and not inject_team_ctx):
         return replace(tool)
+
+    def _inject_team_kwargs(kwargs: dict[str, Any]) -> None:
+        if not inject_team_ctx:
+            return
+        if parent_sid:
+            kwargs["_parent_session_id"] = parent_sid
+        else:
+            kwargs.pop("_parent_session_id", None)
+        if clean_agent_id:
+            kwargs["_agent_id"] = clean_agent_id
+        else:
+            kwargs.pop("_agent_id", None)
+        if clean_role_name:
+            kwargs["_role_name"] = clean_role_name
+        else:
+            kwargs.pop("_role_name", None)
+
     if inspect.iscoroutinefunction(orig_fn):
         @functools.wraps(orig_fn)
         async def _async_bound(*args: Any, **kwargs: Any) -> Any:
             from .tools import tool_session_override
 
+            _inject_team_kwargs(kwargs)
+            if not bound_sid:
+                return await orig_fn(*args, **kwargs)
             token = tool_session_override.set(bound_sid)
             try:
                 return await orig_fn(*args, **kwargs)
@@ -408,6 +686,9 @@ def _rebind_tool(tool: Tool, bound_sid: str) -> Tool:
     def _sync_bound(*args: Any, **kwargs: Any) -> Any:
         from .tools import tool_session_override
 
+        _inject_team_kwargs(kwargs)
+        if not bound_sid:
+            return orig_fn(*args, **kwargs)
         token = tool_session_override.set(bound_sid)
         try:
             result = orig_fn(*args, **kwargs)
@@ -433,6 +714,9 @@ def _child_registry(
     permission: str,
     requested_tools: Iterable[str],
     session_id: str = "",
+    parent_session_id: str = "",
+    agent_id: str = "",
+    role_name: str = "",
 ) -> ToolRegistry:
     """Create an immutable capability projection for one child thread.
 
@@ -451,13 +735,23 @@ def _child_registry(
         allowed = readable
 
     bound_sid = str(session_id or "") or f"agent-{uuid.uuid4().hex}"
+    resolved_parent_sid = str(
+        parent_session_id or getattr(parent_reg, "session_id", "") or ""
+    ).strip()
     child = ToolRegistry(
         api=getattr(parent_reg, "api", None),
         session_id=bound_sid,
     )
+    child._parent_session_id = resolved_parent_sid  # type: ignore[attr-defined]
     for name, tool in parent_reg._tools.items():
         if name in allowed:
-            child._tools[name] = _rebind_tool(tool, bound_sid)
+            child._tools[name] = _rebind_tool(
+                tool,
+                bound_sid,
+                parent_session_id=resolved_parent_sid,
+                agent_id=agent_id,
+                role_name=role_name,
+            )
     return child
 
 
@@ -525,9 +819,144 @@ class AgentThreadManager:
         # Debounce window that collapses a batch of child completions into a
         # single parent wake. Instance attribute so tests can shrink it.
         self.wake_debounce_seconds = _PARENT_WAKE_DEBOUNCE_SECONDS
+        self._on_room_pass: Callable[..., None] | None = None
+        self._on_handoffs: Callable[..., None] | None = None
+        self._on_drain_reply_scopes: Callable[..., None] | None = None
+        self._context_provider: Callable[..., str] | None = None
+        self._output_publisher: Callable[..., None] | None = None
+        self._pass_callbacks: dict[tuple[str, str], Callable[..., None]] = {}
         if self.root is not None:
             self.root.mkdir(parents=True, exist_ok=True)
         self._load_records()
+
+    def set_room_hooks(
+        self,
+        *,
+        on_room_pass: Callable[..., None] | None = None,
+        on_handoffs: Callable[..., None] | None = None,
+        on_drain_reply_scopes: Callable[..., None] | None = None,
+        context_provider: Callable[..., str] | None = None,
+        output_publisher: Callable[..., None] | None = None,
+    ) -> None:
+        """Install optional per-manager Team Room callbacks (context/output/pass/handoffs/scope drain)."""
+        with self._lock:
+            self._on_room_pass = on_room_pass
+            self._on_handoffs = on_handoffs
+            self._on_drain_reply_scopes = on_drain_reply_scopes
+            self._context_provider = context_provider
+            self._output_publisher = output_publisher
+
+    def _emit_room_pass(
+        self,
+        parent_id: str,
+        agent_id: str,
+        role: str,
+        *,
+        reason: str = "",
+        turn_id: str = "",
+        visibility: str = "group",
+        pass_callback: Callable[..., None] | None = None,
+    ) -> None:
+        vis = visibility if visibility in {"private", "group"} else "group"
+        cb = pass_callback or self._on_room_pass or _TEAM_ROOM_PASS
+        if cb is None:
+            return
+        try:
+            sig = inspect.signature(cb)
+        except (TypeError, ValueError):
+            sig = None
+        kwargs = {"reason": reason, "turn_id": turn_id, "visibility": vis}
+        try:
+            kwargs = _filter_kwargs_for_callable(cb, kwargs)
+            cb(parent_id, agent_id, role, **kwargs)
+        except Exception:
+            log.debug("standing-team pass recorder failed", exc_info=True)
+
+    def _emit_handoffs(
+        self,
+        parent_id: str,
+        agent_id: str,
+        role: str,
+        new_handoffs: dict[str, list[Any]],
+    ) -> None:
+        if not new_handoffs:
+            return
+        cb = self._on_handoffs or _TEAM_ROOM_HANDOFFS
+        if cb is None:
+            return
+        try:
+            cb(parent_id, agent_id, role, new_handoffs)
+        except Exception:
+            log.debug("standing-team handoff recorder failed", exc_info=True)
+
+    def _emit_drain_reply_scopes(
+        self,
+        parent_id: str,
+        agent_id: str,
+        *,
+        turn_id: str = "",
+        turn_ids: Iterable[str] | None = None,
+        clear_untagged: bool = False,
+        visibility: str = "",
+    ) -> None:
+        cb = self._on_drain_reply_scopes or _TEAM_ROOM_DRAIN_SCOPES
+        if cb is None:
+            return
+        kwargs: dict[str, Any] = {}
+        if turn_id:
+            kwargs["turn_id"] = str(turn_id)
+        if turn_ids is not None:
+            kwargs["turn_ids"] = [str(tid) for tid in turn_ids if str(tid)]
+        if clear_untagged:
+            kwargs["clear_untagged"] = True
+        if visibility in {"private", "group"}:
+            kwargs["visibility"] = visibility
+        try:
+            if kwargs:
+                kwargs = _filter_kwargs_for_callable(cb, kwargs)
+            cb(parent_id, agent_id, **kwargs)
+        except Exception:
+            log.debug("standing-team reply-scope drain failed", exc_info=True)
+
+    @staticmethod
+    def _collect_drain_turn_ids_locked(record: dict[str, Any]) -> tuple[list[str], bool]:
+        """Collect turn IDs for active/pending turns and whether any untagged turn exists."""
+        turn_ids: list[str] = []
+        seen: set[str] = set()
+        has_untagged = False
+
+        def _add(tid: Any) -> None:
+            text = str(tid or "").strip()
+            if text and text not in seen:
+                seen.add(text)
+                turn_ids.append(text)
+
+        active_turn_id = record.get("active_turn_id")
+        if active_turn_id is not None:
+            if str(active_turn_id).strip():
+                _add(active_turn_id)
+            else:
+                has_untagged = True
+        pending_meta = record.get("pending_room_meta")
+        if isinstance(pending_meta, dict):
+            if str(pending_meta.get("turn_id") or "").strip():
+                _add(pending_meta.get("turn_id"))
+            else:
+                has_untagged = True
+        for item in record.get("pending_inputs") or []:
+            if isinstance(item, dict):
+                if str(item.get("turn_id") or "").strip():
+                    _add(item.get("turn_id"))
+                else:
+                    has_untagged = True
+            else:
+                has_untagged = True
+        return turn_ids, has_untagged
+
+    def _drop_pass_callbacks_locked(self, agent_id: str) -> None:
+        stale = [key for key in self._pass_callbacks if key[0] == agent_id]
+        for key in stale:
+            self._pass_callbacks.pop(key, None)
 
     def _path(self, agent_id: str) -> Path:
         if self.root is None:
@@ -566,10 +995,26 @@ class AgentThreadManager:
             for key, value in record.items()
             if not str(key).startswith("_") and key not in _EPHEMERAL_RECORD_KEYS
         }
+        body = json.dumps(payload, ensure_ascii=False, indent=2)
         path = self._path(record["agent_id"])
-        tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp")
+        tmp.write_text(body, encoding="utf-8")
+        last_error: PermissionError | None = None
+        for attempt in range(6):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as exc:
+                last_error = exc
+                time.sleep(0.05 * (attempt + 1))
+        try:
+            path.write_text(body, encoding="utf-8")
+        except OSError:
+            if last_error is not None:
+                raise last_error
+            raise
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def _append_event_locked(
         self,
@@ -604,6 +1049,7 @@ class AgentThreadManager:
         record["updated_at"] = _now()
         if status in _TERMINAL_STATES:
             record.pop("pending_room_visibility", None)
+            record.pop("pending_room_meta", None)
         if status in _TERMINAL_STATES or status == "paused":
             self._clear_streaming_locked(record, finish_stream=True)
         # Every fresh terminal outcome owes the parent LLM exactly one notice.
@@ -618,19 +1064,31 @@ class AgentThreadManager:
         self._save_locked(record)
         self._condition.notify_all()
         self._notify_status_locked(record, status)
-        self._notify_ui(record)
+        self._notify_ui(record, event_kind="member_status")
         if status in _TERMINAL_STATES:
             self._wake_retries = 0
             self._schedule_parent_wake_locked()
 
-    def _notify_ui(self, record: dict[str, Any] | None = None) -> None:
+    def _notify_ui(
+        self,
+        record: dict[str, Any] | None = None,
+        *,
+        event_kind: str = "updated",
+    ) -> None:
         """Best-effort push so the Agent chat's sub-agent dock updates live."""
         cb = _UI_NOTIFY
         if cb is None:
             return
         try:
             sid = str(getattr(getattr(self.parent, "registry", None), "session_id", "") or "")
-            cb("assistant_agents", {"session_id": sid, "agent_id": str((record or {}).get("agent_id") or "")})
+            cb(
+                "assistant_agents",
+                {
+                    "session_id": sid,
+                    "agent_id": str((record or {}).get("agent_id") or ""),
+                    "event_kind": str(event_kind or "updated"),
+                },
+            )
         except Exception:
             log.debug("ui notify failed", exc_info=True)
 
@@ -776,6 +1234,7 @@ class AgentThreadManager:
         record["pending_input_count"] = len(record.get("pending_inputs") or [])
         record.pop("active_input_refs", None)
         record.pop("active_input_ref", None)
+        record.pop("active_turn_id", None)
         self._save_locked(record)
         return True
 
@@ -943,19 +1402,34 @@ class AgentThreadManager:
             "deferred_start",
         )
         out = {key: _json_clone(record.get(key), record.get(key)) for key in keys if key in record}
+        out["peer_resume_blocked"] = bool(record.get("peer_resume_blocked"))
+        if record.get("allow_web_search_override") is not None:
+            out["allow_web_search_override"] = bool(record.get("allow_web_search_override"))
         snapshot = record.get("child_session")
         raw_history = snapshot.get("history") if isinstance(snapshot, dict) else []
-        visible_history = [
-            item
-            for item in (raw_history if isinstance(raw_history, list) else [])
-            if isinstance(item, dict) and not item.get("hidden") and not item.get("ui_hidden")
-        ]
-        out["history_count"] = len(visible_history)
+        if include_detail:
+            visible_history = [
+                item
+                for item in (raw_history if isinstance(raw_history, list) else [])
+                if isinstance(item, dict) and not item.get("hidden") and not item.get("ui_hidden")
+            ]
+            out["history_count"] = len(visible_history)
+        else:
+            out["history_count"] = sum(
+                1
+                for item in (raw_history if isinstance(raw_history, list) else [])
+                if isinstance(item, dict) and not item.get("hidden") and not item.get("ui_hidden")
+            )
+            visible_history = []
         streaming_text = str(record.get("streaming_text") or "")[-_STREAM_TEXT_LIMIT:]
         out["streaming_text"] = streaming_text
         out["streaming_preview"] = " ".join(streaming_text.split())[-_STREAM_PREVIEW_LIMIT:]
         out["streaming_status"] = str(record.get("streaming_status") or "")
         out["streaming_updated_at"] = float(record.get("streaming_updated_at") or 0.0)
+        raw_streaming_vis = str(record.get("streaming_visibility") or "").strip().lower()
+        out["streaming_visibility"] = (
+            raw_streaming_vis if raw_streaming_vis in {"private", "group"} else ""
+        )
         if include_detail:
             out["context"] = str(record.get("context") or "")
             out["events"] = _json_clone(record.get("events") or [], [])
@@ -979,6 +1453,36 @@ class AgentThreadManager:
             if not include_closed:
                 records = [record for record in records if record.get("status") != "closed"]
             return {"ok": True, "agents": [self._projection(record) for record in records]}
+
+    def list_summaries(self, *, include_closed: bool = False) -> dict[str, Any]:
+        """Lightweight member listing omitting full transcripts and event logs."""
+        return self.list(include_closed=include_closed)
+
+    def get_usage_summary(self, agent_id: str) -> dict[str, Any]:
+        """Return token usage and counters for one agent without cloning history/events."""
+        try:
+            safe_id = _safe_id(agent_id, label="agent id")
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        with self._lock:
+            record = self._records.get(safe_id)
+            if record is None:
+                return {"ok": False, "error": "agent not found", "agent_id": safe_id}
+            snapshot = record.get("child_session")
+            native_usage = snapshot.get("token_usage_total") if isinstance(snapshot, dict) else {}
+            acp_usage = record.get("acp_token_usage") if isinstance(record.get("acp_token_usage"), dict) else {}
+            usage = _merge_token_usage(native_usage, acp_usage)
+            hit = int(usage.get("cache_hit_tokens") or 0)
+            miss = int(usage.get("cache_miss_tokens") or 0)
+            return {
+                "ok": True,
+                "agent_id": safe_id,
+                "role": str(record.get("role") or "member"),
+                "status": str(record.get("status") or ""),
+                "tool_calls": int(record.get("tool_calls") or 0),
+                "token_usage": usage,
+                "cache_hit_rate": round(100.0 * hit / (hit + miss), 1) if hit + miss > 0 else None,
+            }
 
     def get(self, agent_id: str, *, include_detail: bool = True) -> dict[str, Any]:
         try:
@@ -1007,6 +1511,7 @@ class AgentThreadManager:
         start_immediately: bool = True,
         approval_mode: str = "leader_auto",
         allow_web_search: bool = True,
+        confirm_high_risk: bool = False,
     ) -> dict[str, Any]:
         nesting = self._nesting_block()
         if nesting is not None:
@@ -1036,6 +1541,18 @@ class AgentThreadManager:
                 "unknown_tools": unknown,
                 "denied_tools": denied_controls,
             }
+        approval_mode_s = _normalize_approval_mode(approval_mode)
+        if approval_mode_s is None:
+            return {"ok": False, "error": "invalid approval_mode"}
+        all_high_risk = sorted((set(requested) if permission_s == "scoped" else set()) & _NO_AUTO_APPROVE_TOOLS)
+        if approval_mode_s == "manual" and all_high_risk and not confirm_high_risk:
+            return {
+                "ok": False,
+                "error_code": "high_risk_tool_confirmation_required",
+                "error": "cannot spawn a manual member with high-risk tools without confirmation",
+                "high_risk_tools": all_high_risk,
+                "requires_parent_confirmation": True,
+            }
 
         with self._lock:
             blocked = self._concurrency_block_locked()
@@ -1054,15 +1571,13 @@ class AgentThreadManager:
                 "expected_output": str(expected_output or "A concise result with evidence references.")[:4000],
                 "permission": permission_s,
                 "scope_ref": str(scope_ref or "")[:1000],
-                "requested_tools": requested,
+                "requested_tools": requested if permission_s == "scoped" else [],
                 "model": str(model or "")[:200],
                 "thinking_enabled": thinking_enabled,
-                "approval_mode": (
-                    "manual"
-                    if str(approval_mode or "").lower() == "manual"
-                    else "leader_auto"
-                ),
+                "approval_mode": approval_mode_s,
                 "allow_web_search": bool(allow_web_search),
+                "requires_parent_confirmation": bool(all_high_risk),
+                "high_risk_tools": all_high_risk,
                 "status": "queued" if start_immediately else "paused",
                 "status_message": "Queued" if start_immediately else "Waiting for first team command",
                 "created_at": timestamp,
@@ -1184,6 +1699,7 @@ class AgentThreadManager:
         approval_mode: str = "leader_auto",
         allow_web_search: bool = True,
         use_worktree: bool = False,
+        confirm_high_risk: bool = False,
     ) -> dict[str, Any]:
         """Create a durable child thread backed by one configured ACP runtime."""
         nesting = self._nesting_block()
@@ -1218,6 +1734,18 @@ class AgentThreadManager:
                 "error": "external child Agent requested unavailable or delegation-control tools",
                 "unknown_tools": unknown,
                 "denied_tools": denied_controls,
+            }
+        approval_mode_s = _normalize_approval_mode(approval_mode)
+        if approval_mode_s is None:
+            return {"ok": False, "error": "invalid approval_mode"}
+        all_high_risk = sorted((set(requested) if permission_s == "scoped" else set()) & _NO_AUTO_APPROVE_TOOLS)
+        if approval_mode_s == "manual" and all_high_risk and not confirm_high_risk:
+            return {
+                "ok": False,
+                "error_code": "high_risk_tool_confirmation_required",
+                "error": "cannot spawn a manual external member with high-risk tools without confirmation",
+                "high_risk_tools": all_high_risk,
+                "requires_parent_confirmation": True,
             }
         api = getattr(self.parent.registry, "api", None)
         settings_mgr = getattr(api, "settings_mgr", None)
@@ -1261,14 +1789,12 @@ class AgentThreadManager:
                 )[:4000],
                 "permission": permission_s,
                 "scope_ref": str(scope_ref or "")[:1000],
-                "requested_tools": requested,
-                "approval_mode": (
-                    "manual"
-                    if str(approval_mode or "").lower() == "manual"
-                    else "leader_auto"
-                ),
+                "requested_tools": requested if permission_s == "scoped" else [],
+                "approval_mode": approval_mode_s,
                 "allow_web_search": bool(allow_web_search),
                 "use_worktree": bool(use_worktree),
+                "requires_parent_confirmation": bool(all_high_risk),
+                "high_risk_tools": all_high_risk,
                 "status": "queued" if start_immediately else "paused",
                 "status_message": "Queued" if start_immediately else "Waiting for first team command",
                 "created_at": timestamp,
@@ -1423,7 +1949,7 @@ class AgentThreadManager:
                 notify_state["last_notify"] = mono
                 notify_record = live
         if notify_record is not None:
-            self._notify_ui(notify_record)
+            self._notify_ui(notify_record, event_kind="streaming_delta")
 
     def _record_stream_status(
         self,
@@ -1462,7 +1988,7 @@ class AgentThreadManager:
                 notify_state["last_notify"] = mono
                 notify_record = live
         if notify_record is not None:
-            self._notify_ui(notify_record)
+            self._notify_ui(notify_record, event_kind="streaming_delta")
 
     def _record_stream_block(
         self,
@@ -1496,7 +2022,7 @@ class AgentThreadManager:
                 notify_state["last_notify"] = mono
                 notify_record = live
         if notify_record is not None:
-            self._notify_ui(notify_record)
+            self._notify_ui(notify_record, event_kind="streaming_delta")
 
     def _restore_child(
         self,
@@ -1529,7 +2055,13 @@ class AgentThreadManager:
             engagement_declaration=None if "greenlight" in record else parent_declaration,
             child=restored,
         )
-        if str(record.get("parent_session_id") or "").startswith("team-"):
+        parent_sid = str(
+            record.get("parent_session_id")
+            or getattr(getattr(self.parent, "registry", None), "session_id", "")
+            or ""
+        ).strip()
+        child._parent_session_id = parent_sid
+        if parent_sid.startswith("team-"):
             child._register_team_room_pass_tool()
         self._apply_parent_auto_approve(child, record)
         if "greenlight" in record:
@@ -1617,6 +2149,8 @@ class AgentThreadManager:
         record: dict[str, Any],
     ) -> bool:
         """Queue an allow for a paused child whose tools the parent now covers."""
+        if str(record.get("backend") or "") == "acp":
+            return False
         if str(record.get("approval_mode") or "") == "manual":
             return False
         pending = record.get("pending_confirmation")
@@ -1667,10 +2201,7 @@ class AgentThreadManager:
             return False
         record.setdefault("pending_inputs", []).insert(
             0,
-            {
-                "type": "confirmation", "confirmation": decision,
-                "room_visibility": str(record.get("pending_room_visibility") or ""),
-            }
+            _build_confirmation_input_item(record, decision),
         )
         record["pending_input_count"] = len(record["pending_inputs"])
         # Clear immediately so the UI stops offering Authorize while the
@@ -1706,13 +2237,24 @@ class AgentThreadManager:
             active_model = model
             active_permission = permission
             active_requested_tools = sorted(requested_tools)
+            active_role = str(record.get("role") or "")
+            parent_sid = str(
+                record.get("parent_session_id")
+                or getattr(getattr(self.parent, "registry", None), "session_id", "")
+                or ""
+            ).strip()
             child_registry = _child_registry(
                 self.parent,
                 permission=permission,
                 requested_tools=requested_tools,
                 session_id=str(record.get("child_session_id") or agent_id),
+                parent_session_id=parent_sid,
+                agent_id=agent_id,
+                role_name=active_role,
             )
             child = self._restore_child(record, provider, child_registry)
+            if not getattr(child, "_parent_session_id", ""):
+                child._parent_session_id = parent_sid
             runtime["child"] = child
             with self._lock:
                 record["child_session_id"] = child_registry.session_id
@@ -1743,240 +2285,504 @@ class AgentThreadManager:
                         tool_session_override.reset(session_token)
 
             async def _drain_child_turns() -> None:
-                nonlocal provider, child_registry, active_model, active_permission, active_requested_tools
+                nonlocal provider, child_registry, active_model, active_permission, active_requested_tools, active_role
                 while True:
                     meta_update: dict[str, Any] | None = None
                     meta_snapshot: dict[str, Any] = {}
-                    with self._lock:
-                        current = self._records[agent_id]
-                        pending = current.setdefault("pending_inputs", [])
-                        current["pending_input_count"] = len(pending)
-                        if (
-                            runtime["cancel_event"].is_set()
-                            or self._shutdown
-                            or runtime.get("pause_requested")
-                            or runtime.get("close_requested")
-                        ):
-                            return
-                        if not pending:
-                            return
-                        raw_meta = current.pop("metadata_update_pending", None)
-                        if isinstance(raw_meta, dict) and raw_meta:
-                            meta_update = raw_meta
-                        meta_snapshot = {
-                            "model": str(current.get("model") or ""),
-                            "permission": str(current.get("permission") or "readonly"),
-                            "requested_tools": sorted(current.get("requested_tools") or []),
-                            "approval_mode": str(current.get("approval_mode") or "leader_auto"),
-                            "allow_web_search": bool(current.get("allow_web_search", True)),
-                            "parent_session_id": str(current.get("parent_session_id") or ""),
-                        }
-                        queued_item = pending.pop(0)
-                        current["active_input_refs"] = self._input_refs(queued_item)
-                        current["active_input_ref"] = (
-                            str(queued_item.get("input_ref") or "")
-                            if isinstance(queued_item, dict) else ""
-                        )
-                        current["pending_input_count"] = len(pending)
-                        item_type = (
-                            str(queued_item.get("type") or "")
-                            if isinstance(queued_item, dict)
-                            else "message"
-                        )
-                        self._append_event_locked(
-                            current,
-                            "confirmation_accepted" if item_type == "confirmation" else "input_accepted",
-                            {"remaining": len(pending)},
-                        )
-                        self._save_locked(current)
-
-                    if meta_snapshot:
-                        new_model = meta_snapshot["model"]
-                        new_permission = meta_snapshot["permission"]
-                        new_requested = meta_snapshot["requested_tools"]
-                        if new_model != active_model:
-                            old_provider = provider
-                            new_provider = _create_isolated_ai_provider(self.parent, model=new_model)
-                            provider = new_provider
-                            child.ai = new_provider
-                            active_model = new_model
-                            if old_provider is not None:
-                                try:
-                                    await old_provider.close()
-                                except Exception:
-                                    log.debug("old child-Agent provider close failed", exc_info=True)
-                        if new_permission != active_permission or new_requested != active_requested_tools:
-                            new_registry = _child_registry(
-                                self.parent,
-                                permission=new_permission,
-                                requested_tools=new_requested,
-                                session_id=child_registry.session_id,
-                            )
-                            for name in _AGENT_CONTROL_TOOLS:
-                                new_registry._tools.pop(name, None)
-                            child_registry = new_registry
-                            child.registry = new_registry
-                            if meta_snapshot["parent_session_id"].startswith("team-"):
-                                child._register_team_room_pass_tool()
-                            active_permission = new_permission
-                            active_requested_tools = list(new_requested)
-                        if (
-                            meta_update is not None
-                            or child._team_approval_mode != meta_snapshot["approval_mode"]
-                            or child.allow_web_search != meta_snapshot["allow_web_search"]
-                        ):
-                            child._team_approval_mode = meta_snapshot["approval_mode"]
-                            child.allow_web_search = meta_snapshot["allow_web_search"]
-                            with self._lock:
-                                self._apply_parent_auto_approve(child, self._records[agent_id])
-
-                    def _checkpoint() -> None:
+                    popped = False
+                    turn_settled = False
+                    turn_restored = False
+                    turn_id = ""
+                    room_visibility = ""
+                    drain_parent_ref = ""
+                    try:
                         with self._lock:
-                            live = self._records.get(agent_id)
-                            if live is None:
-                                return
-                            live["child_session"] = child.to_dict()
-                            live["updated_at"] = _now()
-                            self._save_locked(live)
-                        self._notify_ui(live)
-
-                    notify_state = {"last_notify": -_STREAM_NOTIFY_INTERVAL_SECONDS}
-                    self._ensure_stream(agent_id, reopen=True)
-
-                    def _on_delta(text: str) -> None:
-                        self._record_stream_delta(agent_id, text, notify_state)
-
-                    def _on_status(text: str) -> None:
-                        self._record_stream_status(agent_id, text, notify_state)
-
-                    def _on_block(block: dict[str, Any]) -> None:
-                        self._record_stream_block(agent_id, block, notify_state)
-
-                    room_visibility = (
-                        str(queued_item.get("room_visibility") or "")
-                        if isinstance(queued_item, dict)
-                        else ""
-                    )
-                    if item_type == "confirmation" and isinstance(queued_item, dict):
-                        # Parent may have widened auto-allow while we were paused.
-                        with self._lock:
-                            self._apply_parent_auto_approve(child, self._records[agent_id])
-                            if self._hold_unstarted_input_locked(current, runtime, child, queued_item):
-                                self._clear_streaming_locked(current, finish_stream=True)
-                                return
-                        response = await child.chat(
-                            "",
-                            hide_user_message=True,
-                            confirmation_action=True,
-                            confirmation=queued_item.get("confirmation"),
-                            message_source="confirmation",
-                            message_source_ref=agent_id,
-                            thinking_enabled=current.get("thinking_enabled"),
-                            on_delta=_on_delta,
-                            on_status=_on_status,
-                            on_block=_on_block,
-                            on_checkpoint=_checkpoint,
-                        )
-                    else:
-                        with self._lock:
-                            self._apply_parent_auto_approve(child, self._records[agent_id])
-                        if isinstance(queued_item, dict) and item_type == "message":
-                            turn_text = str(queued_item.get("text") or "")
-                            turn_attachments = [
-                                item
-                                for item in queued_item.get("attachments") or []
-                                if isinstance(item, dict)
-                            ]
-                        else:
-                            turn_text = str(queued_item)
-                            turn_attachments = []
-                        if meta_update is not None:
-                            turn_text = (
-                                "[Typed system event · your team assignment was updated]\n"
-                                + json.dumps(meta_update, ensure_ascii=False, default=str)
-                                + "\n\n"
-                                + turn_text
-                            )
-                        turn_text = _prepare_team_room_context(
-                            str(current.get("parent_session_id") or ""),
-                            agent_id,
-                            queued_item,
-                            turn_text,
-                            input_refs=self._input_refs(queued_item),
-                        )
-                        with self._lock:
-                            if self._hold_unstarted_input_locked(
-                                current, runtime, child, queued_item,
-                                prepared_text=turn_text, attachments=turn_attachments,
+                            current = self._records[agent_id]
+                            drain_parent_ref = str(current.get("parent_session_id") or "")
+                            pending = current.setdefault("pending_inputs", [])
+                            current["pending_input_count"] = len(pending)
+                            if (
+                                runtime["cancel_event"].is_set()
+                                or self._shutdown
+                                or runtime.get("pause_requested")
+                                or runtime.get("close_requested")
                             ):
-                                self._clear_streaming_locked(current, finish_stream=True)
                                 return
-                        response = await child.chat(
-                            turn_text,
-                            hide_user_message=True,
-                            message_source="subagent",
-                            message_source_ref=agent_id,
-                            thinking_enabled=current.get("thinking_enabled"),
-                            attachments=turn_attachments,
-                            on_delta=_on_delta,
-                            on_status=_on_status,
-                            on_block=_on_block,
-                            on_checkpoint=_checkpoint,
+                            if not pending:
+                                return
+                            queued_item = pending.pop(0)
+                            popped = True
+                            item_type = (
+                                str(queued_item.get("type") or "")
+                                if isinstance(queued_item, dict)
+                                else "message"
+                            )
+                            if item_type != "confirmation":
+                                raw_meta = current.pop("metadata_update_pending", None)
+                                if isinstance(raw_meta, dict) and raw_meta:
+                                    meta_update = raw_meta
+                            meta_snapshot = {
+                                "model": str(current.get("model") or ""),
+                                "permission": str(current.get("permission") or "readonly"),
+                                "requested_tools": sorted(current.get("requested_tools") or []),
+                                "approval_mode": str(current.get("approval_mode") or "leader_auto"),
+                                "allow_web_search": bool(current.get("allow_web_search", True)),
+                                "parent_session_id": str(current.get("parent_session_id") or ""),
+                                "role": str(current.get("role") or ""),
+                            }
+                            ctx_provider = self._context_provider
+                            room_visibility = (
+                                str(queued_item.get("room_visibility") or "").strip().lower()
+                                if isinstance(queued_item, dict)
+                                else ""
+                            )
+                            turn_hop_count = (
+                                queued_item.get("room_hop_count")
+                                if isinstance(queued_item, dict) and queued_item.get("room_hop_count") is not None
+                                else None
+                            )
+                            turn_id = (
+                                str(queued_item.get("turn_id") or "").strip()
+                                if isinstance(queued_item, dict)
+                                else ""
+                            )
+                            turn_message_id = (
+                                str(queued_item.get("message_id") or "").strip()
+                                if isinstance(queued_item, dict)
+                                else ""
+                            )
+                            turn_room_context_prepared = bool(
+                                isinstance(queued_item, dict) and queued_item.get("room_context_prepared")
+                            )
+                            raw_web_override = (
+                                queued_item.get("allow_web_search_override")
+                                if isinstance(queued_item, dict)
+                                else None
+                            )
+                            turn_allow_web_search_override = (
+                                bool(raw_web_override) if raw_web_override is not None else None
+                            )
+                            pass_cb_key = (
+                                str(queued_item.get("pass_callback_id") or "").strip()
+                                if isinstance(queued_item, dict)
+                                else ""
+                            )
+                            if turn_allow_web_search_override is not None:
+                                current["allow_web_search_override"] = turn_allow_web_search_override
+                            else:
+                                current.pop("allow_web_search_override", None)
+                            if room_visibility in {"private", "group"}:
+                                current["streaming_visibility"] = room_visibility
+                            else:
+                                current.pop("streaming_visibility", None)
+                            current["active_turn_id"] = turn_id
+                            current["active_input_refs"] = self._input_refs(queued_item)
+                            current["active_input_ref"] = (
+                                str(queued_item.get("input_ref") or "")
+                                if isinstance(queued_item, dict) else ""
+                            )
+                            current["pending_input_count"] = len(pending)
+                            self._append_event_locked(
+                                current,
+                                "confirmation_accepted" if item_type == "confirmation" else "input_accepted",
+                                {"remaining": len(pending)},
+                            )
+                            self._save_locked(current)
+
+                        if meta_snapshot:
+                            new_model = meta_snapshot["model"]
+                            new_permission = meta_snapshot["permission"]
+                            new_requested = meta_snapshot["requested_tools"]
+                            new_role = meta_snapshot["role"]
+                            if new_model != active_model:
+                                old_provider = provider
+                                new_provider = _create_isolated_ai_provider(self.parent, model=new_model)
+                                provider = new_provider
+                                child.ai = new_provider
+                                active_model = new_model
+                                if old_provider is not None:
+                                    try:
+                                        await old_provider.close()
+                                    except Exception:
+                                        log.debug("old child-Agent provider close failed", exc_info=True)
+                            resolved_parent_sid = str(
+                                meta_snapshot["parent_session_id"]
+                                or getattr(getattr(self.parent, "registry", None), "session_id", "")
+                                or ""
+                            ).strip()
+                            if (
+                                new_permission != active_permission
+                                or new_requested != active_requested_tools
+                                or new_role != active_role
+                            ):
+                                new_registry = _child_registry(
+                                    self.parent,
+                                    permission=new_permission,
+                                    requested_tools=new_requested,
+                                    session_id=child_registry.session_id,
+                                    parent_session_id=resolved_parent_sid,
+                                    agent_id=agent_id,
+                                    role_name=new_role,
+                                )
+                                for name in _AGENT_CONTROL_TOOLS:
+                                    new_registry._tools.pop(name, None)
+                                child_registry = new_registry
+                                child.registry = new_registry
+                                child._parent_session_id = resolved_parent_sid
+                                if resolved_parent_sid.startswith("team-"):
+                                    child._register_team_room_pass_tool()
+                                active_permission = new_permission
+                                active_requested_tools = list(new_requested)
+                                active_role = new_role
+                            if (
+                                meta_update is not None
+                                or child._team_approval_mode != meta_snapshot["approval_mode"]
+                                or child.allow_web_search != meta_snapshot["allow_web_search"]
+                            ):
+                                child._team_approval_mode = meta_snapshot["approval_mode"]
+                                child.allow_web_search = meta_snapshot["allow_web_search"]
+                                with self._lock:
+                                    self._apply_parent_auto_approve(child, self._records[agent_id])
+
+                        def _checkpoint() -> None:
+                            with self._lock:
+                                live = self._records.get(agent_id)
+                                if live is None:
+                                    return
+                                live["child_session"] = child.to_dict()
+                                live["updated_at"] = _now()
+                                self._save_locked(live)
+                            self._notify_ui(live)
+
+                        notify_state = {"last_notify": -_STREAM_NOTIFY_INTERVAL_SECONDS}
+                        self._ensure_stream(agent_id, reopen=True)
+
+                        def _on_delta(text: str) -> None:
+                            self._record_stream_delta(agent_id, text, notify_state)
+
+                        def _on_status(text: str) -> None:
+                            self._record_stream_status(agent_id, text, notify_state)
+
+                        def _on_block(block: dict[str, Any]) -> None:
+                            self._record_stream_block(agent_id, block, notify_state)
+
+                        child._team_room_passed = False
+                        history_start_len = (
+                            len(child.history) if isinstance(getattr(child, "history", None), list) else 0
                         )
-                    pending_projection = child.pending_confirmation_projection()
-                    published_record: dict[str, Any] | None = None
-                    turn_tool_trace = list(
-                        getattr(response, "tool_trace", None)
-                        or getattr(response, "tool_calls", None)
-                        or []
-                    )
-                    with self._lock:
-                        live = self._records[agent_id]
-                        live["child_session"] = child.to_dict()
-                        live["pending_confirmation"] = (
-                            pending_projection
-                            if pending_projection.get("pending_tools")
-                            else None
+                        is_standing_team_turn = str(
+                            meta_snapshot.get("parent_session_id")
+                            or getattr(getattr(self.parent, "registry", None), "session_id", "")
+                            or ""
+                        ).strip().startswith("team-")
+                        try:
+                            chat_params = inspect.signature(child.chat).parameters
+                        except (TypeError, ValueError):
+                            chat_params = {}
+                        extra_chat_kwargs: dict[str, Any] = {}
+                        if "preserve_todos" in chat_params and is_standing_team_turn:
+                            extra_chat_kwargs["preserve_todos"] = True
+                        if "room_visibility" in chat_params and room_visibility in {"private", "group"}:
+                            extra_chat_kwargs["room_visibility"] = room_visibility
+                        if "room_message_id" in chat_params and turn_message_id:
+                            extra_chat_kwargs["room_message_id"] = turn_message_id
+                        if "room_turn_id" in chat_params and turn_id:
+                            extra_chat_kwargs["room_turn_id"] = turn_id
+
+                        saved_allow_web_search = bool(getattr(child, "allow_web_search", True))
+                        if turn_allow_web_search_override is not None:
+                            child.allow_web_search = turn_allow_web_search_override
+                        turn_pass_callback: Callable[..., None] | None = None
+                        drain_parent_ref = str(meta_snapshot.get("parent_session_id") or "") or drain_parent_ref
+                        try:
+                            if item_type == "confirmation" and isinstance(queued_item, dict):
+                                # Parent may have widened auto-allow while we were paused.
+                                with self._lock:
+                                    self._apply_parent_auto_approve(child, self._records[agent_id])
+                                    if self._hold_unstarted_input_locked(current, runtime, child, queued_item):
+                                        turn_restored = True
+                                        self._clear_streaming_locked(current, finish_stream=True)
+                                        return
+                                    if pass_cb_key:
+                                        turn_pass_callback = self._pass_callbacks.pop((agent_id, pass_cb_key), None)
+                                response = await child.chat(
+                                    "",
+                                    hide_user_message=True,
+                                    confirmation_action=True,
+                                    confirmation=queued_item.get("confirmation"),
+                                    message_source="confirmation",
+                                    message_source_ref=agent_id,
+                                    thinking_enabled=current.get("thinking_enabled"),
+                                    on_delta=_on_delta,
+                                    on_status=_on_status,
+                                    on_block=_on_block,
+                                    on_checkpoint=_checkpoint,
+                                    **extra_chat_kwargs,
+                                )
+                            else:
+                                with self._lock:
+                                    self._apply_parent_auto_approve(child, self._records[agent_id])
+                                if isinstance(queued_item, dict) and item_type == "message":
+                                    turn_text = str(queued_item.get("text") or "")
+                                    turn_attachments = [
+                                        item
+                                        for item in queued_item.get("attachments") or []
+                                        if isinstance(item, dict)
+                                    ]
+                                else:
+                                    turn_text = str(queued_item)
+                                    turn_attachments = []
+                                if meta_update is not None:
+                                    turn_text = (
+                                        "[Typed system event · your team assignment was updated]\n"
+                                        + json.dumps(meta_update, ensure_ascii=False, default=str)
+                                        + "\n\n"
+                                        + turn_text
+                                    )
+                                if not turn_room_context_prepared:
+                                    turn_text = _prepare_team_room_context(
+                                        str(current.get("parent_session_id") or ""),
+                                        agent_id,
+                                        queued_item,
+                                        turn_text,
+                                        input_refs=self._input_refs(queued_item),
+                                        context_provider=ctx_provider,
+                                    )
+                                with self._lock:
+                                    if self._hold_unstarted_input_locked(
+                                        current, runtime, child, queued_item,
+                                        prepared_text=turn_text, attachments=turn_attachments,
+                                    ):
+                                        turn_restored = True
+                                        self._clear_streaming_locked(current, finish_stream=True)
+                                        return
+                                    if pass_cb_key:
+                                        turn_pass_callback = self._pass_callbacks.pop((agent_id, pass_cb_key), None)
+                                response = await child.chat(
+                                    turn_text,
+                                    hide_user_message=True,
+                                    message_source="subagent",
+                                    message_source_ref=agent_id,
+                                    thinking_enabled=current.get("thinking_enabled"),
+                                    attachments=turn_attachments,
+                                    on_delta=_on_delta,
+                                    on_status=_on_status,
+                                    on_block=_on_block,
+                                    on_checkpoint=_checkpoint,
+                                    **extra_chat_kwargs,
+                                )
+                        finally:
+                            if turn_allow_web_search_override is not None:
+                                with self._lock:
+                                    live_rec = self._records.get(agent_id)
+                                    if live_rec is not None:
+                                        live_rec.pop("allow_web_search_override", None)
+                                        restore_val = bool(live_rec.get("allow_web_search", saved_allow_web_search))
+                                    else:
+                                        restore_val = saved_allow_web_search
+                                child.allow_web_search = restore_val
+                        _stamp_turn_history_metadata(
+                            child,
+                            history_start_len,
+                            room_visibility=room_visibility,
+                            turn_message_id=turn_message_id,
+                            turn_id=turn_id,
                         )
-                        if live["pending_confirmation"]:
-                            live["pending_room_visibility"] = room_visibility if room_visibility in {"private", "group"} else "group"
+                        pending_projection = child.pending_confirmation_projection()
+                        published_record: dict[str, Any] | None = None
+                        new_handoffs: dict[str, list[Any]] = {}
+                        turn_tool_trace = list(
+                            getattr(response, "tool_trace", None)
+                            or getattr(response, "tool_calls", None)
+                            or []
+                        )
+                        response_status = str(response.status or "")
+                        turn_awaiting_confirmation = response_status == "awaiting_confirmation"
+                        turn_denied_cancel = response_status == "cancelled"
+                        with self._lock:
+                            pause_requested = bool(runtime.get("pause_requested"))
+                        turn_paused_for_interjection = (
+                            response_status == "paused_for_interjection" and not pause_requested
+                        )
+                        if turn_paused_for_interjection:
+                            _hide_interjected_assistant_rows(child, history_start_len)
+                        will_resume_confirmation = False
+                        with self._lock:
+                            live = self._records[agent_id]
+                            live["child_session"] = child.to_dict()
+                            stopped_by_cancel = bool(
+                                runtime["cancel_event"].is_set()
+                                or runtime.get("close_requested")
+                                or self._shutdown
+                            )
+                            if stopped_by_cancel:
+                                live["pending_confirmation"] = None
+                                live.pop("pending_room_visibility", None)
+                                live.pop("pending_room_meta", None)
+                                turn_pass_callback = None
+                            else:
+                                live["pending_confirmation"] = (
+                                    pending_projection
+                                    if pending_projection.get("pending_tools")
+                                    else None
+                                )
+                                if live["pending_confirmation"]:
+                                    will_resume_confirmation = turn_awaiting_confirmation
+                                    saved_vis = (
+                                        room_visibility if room_visibility in {"private", "group"} else ""
+                                    )
+                                    saved_meta: dict[str, Any] = {}
+                                    if saved_vis:
+                                        live["pending_room_visibility"] = saved_vis
+                                        saved_meta["visibility"] = saved_vis
+                                    else:
+                                        live.pop("pending_room_visibility", None)
+                                    if turn_id:
+                                        saved_meta["turn_id"] = turn_id
+                                    if turn_message_id:
+                                        saved_meta["message_id"] = turn_message_id
+                                    if turn_hop_count is not None:
+                                        saved_meta["room_hop_count"] = max(0, int(turn_hop_count))
+                                    if turn_allow_web_search_override is not None:
+                                        saved_meta["allow_web_search_override"] = bool(
+                                            turn_allow_web_search_override
+                                        )
+                                    if pass_cb_key and turn_pass_callback is not None:
+                                        self._pass_callbacks[(agent_id, pass_cb_key)] = turn_pass_callback
+                                        saved_meta["pass_callback_id"] = pass_cb_key
+                                    live["pending_room_meta"] = saved_meta
+                                else:
+                                    live.pop("pending_room_visibility", None)
+                                    live.pop("pending_room_meta", None)
+                                    if turn_awaiting_confirmation or turn_denied_cancel:
+                                        turn_pass_callback = None
+                            if (
+                                str(response.text or "").strip()
+                                and not stopped_by_cancel
+                                and not getattr(child, "_team_room_passed", False)
+                                and not turn_paused_for_interjection
+                                and not turn_awaiting_confirmation
+                                and not turn_denied_cancel
+                            ):
+                                live["summary"] = _summary(response.text)
+                            live["stopped_reason"] = response_status
+                            live["tool_calls"] = int(live.get("tool_calls") or 0) + len(turn_tool_trace)
+                            new_handoffs = _merge_structured_handoffs(live, turn_tool_trace)
+                            live["updated_at"] = _now()
+                            live.pop("active_turn_id", None)
+                            self._clear_streaming_locked(live, finish_stream=True)
+                            self._finish_input_refs_locked(live)
+                            self._append_event_locked(
+                                live,
+                                "turn_completed",
+                                {
+                                    "status": response_status,
+                                    "tool_calls": live["tool_calls"],
+                                },
+                            )
+                            self._save_locked(live)
+                            published_record = self._projection(live)
+                        parent_session_ref = str((published_record or {}).get("parent_session_id") or "")
+                        drain_parent_ref = parent_session_ref or drain_parent_ref
+                        member_role = str((published_record or {}).get("role") or "member")
+                        if new_handoffs:
+                            self._emit_handoffs(parent_session_ref, agent_id, member_role, new_handoffs)
+                        # Re-check cancel/halted/closed state right before publishing
+                        # to eliminate post-stop publish races.
+                        with self._lock:
+                            out_publisher = self._output_publisher
+                            check_live = self._records.get(agent_id)
+                            halted_or_closed = (
+                                check_live is None
+                                or str(check_live.get("status") or "") in {"closing", "closed"}
+                                or bool(runtime["cancel_event"].is_set())
+                                or bool(runtime.get("close_requested"))
+                                or bool(self._shutdown)
+                            )
+                        turn_cancelled = bool(
+                            getattr(child, "_cancel_requested", False)
+                            or halted_or_closed
+                        )
+                        room_passed = bool(getattr(child, "_team_room_passed", False))
+                        will_publish = (
+                            not turn_cancelled
+                            and not turn_paused_for_interjection
+                            and not turn_denied_cancel
+                            and not room_passed
+                            and bool(str(response.text or "").strip())
+                        )
+                        self._notify_ui(
+                            published_record,
+                            event_kind="room_message" if will_publish else "member_status",
+                        )
+                        if not turn_cancelled and not turn_paused_for_interjection and not turn_denied_cancel:
+                            if room_passed:
+                                self._emit_room_pass(
+                                    parent_session_ref,
+                                    agent_id,
+                                    member_role,
+                                    turn_id=turn_id,
+                                    visibility=room_visibility,
+                                    pass_callback=turn_pass_callback,
+                                )
+                            elif str(response.text or "").strip():
+                                if turn_awaiting_confirmation:
+                                    _publish_team_room_output(
+                                        parent_session_ref,
+                                        agent_id,
+                                        member_role,
+                                        str(response.text or ""),
+                                        room_visibility,
+                                        room_hop_count=turn_hop_count,
+                                        turn_id="",
+                                        message_id="",
+                                        skip_routing=True,
+                                        keep_reply_scope=will_resume_confirmation,
+                                        output_publisher=out_publisher,
+                                    )
+                                    if not will_resume_confirmation:
+                                        self._emit_drain_reply_scopes(
+                                            parent_session_ref,
+                                            agent_id,
+                                            turn_id=turn_id,
+                                            visibility=room_visibility,
+                                        )
+                                else:
+                                    _publish_team_room_output(
+                                        parent_session_ref,
+                                        agent_id,
+                                        member_role,
+                                        str(response.text or ""),
+                                        room_visibility,
+                                        room_hop_count=turn_hop_count,
+                                        turn_id=turn_id,
+                                        message_id=turn_message_id,
+                                        output_publisher=out_publisher,
+                                    )
+                            elif not will_resume_confirmation:
+                                self._emit_drain_reply_scopes(
+                                    parent_session_ref,
+                                    agent_id,
+                                    turn_id=turn_id,
+                                    visibility=room_visibility,
+                                )
                         else:
-                            live.pop("pending_room_visibility", None)
-                        if str(response.text or "").strip() and not getattr(child, "_team_room_passed", False):
-                            live["summary"] = _summary(response.text)
-                        live["stopped_reason"] = str(response.status or "")
-                        live["tool_calls"] = int(live.get("tool_calls") or 0) + len(turn_tool_trace)
-                        _merge_structured_handoffs(live, turn_tool_trace)
-                        live["updated_at"] = _now()
-                        self._clear_streaming_locked(live, finish_stream=True)
-                        self._finish_input_refs_locked(live)
-                        self._append_event_locked(
-                            live,
-                            "turn_completed",
-                            {
-                                "status": str(response.status or ""),
-                                "tool_calls": live["tool_calls"],
-                            },
-                        )
-                        self._save_locked(live)
-                        published_record = self._projection(live)
-                    self._notify_ui(published_record)
-                    # A lead "stop everyone" cancel must not still post the
-                    # partial reply into the room and wake the next turn.
-                    turn_cancelled = bool(
-                        getattr(child, "_cancel_requested", False)
-                        or runtime["cancel_event"].is_set()
-                        or runtime.get("close_requested")
-                    )
-                    room_passed = bool(getattr(child, "_team_room_passed", False))
-                    if not turn_cancelled and not room_passed:
-                        _publish_team_room_output(
-                            str((published_record or {}).get("parent_session_id") or ""),
-                            agent_id,
-                            str((published_record or {}).get("role") or "member"),
-                            str(response.text or ""),
-                            room_visibility,
-                        )
+                            self._emit_drain_reply_scopes(
+                                parent_session_ref,
+                                agent_id,
+                                turn_id=turn_id,
+                                visibility=room_visibility,
+                            )
+                        turn_settled = True
+                    except BaseException:
+                        if popped and not turn_settled and not turn_restored:
+                            self._emit_drain_reply_scopes(
+                                drain_parent_ref,
+                                agent_id,
+                                turn_id=turn_id,
+                                visibility=room_visibility,
+                            )
+                        raise
                     # Publishing can synchronously queue a peer reply or a new
                     # leader command. Read the queue again after that callback,
                     # rather than trusting a pre-publication snapshot.
@@ -2010,6 +2816,7 @@ class AgentThreadManager:
                 record = self._records[agent_id]
                 record["completed_at"] = _now()
                 if runtime.get("close_requested"):
+                    self._drop_pass_callbacks_locked(agent_id)
                     self._set_status_locked(record, "closed", "Closed by parent", event_type="agent_closed")
                 elif runtime.get("pause_requested"):
                     self._set_status_locked(
@@ -2019,6 +2826,8 @@ class AgentThreadManager:
                         event_type="agent_paused",
                     )
                 elif runtime["cancel_event"].is_set() or self._shutdown:
+                    if not self._shutdown:
+                        self._drop_pass_callbacks_locked(agent_id)
                     self._set_status_locked(
                         record,
                         "paused" if self._shutdown else "closed",
@@ -2041,32 +2850,45 @@ class AgentThreadManager:
                 elif str(record.get("stopped_reason") or "") in _SUCCESS_RESPONSE_STATUSES:
                     self._set_status_locked(record, "completed", "Child Agent completed", event_type="agent_completed")
                 else:
+                    self._drop_pass_callbacks_locked(agent_id)
                     reason = str(record.get("stopped_reason") or "unknown response status")
                     self._set_status_locked(record, "failed", f"Child Agent stopped: {reason}", event_type="agent_failed")
         except asyncio.CancelledError:
             with self._lock:
                 record = self._records.get(agent_id)
-                if record is not None and record.get("status") in _ACTIVE_STATES:
-                    record["completed_at"] = _now()
-                    is_pause = bool(
-                        runtime.get("pause_requested") and not runtime.get("close_requested")
-                    )
-                    target = "paused" if (self._shutdown or is_pause) else "closed"
-                    record["stopped_reason"] = (
-                        "application_shutdown"
-                        if self._shutdown
-                        else ("halted" if is_pause else "cancelled")
-                    )
-                    self._set_status_locked(
-                        record,
-                        target,
-                        (
-                            "Application stopped; resume explicitly"
+                if record is not None:
+                    record.pop("active_input_refs", None)
+                    record.pop("active_input_ref", None)
+                    record.pop("active_turn_id", None)
+                    record.pop("allow_web_search_override", None)
+                    record.pop("pending_room_visibility", None)
+                    record.pop("pending_room_meta", None)
+                    self._drop_pass_callbacks_locked(agent_id)
+                    if record.get("status") in _ACTIVE_STATES:
+                        record["completed_at"] = _now()
+                        is_pause = bool(
+                            runtime.get("pause_requested") and not runtime.get("close_requested")
+                        )
+                        target = "paused" if (self._shutdown or is_pause) else "closed"
+                        record["stopped_reason"] = (
+                            "application_shutdown"
                             if self._shutdown
-                            else ("Stopped by lead" if is_pause else "Closed by parent")
-                        ),
-                        event_type="agent_paused" if target == "paused" else "agent_closed",
-                    )
+                            else ("halted" if is_pause else "cancelled")
+                        )
+                        self._set_status_locked(
+                            record,
+                            target,
+                            (
+                                "Application stopped; resume explicitly"
+                                if self._shutdown
+                                else ("Stopped by lead" if is_pause else "Closed by parent")
+                            ),
+                            event_type="agent_paused" if target == "paused" else "agent_closed",
+                        )
+                    else:
+                        if record.get("pending_confirmation"):
+                            record["pending_confirmation"] = None
+                        self._save_locked(record)
         except Exception as exc:
             log.exception("child-Agent %s failed", agent_id)
             with self._lock:
@@ -2075,6 +2897,8 @@ class AgentThreadManager:
                     record["completed_at"] = _now()
                     record["summary"] = _summary(exc)
                     record["stopped_reason"] = "error"
+                    record.pop("active_turn_id", None)
+                    self._drop_pass_callbacks_locked(agent_id)
                     self._set_status_locked(record, "failed", str(exc), event_type="agent_failed")
         finally:
             runtime["child"] = None
@@ -2127,15 +2951,26 @@ class AgentThreadManager:
             )
             if runtime_config is None:
                 raise RuntimeError(f"external Agent runtime is unavailable: {runtime_id}")
+            active_role = str(record.get("role") or "")
+            parent_sid = str(
+                record.get("parent_session_id")
+                or getattr(getattr(self.parent, "registry", None), "session_id", "")
+                or ""
+            ).strip()
             child_registry = _child_registry(
                 self.parent,
                 permission=permission,
                 requested_tools=requested_tools,
                 session_id=str(record.get("child_session_id") or agent_id),
+                parent_session_id=parent_sid,
+                agent_id=agent_id,
+                role_name=active_role,
             )
             active_permission = permission
             active_requested_tools = sorted(requested_tools)
             child = self._restore_child(record, None, child_registry)
+            if not getattr(child, "_parent_session_id", ""):
+                child._parent_session_id = parent_sid
             runtime["child"] = child
             confirmation_broker = ConfirmationBroker()
             runtime["confirmation_broker"] = confirmation_broker
@@ -2235,17 +3070,47 @@ class AgentThreadManager:
 
             def _on_pending(_: dict[str, Any]) -> None:
                 projection = child.pending_confirmation_projection()
+                stopped = False
                 with self._lock:
                     live = self._records.get(agent_id)
                     if live is None:
                         return
-                    live["pending_confirmation"] = projection
-                    live["pending_room_visibility"] = str(runtime.get("room_visibility") or "group")
-                    self._set_status_locked(
-                        live,
-                        "paused",
-                        "External child Agent requires tool confirmation",
-                        event_type="agent_paused",
+                    cancel_event = runtime.get("cancel_event")
+                    stopped = bool(
+                        runtime.get("pause_requested")
+                        or runtime.get("close_requested")
+                        or (cancel_event is not None and cancel_event.is_set())
+                        or self._shutdown
+                    )
+                    if not stopped:
+                        live["pending_confirmation"] = projection
+                        saved_vis = str(runtime.get("room_visibility") or "").strip().lower()
+                        if saved_vis not in {"private", "group"}:
+                            saved_vis = ""
+                        if saved_vis:
+                            live["pending_room_visibility"] = saved_vis
+                        else:
+                            live.pop("pending_room_visibility", None)
+                        room_meta = runtime.get("room_meta")
+                        if isinstance(room_meta, dict):
+                            next_meta = dict(room_meta)
+                            if saved_vis:
+                                next_meta["visibility"] = saved_vis
+                            else:
+                                next_meta.pop("visibility", None)
+                            live["pending_room_meta"] = next_meta
+                        else:
+                            live["pending_room_meta"] = {"visibility": saved_vis} if saved_vis else {}
+                        self._set_status_locked(
+                            live,
+                            "paused",
+                            "External child Agent requires tool confirmation",
+                            event_type="agent_paused",
+                        )
+                if stopped:
+                    self._cancel_external_confirmation(
+                        (confirmation_broker, str(runtime.get("child_session_id") or agent_id), child),
+                        action="pending",
                     )
 
             token = tool_broker.register_session(
@@ -2261,7 +3126,7 @@ class AgentThreadManager:
             used_pool = False
 
             async def _run_turns() -> None:
-                nonlocal child_registry, active_permission, active_requested_tools, used_pool
+                nonlocal child_registry, active_permission, active_requested_tools, active_role, used_pool
                 previous_binding = child.runtime_binding
                 if previous_binding.runtime_id != runtime_id:
                     previous_binding = SessionRuntimeBinding(runtime_id=runtime_id)
@@ -2278,268 +3143,530 @@ class AgentThreadManager:
                 while True:
                     meta_update: dict[str, Any] | None = None
                     meta_snapshot: dict[str, Any] = {}
-                    with self._lock:
-                        live = self._records[agent_id]
-                        pending = live.setdefault("pending_inputs", [])
-                        if (
-                            runtime["cancel_event"].is_set()
-                            or self._shutdown
-                            or runtime.get("pause_requested")
-                            or runtime.get("close_requested")
-                            or not pending
-                        ):
-                            return
-                        raw_meta = live.pop("metadata_update_pending", None)
-                        if isinstance(raw_meta, dict) and raw_meta:
-                            meta_update = raw_meta
-                        meta_snapshot = {
-                            "permission": str(live.get("permission") or "readonly"),
-                            "requested_tools": sorted(live.get("requested_tools") or []),
-                            "approval_mode": str(live.get("approval_mode") or "leader_auto"),
-                            "allow_web_search": bool(live.get("allow_web_search", True)),
-                            "parent_session_id": str(live.get("parent_session_id") or ""),
-                        }
-                        queued_item = pending.pop(0)
-                        room_visibility = (
-                            str(queued_item.get("room_visibility") or "")
-                            if isinstance(queued_item, dict) else ""
-                        )
-                        runtime["room_visibility"] = (
-                            room_visibility if room_visibility in {"private", "group"} else "group"
-                        )
-                        live["active_input_refs"] = self._input_refs(queued_item)
-                        prompt = (
-                            str(queued_item.get("text") or "")
-                            if isinstance(queued_item, dict) else str(queued_item)
-                        )
-                        turn_attachments = (
-                            list(queued_item.get("attachments") or [])
-                            if isinstance(queued_item, dict) else []
-                        )
-                        live["active_input_ref"] = (
-                            str(queued_item.get("input_ref") or "")
-                            if isinstance(queued_item, dict) else ""
-                        )
-                        live["pending_input_count"] = len(pending)
-                        self._append_event_locked(
-                            live,
-                            "input_accepted",
-                            {"remaining": len(pending)},
-                        )
-                        self._save_locked(live)
-
-                    if meta_snapshot:
-                        new_permission = meta_snapshot["permission"]
-                        new_requested = meta_snapshot["requested_tools"]
-                        if new_permission != active_permission or new_requested != active_requested_tools:
-                            new_registry = _child_registry(
-                                self.parent,
-                                permission=new_permission,
-                                requested_tools=new_requested,
-                                session_id=child_registry.session_id,
-                            )
-                            for name in _AGENT_CONTROL_TOOLS:
-                                new_registry._tools.pop(name, None)
-                            child_registry = new_registry
-                            child.registry = new_registry
-                            if meta_snapshot["parent_session_id"].startswith("team-"):
-                                child._register_team_room_pass_tool()
-                            active_permission = new_permission
-                            active_requested_tools = list(new_requested)
-                        if (
-                            meta_update is not None
-                            or child._team_approval_mode != meta_snapshot["approval_mode"]
-                            or child.allow_web_search != meta_snapshot["allow_web_search"]
-                        ):
-                            child._team_approval_mode = meta_snapshot["approval_mode"]
-                            child.allow_web_search = meta_snapshot["allow_web_search"]
-                            with self._lock:
-                                self._apply_parent_auto_approve(child, self._records[agent_id])
-                        if meta_update is not None:
-                            prompt = (
-                                "[Typed system event · your team assignment was updated]\n"
-                                + json.dumps(meta_update, ensure_ascii=False, default=str)
-                                + "\n\n"
-                                + prompt
-                            )
-
-                    notify_state = {"last_notify": -_STREAM_NOTIFY_INTERVAL_SECONDS}
-                    self._ensure_stream(agent_id, reopen=True)
-
-                    def _on_update(update: dict[str, Any]) -> None:
-                        if not isinstance(update, dict):
-                            return
-                        kind = str(update.get("sessionUpdate") or "")
-                        if kind == "agent_message_chunk":
-                            content = update.get("content")
-                            delta_text = (
-                                str(content.get("text") or "")
-                                if isinstance(content, dict) and content.get("type") == "text"
-                                else ""
-                            )
-                            if delta_text:
-                                self._record_stream_delta(agent_id, delta_text, notify_state)
-                            return
-                        with self._lock:
-                            current = self._records.get(agent_id)
-                            if current is None:
-                                return
-                            self._append_event_locked(current, "acp_update", update)
-                            current["updated_at"] = _now()
-                            self._save_locked(current)
-                        if kind in {"tool_call", "tool_call_update"}:
-                            title = str(update.get("title") or update.get("name") or "")
-                            label = f"工具调用：{title}" if title else kind
-                            self._record_stream_status(agent_id, label, notify_state)
-
-                    def _on_active(active: Any) -> None:
-                        runtime["acp_turn"] = active
-                        if (
-                            runtime["cancel_event"].is_set() or self._shutdown
-                            or runtime.get("pause_requested") or runtime.get("close_requested")
-                        ):
-                            active.request_cancel()
-
-                    prompt = _prepare_team_room_context(
-                        str(live.get("parent_session_id") or ""),
-                        agent_id,
-                        queued_item,
-                        prompt,
-                        input_refs=self._input_refs(queued_item),
-                    )
-                    note = (
-                        acp_workspace_instruction(cwd, project=parent_is_project)
-                        if not binding.acp_session_id
-                        else ""
-                    )
-                    permission_handler = tool_broker.permission_handler(token)
-                    with self._lock:
-                        if self._hold_unstarted_input_locked(
-                            live,
-                            runtime,
-                            child,
-                            queued_item,
-                            prepared_text=prompt,
-                            attachments=turn_attachments,
-                        ):
-                            self._clear_streaming_locked(live, finish_stream=True)
-                            return
-                    from argusai.core.assistant.engagement import normalize_engagement
-
-                    greenlight = bool(normalize_engagement(child.engagement_declaration))
-                    acp_kwargs: dict[str, Any] = {
-                        "message": note + prompt,
-                        "attachments": turn_attachments,
-                        "cwd": cwd,
-                        "on_update": _on_update,
-                        "on_active": _on_active,
-                        "on_permission": permission_handler,
-                        "mcp_servers": [mcp_server],
-                        "host_instruction": (
-                            acp_host_instruction(
-                                greenlight_active=greenlight,
-                                allow_web_search=bool(getattr(child, "allow_web_search", False)),
-                            )
-                            + "\n[ArgusAI delegated role]\n"
-                            "You are a delegated child Agent or team member, not the main conversation Agent. "
-                            "Follow the assigned specialist role, objective and capability projection. "
-                            "Report findings and evidence to the parent or team; do not broaden the task or delegate further."
-                        ),
-                        "user_habits": profile_prompt_summary(settings_mgr.get()),
-                        "timeout_seconds": _SUBAGENT_TIMEOUT_SECONDS,
-                        "continuation_session": child,
-                        "greenlight_active": greenlight,
-                    }
+                    popped = False
+                    turn_settled = False
+                    turn_restored = False
+                    turn_drain_state = {"drained": False}
+                    turn_id = ""
+                    room_visibility = ""
+                    drain_parent_ref = ""
                     try:
-                        acp_sig = inspect.signature(run_acp_turn).parameters
-                    except (TypeError, ValueError):
-                        acp_sig = {}
-                    if "pool_key" in acp_sig and "keep_alive" in acp_sig:
-                        acp_kwargs["pool_key"] = agent_id
-                        acp_kwargs["keep_alive"] = True
-                        used_pool = True
-                    result = await run_acp_turn(runtime_config, binding, **acp_kwargs)
-                    runtime["acp_turn"] = None
-                    if result.acp_session_id:
-                        options = tuple(
-                            dict(item)
-                            for item in list(result.config_options or [])
-                            if isinstance(item, dict)
-                        )
-                        binding = replace(
-                            binding,
-                            acp_session_id=result.acp_session_id,
-                            locked=True,
-                            acp_config=dict(binding.acp_config or {}),
-                            acp_config_options=options or binding.acp_config_options,
-                            acp_prompt_capabilities=dict(
-                                getattr(result, "prompt_capabilities", binding.acp_prompt_capabilities) or {}
-                            ),
-                            acp_host_context=dict(
-                                getattr(result, "host_context", binding.acp_host_context) or {}
-                            ),
-                        )
-                    child.runtime_binding = binding
-                    updates_list = list(getattr(result, "updates", None) or [])
-                    turn_tool_calls = sum(
-                        1
-                        for item in updates_list
-                        if isinstance(item, dict) and item.get("sessionUpdate") == "tool_call"
-                    )
-                    published_record: dict[str, Any] | None = None
-                    with self._lock:
-                        current = self._records[agent_id]
-                        current["acp_session_id"] = binding.acp_session_id
-                        current["child_session"] = child.to_dict()
-                        current["summary"] = _summary(result.text or result.error)
-                        current["stopped_reason"] = result.stop_reason or result.error_code
-                        current["tool_calls"] = int(current.get("tool_calls") or 0) + turn_tool_calls
-                        turn_usage = getattr(result, "usage", None)
-                        if isinstance(turn_usage, dict) and turn_usage:
-                            current["acp_token_usage"] = _merge_token_usage(
-                                current.get("acp_token_usage"), turn_usage
+                        with self._lock:
+                            live = self._records[agent_id]
+                            drain_parent_ref = str(live.get("parent_session_id") or "")
+                            pending = live.setdefault("pending_inputs", [])
+                            if (
+                                runtime["cancel_event"].is_set()
+                                or self._shutdown
+                                or runtime.get("pause_requested")
+                                or runtime.get("close_requested")
+                                or not pending
+                            ):
+                                return
+                            raw_meta = live.pop("metadata_update_pending", None)
+                            if isinstance(raw_meta, dict) and raw_meta:
+                                meta_update = raw_meta
+                            meta_snapshot = {
+                                "permission": str(live.get("permission") or "readonly"),
+                                "requested_tools": sorted(live.get("requested_tools") or []),
+                                "approval_mode": str(live.get("approval_mode") or "leader_auto"),
+                                "allow_web_search": bool(live.get("allow_web_search", True)),
+                                "parent_session_id": str(live.get("parent_session_id") or ""),
+                                "role": str(live.get("role") or ""),
+                            }
+                            ctx_provider = self._context_provider
+                            queued_item = pending.pop(0)
+                            popped = True
+                            room_visibility = (
+                                str(queued_item.get("room_visibility") or "").strip().lower()
+                                if isinstance(queued_item, dict) else ""
                             )
-                        _merge_structured_handoffs(current, updates_list)
-                        current["pending_confirmation"] = None
-                        current.pop("pending_room_visibility", None)
-                        current["updated_at"] = _now()
-                        self._clear_streaming_locked(current, finish_stream=True)
-                        self._finish_input_refs_locked(current)
-                        self._append_event_locked(
-                            current,
-                            "turn_completed",
-                            {
-                                "status": "done" if result.ok else result.error_code,
-                                "tool_calls": current["tool_calls"],
-                            },
+                            turn_hop_count = (
+                                queued_item.get("room_hop_count")
+                                if isinstance(queued_item, dict) and queued_item.get("room_hop_count") is not None
+                                else None
+                            )
+                            turn_id = (
+                                str(queued_item.get("turn_id") or "").strip()
+                                if isinstance(queued_item, dict) else ""
+                            )
+                            turn_message_id = (
+                                str(queued_item.get("message_id") or "").strip()
+                                if isinstance(queued_item, dict) else ""
+                            )
+                            turn_room_context_prepared = bool(
+                                isinstance(queued_item, dict) and queued_item.get("room_context_prepared")
+                            )
+                            raw_web_override = (
+                                queued_item.get("allow_web_search_override")
+                                if isinstance(queued_item, dict) else None
+                            )
+                            turn_allow_web_search_override = (
+                                bool(raw_web_override) if raw_web_override is not None else None
+                            )
+                            pass_cb_key = (
+                                str(queued_item.get("pass_callback_id") or "").strip()
+                                if isinstance(queued_item, dict) else ""
+                            )
+                            runtime["room_visibility"] = (
+                                room_visibility if room_visibility in {"private", "group"} else ""
+                            )
+                            acp_room_meta: dict[str, Any] = {}
+                            if runtime["room_visibility"]:
+                                acp_room_meta["visibility"] = runtime["room_visibility"]
+                            if turn_id:
+                                acp_room_meta["turn_id"] = turn_id
+                            if turn_message_id:
+                                acp_room_meta["message_id"] = turn_message_id
+                            if turn_hop_count is not None:
+                                acp_room_meta["room_hop_count"] = max(0, int(turn_hop_count))
+                            if turn_allow_web_search_override is not None:
+                                acp_room_meta["allow_web_search_override"] = bool(
+                                    turn_allow_web_search_override
+                                )
+                            runtime["room_meta"] = acp_room_meta
+                            if turn_allow_web_search_override is not None:
+                                live["allow_web_search_override"] = turn_allow_web_search_override
+                            else:
+                                live.pop("allow_web_search_override", None)
+                            if room_visibility in {"private", "group"}:
+                                live["streaming_visibility"] = room_visibility
+                            else:
+                                live.pop("streaming_visibility", None)
+                            live["active_turn_id"] = turn_id
+                            live["active_input_refs"] = self._input_refs(queued_item)
+                            prompt = (
+                                str(queued_item.get("text") or "")
+                                if isinstance(queued_item, dict) else str(queued_item)
+                            )
+                            turn_attachments = (
+                                list(queued_item.get("attachments") or [])
+                                if isinstance(queued_item, dict) else []
+                            )
+                            live["active_input_ref"] = (
+                                str(queued_item.get("input_ref") or "")
+                                if isinstance(queued_item, dict) else ""
+                            )
+                            live["pending_input_count"] = len(pending)
+                            self._append_event_locked(
+                                live,
+                                "input_accepted",
+                                {"remaining": len(pending)},
+                            )
+                            self._save_locked(live)
+
+                        if meta_snapshot:
+                            new_permission = meta_snapshot["permission"]
+                            new_requested = meta_snapshot["requested_tools"]
+                            new_role = meta_snapshot["role"]
+                            resolved_parent_sid = str(
+                                meta_snapshot["parent_session_id"]
+                                or getattr(getattr(self.parent, "registry", None), "session_id", "")
+                                or ""
+                            ).strip()
+                            if (
+                                new_permission != active_permission
+                                or new_requested != active_requested_tools
+                                or new_role != active_role
+                            ):
+                                new_registry = _child_registry(
+                                    self.parent,
+                                    permission=new_permission,
+                                    requested_tools=new_requested,
+                                    session_id=child_registry.session_id,
+                                    parent_session_id=resolved_parent_sid,
+                                    agent_id=agent_id,
+                                    role_name=new_role,
+                                )
+                                for name in _AGENT_CONTROL_TOOLS:
+                                    new_registry._tools.pop(name, None)
+                                child_registry = new_registry
+                                child.registry = new_registry
+                                child._parent_session_id = resolved_parent_sid
+                                if resolved_parent_sid.startswith("team-"):
+                                    child._register_team_room_pass_tool()
+                                active_permission = new_permission
+                                active_requested_tools = list(new_requested)
+                                active_role = new_role
+                            if (
+                                meta_update is not None
+                                or child._team_approval_mode != meta_snapshot["approval_mode"]
+                                or child.allow_web_search != meta_snapshot["allow_web_search"]
+                            ):
+                                child._team_approval_mode = meta_snapshot["approval_mode"]
+                                child.allow_web_search = meta_snapshot["allow_web_search"]
+                                with self._lock:
+                                    self._apply_parent_auto_approve(child, self._records[agent_id])
+                            if meta_update is not None:
+                                prompt = (
+                                    "[Typed system event · your team assignment was updated]\n"
+                                    + json.dumps(meta_update, ensure_ascii=False, default=str)
+                                    + "\n\n"
+                                    + prompt
+                                )
+
+                        notify_state = {"last_notify": -_STREAM_NOTIFY_INTERVAL_SECONDS}
+                        self._ensure_stream(agent_id, reopen=True)
+
+                        def _on_update(update: dict[str, Any]) -> None:
+                            if not isinstance(update, dict):
+                                return
+                            kind = str(update.get("sessionUpdate") or "")
+                            if kind == "agent_message_chunk":
+                                content = update.get("content")
+                                delta_text = (
+                                    str(content.get("text") or "")
+                                    if isinstance(content, dict) and content.get("type") == "text"
+                                    else ""
+                                )
+                                if delta_text:
+                                    self._record_stream_delta(agent_id, delta_text, notify_state)
+                                return
+                            with self._lock:
+                                current = self._records.get(agent_id)
+                                if current is None:
+                                    return
+                                self._append_event_locked(current, "acp_update", update)
+                                current["updated_at"] = _now()
+                                self._save_locked(current)
+                            if kind in {"tool_call", "tool_call_update"}:
+                                title = str(update.get("title") or update.get("name") or "")
+                                label = f"工具调用：{title}" if title else kind
+                                self._record_stream_status(agent_id, label, notify_state)
+
+                        def _on_active(active: Any) -> None:
+                            runtime["acp_turn"] = active
+                            if (
+                                runtime["cancel_event"].is_set() or self._shutdown
+                                or runtime.get("pause_requested") or runtime.get("close_requested")
+                            ):
+                                active.request_cancel()
+
+                        # Reset sticky team_room_pass flag before every ACP turn.
+                        child._team_room_passed = False
+                        if not turn_room_context_prepared:
+                            prompt = _prepare_team_room_context(
+                                str(live.get("parent_session_id") or ""),
+                                agent_id,
+                                queued_item,
+                                prompt,
+                                input_refs=self._input_refs(queued_item),
+                                context_provider=ctx_provider,
+                            )
+                        note = (
+                            acp_workspace_instruction(cwd, project=parent_is_project)
+                            if not binding.acp_session_id
+                            else ""
                         )
-                        self._save_locked(current)
-                        published_record = self._projection(current)
-                    self._notify_ui(published_record)
-                    turn_cancelled = bool(
-                        getattr(child, "_cancel_requested", False)
-                        or runtime["cancel_event"].is_set()
-                        or runtime.get("close_requested")
-                        or self._shutdown
-                    )
-                    room_passed = bool(getattr(child, "_team_room_passed", False))
-                    if result.ok and not turn_cancelled and not room_passed:
-                        _publish_team_room_output(
-                            str((published_record or {}).get("parent_session_id") or ""),
-                            agent_id,
-                            str((published_record or {}).get("role") or "member"),
-                            str(result.text or ""),
-                            room_visibility,
+                        raw_permission_handler = tool_broker.permission_handler(token)
+
+                        if callable(raw_permission_handler):
+                            def permission_handler(payload: dict[str, Any]) -> str:
+                                verdict = raw_permission_handler(payload)
+                                drain_args: tuple[str, str, str, str] | None = None
+                                with self._lock:
+                                    live_rec = self._records.get(agent_id)
+                                    cancel_event = runtime.get("cancel_event")
+                                    stopped = bool(
+                                        runtime.get("pause_requested")
+                                        or runtime.get("close_requested")
+                                        or (cancel_event is not None and cancel_event.is_set())
+                                        or self._shutdown
+                                    )
+                                    if stopped and verdict in {"allow", "allow_session"}:
+                                        verdict = "deny"
+                                    if live_rec is not None and live_rec.get("pending_confirmation"):
+                                        cur_pending = getattr(child, "_pending", None)
+                                        if not isinstance(cur_pending, dict) or cur_pending.get("external"):
+                                            child._pending = None
+                                        p_meta = (
+                                            live_rec.get("pending_room_meta")
+                                            if isinstance(live_rec.get("pending_room_meta"), dict)
+                                            else {}
+                                        )
+                                        if not stopped:
+                                            drain_args = (
+                                                str(live_rec.get("parent_session_id") or ""),
+                                                agent_id,
+                                                str(p_meta.get("turn_id") or ""),
+                                                str(p_meta.get("visibility") or live_rec.get("pending_room_visibility") or ""),
+                                            )
+                                        live_rec["pending_confirmation"] = None
+                                        live_rec.pop("pending_room_visibility", None)
+                                        live_rec.pop("pending_room_meta", None)
+                                        if not stopped:
+                                            self._append_event_locked(
+                                                live_rec,
+                                                "confirmation_expired",
+                                                {"backend": "acp", "reason": "timeout"},
+                                            )
+                                        if (
+                                            str(live_rec.get("status") or "") == "paused"
+                                            and not stopped
+                                        ):
+                                            self._set_status_locked(
+                                                live_rec,
+                                                "running",
+                                                "External child Agent confirmation timed out",
+                                                event_type="agent_resumed",
+                                            )
+                                        else:
+                                            self._save_locked(live_rec)
+                                            self._notify_ui(live_rec, event_kind="member_status")
+                                if drain_args is not None and not turn_drain_state["drained"]:
+                                    turn_drain_state["drained"] = True
+                                    self._emit_drain_reply_scopes(
+                                        drain_args[0],
+                                        drain_args[1],
+                                        turn_id=drain_args[2],
+                                        visibility=drain_args[3],
+                                    )
+                                return verdict
+                        else:
+                            permission_handler = raw_permission_handler
+
+                        turn_pass_callback: Callable[..., None] | None = None
+                        with self._lock:
+                            if self._hold_unstarted_input_locked(
+                                live,
+                                runtime,
+                                child,
+                                queued_item,
+                                prepared_text=prompt,
+                                attachments=turn_attachments,
+                            ):
+                                turn_restored = True
+                                self._clear_streaming_locked(live, finish_stream=True)
+                                return
+                            if pass_cb_key:
+                                turn_pass_callback = self._pass_callbacks.pop((agent_id, pass_cb_key), None)
+                        from argusai.core.assistant.engagement import normalize_engagement
+
+                        greenlight = bool(normalize_engagement(child.engagement_declaration))
+                        saved_allow_web_search = bool(getattr(child, "allow_web_search", False))
+                        if turn_allow_web_search_override is not None:
+                            child.allow_web_search = turn_allow_web_search_override
+                        drain_parent_ref = str(meta_snapshot.get("parent_session_id") or "") or drain_parent_ref
+                        try:
+                            acp_kwargs: dict[str, Any] = {
+                                "message": note + prompt,
+                                "attachments": turn_attachments,
+                                "cwd": cwd,
+                                "on_update": _on_update,
+                                "on_active": _on_active,
+                                "on_permission": permission_handler,
+                                "mcp_servers": [mcp_server],
+                                "host_instruction": (
+                                    acp_host_instruction(
+                                        greenlight_active=greenlight,
+                                        allow_web_search=bool(getattr(child, "allow_web_search", False)),
+                                    )
+                                    + "\n[ArgusAI delegated role]\n"
+                                    "You are a delegated child Agent or team member, not the main conversation Agent. "
+                                    "Follow the assigned specialist role, objective and capability projection. "
+                                    "Report findings and evidence to the parent or team; do not broaden the task or delegate further."
+                                ),
+                                "user_habits": profile_prompt_summary(settings_mgr.get()),
+                                "timeout_seconds": _SUBAGENT_TIMEOUT_SECONDS,
+                                "continuation_session": child,
+                                "greenlight_active": greenlight,
+                            }
+                            try:
+                                acp_sig = inspect.signature(run_acp_turn).parameters
+                            except (TypeError, ValueError):
+                                acp_sig = {}
+                            if "pool_key" in acp_sig and "keep_alive" in acp_sig:
+                                acp_kwargs["pool_key"] = agent_id
+                                acp_kwargs["keep_alive"] = True
+                                used_pool = True
+                            result = await run_acp_turn(runtime_config, binding, **acp_kwargs)
+                        finally:
+                            if turn_allow_web_search_override is not None:
+                                with self._lock:
+                                    live_rec = self._records.get(agent_id)
+                                    if live_rec is not None:
+                                        live_rec.pop("allow_web_search_override", None)
+                                        restore_val = bool(live_rec.get("allow_web_search", saved_allow_web_search))
+                                    else:
+                                        restore_val = saved_allow_web_search
+                                child.allow_web_search = restore_val
+                        runtime["acp_turn"] = None
+                        if result.acp_session_id:
+                            options = tuple(
+                                dict(item)
+                                for item in list(result.config_options or [])
+                                if isinstance(item, dict)
+                            )
+                            binding = replace(
+                                binding,
+                                acp_session_id=result.acp_session_id,
+                                locked=True,
+                                acp_config=dict(binding.acp_config or {}),
+                                acp_config_options=options or binding.acp_config_options,
+                                acp_prompt_capabilities=dict(
+                                    getattr(result, "prompt_capabilities", binding.acp_prompt_capabilities) or {}
+                                ),
+                                acp_host_context=dict(
+                                    getattr(result, "host_context", binding.acp_host_context) or {}
+                                ),
+                            )
+                        child.runtime_binding = binding
+                        updates_list = list(getattr(result, "updates", None) or [])
+                        turn_tool_calls = sum(
+                            1
+                            for item in updates_list
+                            if isinstance(item, dict) and item.get("sessionUpdate") == "tool_call"
                         )
-                    if not result.ok:
+                        published_record: dict[str, Any] | None = None
+                        new_handoffs: dict[str, list[Any]] = {}
+                        with self._lock:
+                            pause_requested = bool(runtime.get("pause_requested"))
+                            stopped_by_cancel = bool(
+                                runtime["cancel_event"].is_set()
+                                or runtime.get("close_requested")
+                                or self._shutdown
+                            )
+                            turn_paused_for_interjection = (
+                                str(result.stop_reason or "") == "paused_for_interjection"
+                                and not pause_requested
+                            )
+                            current = self._records[agent_id]
+                            current["acp_session_id"] = binding.acp_session_id
+                            current["child_session"] = child.to_dict()
+                            if (
+                                not turn_paused_for_interjection
+                                and not stopped_by_cancel
+                                and not getattr(child, "_team_room_passed", False)
+                            ):
+                                current["summary"] = _summary(result.text or result.error)
+                            current["stopped_reason"] = result.stop_reason or result.error_code
+                            current["tool_calls"] = int(current.get("tool_calls") or 0) + turn_tool_calls
+                            turn_usage = getattr(result, "usage", None)
+                            if isinstance(turn_usage, dict) and turn_usage:
+                                current["acp_token_usage"] = _merge_token_usage(
+                                    current.get("acp_token_usage"), turn_usage
+                                )
+                            new_handoffs = _merge_structured_handoffs(current, updates_list)
+                            current["pending_confirmation"] = None
+                            current.pop("pending_room_visibility", None)
+                            current.pop("pending_room_meta", None)
+                            current.pop("active_turn_id", None)
+                            current["updated_at"] = _now()
+                            self._clear_streaming_locked(current, finish_stream=True)
+                            self._finish_input_refs_locked(current)
+                            event_status = (
+                                "paused_for_interjection"
+                                if turn_paused_for_interjection
+                                else ("done" if result.ok else result.error_code)
+                            )
+                            self._append_event_locked(
+                                current,
+                                "turn_completed",
+                                {
+                                    "status": event_status,
+                                    "tool_calls": current["tool_calls"],
+                                },
+                            )
+                            self._save_locked(current)
+                            published_record = self._projection(current)
+                        parent_session_ref = str((published_record or {}).get("parent_session_id") or "")
+                        drain_parent_ref = parent_session_ref or drain_parent_ref
+                        member_role = str((published_record or {}).get("role") or "member")
+                        if new_handoffs:
+                            self._emit_handoffs(parent_session_ref, agent_id, member_role, new_handoffs)
+                        with self._lock:
+                            out_publisher = self._output_publisher
+                            check_live = self._records.get(agent_id)
+                            halted_or_closed = (
+                                check_live is None
+                                or str(check_live.get("status") or "") in {"closing", "closed"}
+                                or bool(runtime["cancel_event"].is_set())
+                                or bool(runtime.get("close_requested"))
+                                or bool(self._shutdown)
+                            )
+                        turn_cancelled = bool(
+                            getattr(child, "_cancel_requested", False)
+                            or halted_or_closed
+                        )
+                        room_passed = bool(getattr(child, "_team_room_passed", False))
+                        will_publish = (
+                            bool(result.ok)
+                            and not turn_cancelled
+                            and not turn_paused_for_interjection
+                            and not room_passed
+                            and bool(str(result.text or "").strip())
+                        )
+                        self._notify_ui(
+                            published_record,
+                            event_kind="room_message" if will_publish else "member_status",
+                        )
+                        if result.ok and not turn_cancelled and not turn_paused_for_interjection:
+                            if room_passed:
+                                self._emit_room_pass(
+                                    parent_session_ref,
+                                    agent_id,
+                                    member_role,
+                                    turn_id=turn_id,
+                                    visibility=room_visibility,
+                                    pass_callback=turn_pass_callback,
+                                )
+                            elif str(result.text or "").strip():
+                                _publish_team_room_output(
+                                    parent_session_ref,
+                                    agent_id,
+                                    member_role,
+                                    str(result.text or ""),
+                                    room_visibility,
+                                    room_hop_count=turn_hop_count,
+                                    turn_id=turn_id,
+                                    message_id=turn_message_id,
+                                    keep_reply_scope=bool(turn_drain_state["drained"]),
+                                    output_publisher=out_publisher,
+                                )
+                            else:
+                                if not turn_drain_state["drained"]:
+                                    turn_drain_state["drained"] = True
+                                    self._emit_drain_reply_scopes(
+                                        parent_session_ref,
+                                        agent_id,
+                                        turn_id=turn_id,
+                                        visibility=room_visibility,
+                                    )
+                        else:
+                            if not turn_drain_state["drained"]:
+                                turn_drain_state["drained"] = True
+                                self._emit_drain_reply_scopes(
+                                    parent_session_ref,
+                                    agent_id,
+                                    turn_id=turn_id,
+                                    visibility=room_visibility,
+                                )
+                        turn_settled = True
+                        if not result.ok:
+                            if (
+                                str(result.stop_reason or "") == "paused_for_interjection"
+                                or runtime.get("pause_requested")
+                                or runtime.get("close_requested")
+                                or runtime["cancel_event"].is_set()
+                                or self._shutdown
+                            ):
+                                return
+                            raise RuntimeError(result.error or result.error_code)
+                    except BaseException:
                         if (
-                            runtime.get("pause_requested")
-                            or runtime.get("close_requested")
-                            or runtime["cancel_event"].is_set()
-                            or self._shutdown
+                            popped
+                            and not turn_settled
+                            and not turn_restored
+                            and not turn_drain_state["drained"]
                         ):
-                            return
-                        raise RuntimeError(result.error or result.error_code)
+                            turn_drain_state["drained"] = True
+                            self._emit_drain_reply_scopes(
+                                drain_parent_ref,
+                                agent_id,
+                                turn_id=turn_id,
+                                visibility=room_visibility,
+                            )
+                        raise
 
             async def _run_worker() -> None:
                 from argusai.core.assistant.tools import tool_session_override
@@ -2582,17 +3709,24 @@ class AgentThreadManager:
                 record = self._records[agent_id]
                 record["completed_at"] = _now()
                 if runtime.get("close_requested"):
+                    self._drop_pass_callbacks_locked(agent_id)
                     self._set_status_locked(
                         record, "closed", "Closed by parent", event_type="agent_closed",
                     )
                 elif runtime.get("pause_requested") or self._shutdown:
+                    pause_msg = (
+                        "Application stopped; resume explicitly"
+                        if self._shutdown
+                        else ("Cancelled" if runtime["cancel_event"].is_set() else "Paused by parent")
+                    )
                     self._set_status_locked(
-                        record, "paused", "Application stopped; resume explicitly" if self._shutdown else "Paused by parent",
+                        record, "paused", pause_msg,
                         event_type="agent_paused",
                     )
                 elif runtime["cancel_event"].is_set():
+                    self._drop_pass_callbacks_locked(agent_id)
                     self._set_status_locked(record, "closed", "Closed by parent", event_type="agent_closed")
-                elif record.get("pending_inputs"):
+                elif _has_ready_continuation(record):
                     record["completed_at"] = None
                     self._set_status_locked(record, "queued", "Queued for continuation", event_type="agent_resumed")
                 else:
@@ -2602,6 +3736,42 @@ class AgentThreadManager:
                         "External child Agent completed",
                         event_type="agent_completed",
                     )
+        except asyncio.CancelledError:
+            with self._lock:
+                record = self._records.get(agent_id)
+                if record is not None:
+                    record.pop("active_input_refs", None)
+                    record.pop("active_input_ref", None)
+                    record.pop("active_turn_id", None)
+                    record.pop("allow_web_search_override", None)
+                    record.pop("pending_room_visibility", None)
+                    record.pop("pending_room_meta", None)
+                    self._drop_pass_callbacks_locked(agent_id)
+                    if record.get("status") in _ACTIVE_STATES:
+                        record["completed_at"] = _now()
+                        is_pause = bool(
+                            runtime.get("pause_requested") and not runtime.get("close_requested")
+                        )
+                        target = "paused" if (self._shutdown or is_pause) else "closed"
+                        record["stopped_reason"] = (
+                            "application_shutdown"
+                            if self._shutdown
+                            else ("halted" if is_pause else "cancelled")
+                        )
+                        self._set_status_locked(
+                            record,
+                            target,
+                            (
+                                "Application stopped; resume explicitly"
+                                if self._shutdown
+                                else ("Cancelled" if is_pause else "Closed by parent")
+                            ),
+                            event_type="agent_paused" if target == "paused" else "agent_closed",
+                        )
+                    else:
+                        if record.get("pending_confirmation"):
+                            record["pending_confirmation"] = None
+                        self._save_locked(record)
         except Exception as exc:
             log.exception("external child-Agent %s failed", agent_id)
             with self._lock:
@@ -2610,6 +3780,8 @@ class AgentThreadManager:
                     record["completed_at"] = _now()
                     record["summary"] = _summary(exc)
                     record["stopped_reason"] = "error"
+                    record.pop("active_turn_id", None)
+                    self._drop_pass_callbacks_locked(agent_id)
                     self._set_status_locked(record, "failed", str(exc), event_type="agent_failed")
         finally:
             active = runtime.get("acp_turn")
@@ -2635,6 +3807,12 @@ class AgentThreadManager:
         interrupt: bool = True,
         input_ref: str = "",
         coalesce_key: str = "",
+        room_hop_count: int | None = None,
+        room_context_prepared: bool = False,
+        allow_web_search_override: bool | None = None,
+        turn_id: str = "",
+        message_id: str = "",
+        on_pass_callback: Callable[..., None] | None = None,
     ) -> dict[str, Any]:
         """Accept explicit input; peer deliveries may queue without interrupting.
 
@@ -2646,6 +3824,12 @@ class AgentThreadManager:
         text = str(message or "").strip()
         ref = str(input_ref or "").strip()
         batch_key = str(coalesce_key or "").strip()
+        clean_turn_id = str(turn_id or "").strip()
+        clean_message_id = str(message_id or "").strip()
+        clean_hop_count = max(0, int(room_hop_count)) if room_hop_count is not None else None
+        clean_web_override = (
+            bool(allow_web_search_override) if allow_web_search_override is not None else None
+        )
         if len(ref) > 256:
             return {"ok": False, "error": "input_ref exceeds 256 characters"}
         if len(batch_key) > 128:
@@ -2686,11 +3870,13 @@ class AgentThreadManager:
                     "agent": self._projection(record),
                 }
             runtime = self._runtimes.get(safe_id)
-            if not interrupt and (
+            if (
                 self._shutdown
                 or status == "closing"
                 or (runtime and (
-                    runtime.get("close_requested") or runtime["cancel_event"].is_set()
+                    runtime.get("close_requested")
+                    or runtime.get("pause_requested")
+                    or runtime["cancel_event"].is_set()
                 ))
             ):
                 return {"ok": False, "error": "agent is stopping", "agent_id": safe_id}
@@ -2717,7 +3903,23 @@ class AgentThreadManager:
                     + queued_text
                 )
             queued_item: Any = queued_text
-            if attachment_rows or room_visibility in {"private", "group"} or ref or not interrupt:
+            pass_cb_id = ""
+            if callable(on_pass_callback):
+                pass_cb_id = f"pass-{uuid.uuid4().hex}"
+                self._pass_callbacks[(safe_id, pass_cb_id)] = on_pass_callback
+            need_dict = bool(
+                attachment_rows
+                or room_visibility in {"private", "group"}
+                or ref
+                or not interrupt
+                or clean_hop_count is not None
+                or room_context_prepared
+                or clean_web_override is not None
+                or clean_turn_id
+                or clean_message_id
+                or pass_cb_id
+            )
+            if need_dict:
                 queued_item = {
                     "type": "message",
                     "text": queued_text,
@@ -2730,13 +3932,35 @@ class AgentThreadManager:
                     queued_item["input_refs"] = [ref]
                 if batch_key and not interrupt:
                     queued_item["coalesce_key"] = batch_key
+                if clean_hop_count is not None:
+                    queued_item["room_hop_count"] = clean_hop_count
+                if room_context_prepared:
+                    queued_item["room_context_prepared"] = True
+                if clean_web_override is not None:
+                    queued_item["allow_web_search_override"] = clean_web_override
+                if clean_turn_id:
+                    queued_item["turn_id"] = clean_turn_id
+                if clean_message_id:
+                    queued_item["message_id"] = clean_message_id
+                if pass_cb_id:
+                    queued_item["pass_callback_id"] = pass_cb_id
             pending_inputs = record.setdefault("pending_inputs", [])
             previous = pending_inputs[-1] if pending_inputs else None
             coalesced = bool(
                 batch_key and not interrupt
                 and isinstance(previous, dict)
+                and isinstance(queued_item, dict)
                 and previous.get("type") == "message"
                 and not previous.get("room_context_prepared")
+                and not queued_item.get("room_context_prepared")
+                and not previous.get("turn_id")
+                and not clean_turn_id
+                and not previous.get("message_id")
+                and not clean_message_id
+                and not previous.get("pass_callback_id")
+                and not pass_cb_id
+                and previous.get("room_hop_count") == queued_item.get("room_hop_count")
+                and previous.get("allow_web_search_override") == queued_item.get("allow_web_search_override")
                 and previous.get("coalesce_key") == batch_key
                 and previous.get("room_visibility") == queued_item.get("room_visibility")
                 and len(previous.get("attachments") or []) + len(attachment_rows) <= 8
@@ -2809,6 +4033,8 @@ class AgentThreadManager:
             "batch_confirmation_decision",
         }:
             return {"ok": False, "error": "invalid confirmation type"}
+        acp_drain: tuple[str, str, str, str] | None = None
+        acp_error_result: dict[str, Any] | None = None
         with self._lock:
             record = self._records.get(safe_id)
             if record is None:
@@ -2838,31 +4064,154 @@ class AgentThreadManager:
                 child = runtime.get("child")
                 broker = runtime.get("confirmation_broker")
                 child_session_id = str(runtime.get("child_session_id") or "")
+                p_meta = (
+                    record.get("pending_room_meta")
+                    if isinstance(record.get("pending_room_meta"), dict)
+                    else {}
+                )
+                p_turn_id = str(p_meta.get("turn_id") or "")
+                p_vis = str(p_meta.get("visibility") or record.get("pending_room_visibility") or "")
+                p_parent = str(record.get("parent_session_id") or "")
                 if child is None or broker is None or not child_session_id:
-                    return {
+                    record["pending_confirmation"] = None
+                    record.pop("pending_room_visibility", None)
+                    record.pop("pending_room_meta", None)
+                    self._drop_pass_callbacks_locked(safe_id)
+                    self._append_event_locked(record, "confirmation_expired", {"backend": "acp"})
+                    self._save_locked(record)
+                    self._notify_ui(record, event_kind="member_status")
+                    acp_drain = (p_parent, safe_id, p_turn_id, p_vis)
+                    acp_error_result = {
                         "ok": False,
                         "error_code": "external_agent_confirmation_expired",
                         "error": "external child Agent confirmation is no longer active",
                     }
-                resolved = broker.resolve_external(
-                    child_session_id,
-                    child,
-                    decision,
-                    source="gui",
+                else:
+                    cancel_event = runtime.get("cancel_event")
+                    stopped = bool(
+                        runtime.get("pause_requested")
+                        or runtime.get("close_requested")
+                        or (cancel_event is not None and cancel_event.is_set())
+                        or self._shutdown
+                    )
+                    downgraded_allow = False
+                    if stopped:
+                        if decision.get("type") == "batch_confirmation_decision":
+                            decisions_map = decision.get("decisions")
+                            if isinstance(decisions_map, dict):
+                                next_decisions: dict[str, Any] = {}
+                                for k, v in decisions_map.items():
+                                    if str(v or "") in {"allow", "allow_session"}:
+                                        next_decisions[k] = "deny"
+                                        downgraded_allow = True
+                                    else:
+                                        next_decisions[k] = v
+                                decision["decisions"] = next_decisions
+                        elif str(decision.get("verdict") or "") in {"allow", "allow_session"}:
+                            decision["verdict"] = "deny"
+                            downgraded_allow = True
+                        decision.pop("auto_allow_names", None)
+                        decision.pop("auto_allow_permissions", None)
+                    resolved = broker.resolve_external(
+                        child_session_id,
+                        child,
+                        decision,
+                        source="gui",
+                    )
+                    if not resolved or not resolved.get("ok"):
+                        err_code = str(resolved.get("error_code") or "") if isinstance(resolved, dict) else ""
+                        is_still_live_error = err_code in {
+                            "invalid_confirmation",
+                            "confirmation_changed",
+                            "local_confirmation_required",
+                        }
+                        if not is_still_live_error:
+                            cur_pending = getattr(child, "_pending", None)
+                            if not isinstance(cur_pending, dict) or cur_pending.get("external"):
+                                child._pending = None
+                            record["pending_confirmation"] = None
+                            record.pop("pending_room_visibility", None)
+                            record.pop("pending_room_meta", None)
+                            self._drop_pass_callbacks_locked(safe_id)
+                            self._append_event_locked(
+                                record,
+                                "confirmation_expired",
+                                {"backend": "acp", "error_code": err_code or "missing"},
+                            )
+                            if (
+                                str(record.get("status") or "") == "paused"
+                                and runtime.get("acp_turn") is not None
+                                and not stopped
+                            ):
+                                self._set_status_locked(
+                                    record,
+                                    "running",
+                                    "External child Agent confirmation expired",
+                                    event_type="agent_resumed",
+                                )
+                            else:
+                                self._save_locked(record)
+                                self._notify_ui(record, event_kind="member_status")
+                            acp_drain = (p_parent, safe_id, p_turn_id, p_vis)
+                        acp_error_result = resolved or {
+                            "ok": False,
+                            "error": "failed to resolve external child Agent confirmation",
+                        }
+                    else:
+                        record["pending_confirmation"] = None
+                        record.pop("pending_room_visibility", None)
+                        record.pop("pending_room_meta", None)
+                        if not stopped:
+                            self._set_status_locked(
+                                record,
+                                "running",
+                                "External child Agent resumed",
+                                event_type="agent_resumed",
+                            )
+                        else:
+                            self._save_locked(record)
+                            self._notify_ui(record, event_kind="member_status")
+                        if downgraded_allow:
+                            return {
+                                "ok": False,
+                                "error_code": "agent_stopping_or_paused",
+                                "error": "agent is stopping or paused",
+                                "agent": self._projection(record),
+                            }
+                        return {"ok": True, "agent": self._projection(record)}
+        if acp_error_result is not None:
+            if acp_drain is not None:
+                self._emit_drain_reply_scopes(
+                    acp_drain[0],
+                    acp_drain[1],
+                    turn_id=acp_drain[2],
+                    visibility=acp_drain[3],
                 )
-                if not resolved or not resolved.get("ok"):
-                    return resolved or {
-                        "ok": False,
-                        "error": "failed to resolve external child Agent confirmation",
-                    }
-                record["pending_confirmation"] = None
-                self._set_status_locked(
-                    record,
-                    "running",
-                    "External child Agent resumed",
-                    event_type="agent_resumed",
-                )
-                return {"ok": True, "agent": self._projection(record)}
+            return acp_error_result
+        with self._lock:
+            record = self._records.get(safe_id)
+            if record is None:
+                return {"ok": False, "error": "agent not found", "agent_id": safe_id}
+            pending = record.get("pending_confirmation")
+            pending_tools = pending.get("pending_tools") if isinstance(pending, dict) else None
+            if not isinstance(pending_tools, list) or not pending_tools:
+                return {
+                    "ok": False,
+                    "error": "child Agent has no pending confirmation",
+                    "agent_id": safe_id,
+                }
+            expected_id = str(pending_tools[0].get("pending_id") or "")
+            expected_version = int(pending_tools[0].get("version") or 0)
+            if (
+                str(decision.get("pending_id") or "") != expected_id
+                or int(decision.get("version") or 0) != expected_version
+            ):
+                return {
+                    "ok": False,
+                    "error": "stale child-Agent confirmation",
+                    "error_code": "stale_agent_confirmation",
+                }
+            record.pop("peer_resume_blocked", None)
 
             tool_by_call = {
                 str(item.get("id") or ""): str(item.get("name") or "")
@@ -2933,10 +4282,7 @@ class AgentThreadManager:
 
             record.setdefault("pending_inputs", []).insert(
                 0,
-                {
-                    "type": "confirmation", "confirmation": decision,
-                    "room_visibility": str(record.get("pending_room_visibility") or ""),
-                }
+                _build_confirmation_input_item(record, decision),
             )
             record["pending_input_count"] = len(record["pending_inputs"])
             # Clear immediately so Authorize buttons vanish on the next list
@@ -2984,6 +4330,9 @@ class AgentThreadManager:
             if status == "paused":
                 record["peer_resume_blocked"] = True
                 record.pop("waiting_for_slot", None)
+                runtime = self._runtimes.get(safe_id)
+                if runtime is not None:
+                    runtime["pause_requested"] = True
                 self._save_locked(record)
                 return {"ok": True, "agent": self._projection(record), "already_paused": True}
             if status not in _ACTIVE_STATES:
@@ -3029,15 +4378,36 @@ class AgentThreadManager:
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         runtime_to_interrupt: dict[str, Any] | None = None
+        external_cancel: tuple[Any, str, Any] | None = None
+        drain_parent_id = ""
+        drain_turn_ids: list[str] = []
+        drain_clear_untagged = False
+        should_drain = False
         result: dict[str, Any]
         with self._lock:
             record = self._records.get(safe_id)
             if record is None:
                 return {"ok": False, "error": "agent not found", "agent_id": safe_id}
+            drain_parent_id = str(record.get("parent_session_id") or "")
+            collected_ids, has_untagged = self._collect_drain_turn_ids_locked(record)
+            if collected_ids or has_untagged:
+                should_drain = True
+                drain_turn_ids = collected_ids
+                drain_clear_untagged = has_untagged
             record["peer_resume_blocked"] = True
             record.pop("waiting_for_slot", None)
+            record.pop("active_input_refs", None)
+            record.pop("active_input_ref", None)
+            record.pop("active_turn_id", None)
+            record.pop("allow_web_search_override", None)
             record["pending_inputs"] = []
             record["pending_input_count"] = 0
+            record.pop("pending_room_visibility", None)
+            record.pop("pending_room_meta", None)
+            if record.get("pending_confirmation"):
+                record["pending_confirmation"] = None
+                self._append_event_locked(record, "confirmation_cancelled", {"reason": "halt"})
+            self._drop_pass_callbacks_locked(safe_id)
             status = str(record.get("status") or "")
             runtime = self._runtimes.get(safe_id)
             if runtime is None:
@@ -3050,26 +4420,39 @@ class AgentThreadManager:
                     )
                 self._save_locked(record)
                 self._start_waiting_peer_inputs_locked()
-                return {"ok": True, "agent": self._projection(record), "stopped": status in _ACTIVE_STATES or status == "queued"}
-            runtime["pause_requested"] = True
-            runtime["cancel_event"].set()
-            child = runtime.get("child")
-            if child is not None:
-                child.cancel()
-            acp_turn = runtime.get("acp_turn")
-            if acp_turn is not None:
-                try:
-                    acp_turn.request_cancel()
-                except Exception:
-                    log.debug("child-Agent ACP halt failed", exc_info=True)
-            self._set_status_locked(
-                record,
-                "running",
-                "Stopping current reply",
-                event_type="agent_pause_requested",
+                result = {"ok": True, "agent": self._projection(record), "stopped": status in _ACTIVE_STATES or status == "queued"}
+            else:
+                runtime["pause_requested"] = True
+                runtime["cancel_event"].set()
+                child = runtime.get("child")
+                if child is not None:
+                    child.cancel()
+                broker = runtime.get("confirmation_broker")
+                child_session_id = str(runtime.get("child_session_id") or safe_id)
+                if broker is not None and callable(getattr(broker, "cancel_external", None)):
+                    external_cancel = (broker, child_session_id, child)
+                acp_turn = runtime.get("acp_turn")
+                if acp_turn is not None:
+                    try:
+                        acp_turn.request_cancel()
+                    except Exception:
+                        log.debug("child-Agent ACP halt failed", exc_info=True)
+                self._set_status_locked(
+                    record,
+                    "running",
+                    "Stopping current reply",
+                    event_type="agent_pause_requested",
+                )
+                runtime_to_interrupt = runtime
+                result = {"ok": True, "agent": self._projection(record), "stopped": True}
+        self._cancel_external_confirmation(external_cancel, action="halt")
+        if should_drain:
+            self._emit_drain_reply_scopes(
+                drain_parent_id,
+                safe_id,
+                turn_ids=drain_turn_ids,
+                clear_untagged=drain_clear_untagged,
             )
-            runtime_to_interrupt = runtime
-            result = {"ok": True, "agent": self._projection(record), "stopped": True}
         if runtime_to_interrupt is not None:
             self._interrupt_runtime(runtime_to_interrupt)
         return result
@@ -3148,13 +4531,22 @@ class AgentThreadManager:
             objective = str(payload.get("objective", record.get("objective") or "")).strip()
             if not role or not objective:
                 return {"ok": False, "error": "role and objective are required"}
-            prev_approval_mode = str(record.get("approval_mode") or "leader_auto").lower()
-            new_approval_mode = (
-                "manual"
-                if str(payload.get("approval_mode", prev_approval_mode)).lower() == "manual"
-                else "leader_auto"
+            prev_approval_mode = str(record.get("approval_mode") or "leader_auto").strip().lower()
+            if "approval_mode" in payload:
+                new_approval_mode = _normalize_approval_mode(payload.get("approval_mode"))
+                if new_approval_mode is None:
+                    return {"ok": False, "error": "invalid approval_mode"}
+            else:
+                new_approval_mode = (
+                    prev_approval_mode
+                    if prev_approval_mode in {"manual", "leader_auto"}
+                    else "leader_auto"
+                )
+            prev_tools = (
+                set(record.get("requested_tools") or [])
+                if record.get("permission") == "scoped"
+                else set()
             )
-            prev_tools = set(record.get("requested_tools") or [])
             new_tools = set(requested) if permission == "scoped" else set()
             added_high_risk = sorted((new_tools - prev_tools) & _NO_AUTO_APPROVE_TOOLS)
             all_high_risk = sorted(new_tools & _NO_AUTO_APPROVE_TOOLS)
@@ -3188,6 +4580,7 @@ class AgentThreadManager:
                     payload.get("expected_output", record.get("expected_output") or "")
                 )[:4000],
                 "permission": permission,
+                "scope_ref": str(payload.get("scope_ref", record.get("scope_ref") or "")).strip()[:1000],
                 "requested_tools": requested if permission == "scoped" else [],
                 "model": str(payload.get("model", record.get("model") or ""))[:200],
                 "approval_mode": new_approval_mode,
@@ -3212,7 +4605,8 @@ class AgentThreadManager:
             live_child = runtime.get("child")
             if live_child is not None:
                 live_child._team_approval_mode = changed["approval_mode"]
-                live_child.allow_web_search = changed["allow_web_search"]
+                if "allow_web_search_override" not in record:
+                    live_child.allow_web_search = changed["allow_web_search"]
                 self._apply_parent_auto_approve(live_child, record)
             record["metadata_update_pending"] = changed
             self._append_event_locked(record, "agent_metadata_updated", changed)
@@ -3231,6 +4625,11 @@ class AgentThreadManager:
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         runtime_to_interrupt: dict[str, Any] | None = None
+        external_cancel: tuple[Any, str, Any] | None = None
+        drain_parent_id = ""
+        drain_turn_ids: list[str] = []
+        drain_clear_untagged = False
+        should_drain = False
         result: dict[str, Any]
         with self._lock:
             record = self._records.get(safe_id)
@@ -3238,12 +4637,28 @@ class AgentThreadManager:
                 return {"ok": False, "error": "agent not found", "agent_id": safe_id}
             if record.get("status") == "closed":
                 return {"ok": True, "agent": self._projection(record), "already_terminal": True}
+            drain_parent_id = str(record.get("parent_session_id") or "")
+            collected_ids, has_untagged = self._collect_drain_turn_ids_locked(record)
+            if collected_ids or has_untagged:
+                should_drain = True
+                drain_turn_ids = collected_ids
+                drain_clear_untagged = has_untagged
             record["peer_resume_blocked"] = True
             record.pop("waiting_for_slot", None)
+            record.pop("active_input_refs", None)
+            record.pop("active_input_ref", None)
+            record.pop("active_turn_id", None)
+            record.pop("allow_web_search_override", None)
+            record.pop("pending_room_visibility", None)
+            record.pop("pending_room_meta", None)
+            if record.get("pending_confirmation"):
+                record["pending_confirmation"] = None
+                self._append_event_locked(record, "confirmation_cancelled", {"reason": "close"})
+            self._drop_pass_callbacks_locked(safe_id)
             runtime = self._runtimes.get(safe_id)
             if runtime is None:
-                record["pending_inputs"] = []
-                record["pending_input_count"] = 0
+                record.pop("pending_room_visibility", None)
+                record.pop("pending_room_meta", None)
                 self._set_status_locked(record, "closed", "Closed by parent", event_type="agent_closed")
                 self._start_waiting_peer_inputs_locked()
             else:
@@ -3252,6 +4667,10 @@ class AgentThreadManager:
                 child = runtime.get("child")
                 if child is not None:
                     child.cancel()
+                broker = runtime.get("confirmation_broker")
+                child_session_id = str(runtime.get("child_session_id") or safe_id)
+                if broker is not None and callable(getattr(broker, "cancel_external", None)):
+                    external_cancel = (broker, child_session_id, child)
                 acp_turn = runtime.get("acp_turn")
                 if acp_turn is not None:
                     try:
@@ -3261,6 +4680,14 @@ class AgentThreadManager:
                 self._set_status_locked(record, "closing", "Close requested", event_type="agent_close_requested")
                 runtime_to_interrupt = runtime
             result = {"ok": True, "agent": self._projection(record)}
+        self._cancel_external_confirmation(external_cancel, action="close")
+        if should_drain:
+            self._emit_drain_reply_scopes(
+                drain_parent_id,
+                safe_id,
+                turn_ids=drain_turn_ids,
+                clear_untagged=drain_clear_untagged,
+            )
         if runtime_to_interrupt is not None:
             self._interrupt_runtime(runtime_to_interrupt)
         return result
@@ -3288,6 +4715,7 @@ class AgentThreadManager:
                     self._path(safe_id).unlink(missing_ok=True)
                 except OSError as exc:
                     return {"ok": False, "error": str(exc), "agent_id": safe_id}
+            self._drop_pass_callbacks_locked(safe_id)
             self._records.pop(safe_id, None)
             self._stream_hub.remove(f"agent:{safe_id}")
             self._condition.notify_all()
@@ -3351,6 +4779,20 @@ class AgentThreadManager:
             }
 
     @staticmethod
+    def _cancel_external_confirmation(
+        target: tuple[Any, str, Any] | None,
+        *,
+        action: str,
+    ) -> None:
+        if target is None:
+            return
+        broker, child_session_id, child = target
+        try:
+            broker.cancel_external(child_session_id, child)
+        except Exception:
+            log.debug("child-Agent external confirmation %s cancel failed", action, exc_info=True)
+
+    @staticmethod
     def _interrupt_runtime(runtime: dict[str, Any]) -> None:
         loop = runtime.get("loop")
         task = runtime.get("task")
@@ -3376,6 +4818,8 @@ class AgentThreadManager:
         """
         closed: list[str] = []
         runtimes: list[dict[str, Any]] = []
+        external_cancels: list[tuple[Any, str, Any]] = []
+        drain_targets: list[tuple[str, str, list[str], bool]] = []
         with self._lock:
             self._suppress_wake = True
             if self._wake_timer is not None:
@@ -3385,11 +4829,29 @@ class AgentThreadManager:
                 if str(record.get("status") or "") not in _ACTIVE_STATES:
                     continue
                 runtime = self._runtimes.get(agent_id)
+                collected_ids, has_untagged = self._collect_drain_turn_ids_locked(record)
+                if collected_ids or has_untagged:
+                    drain_targets.append((
+                        str(record.get("parent_session_id") or ""),
+                        agent_id,
+                        collected_ids,
+                        has_untagged,
+                    ))
                 record["peer_resume_blocked"] = True
                 record.pop("waiting_for_slot", None)
+                record.pop("active_input_refs", None)
+                record.pop("active_input_ref", None)
+                record.pop("active_turn_id", None)
+                record.pop("allow_web_search_override", None)
                 record["pending_inputs"] = []
                 record["pending_input_count"] = 0
+                record.pop("pending_room_visibility", None)
+                record.pop("pending_room_meta", None)
+                self._drop_pass_callbacks_locked(agent_id)
                 if runtime is None:
+                    if record.get("pending_confirmation"):
+                        record["pending_confirmation"] = None
+                        self._append_event_locked(record, "confirmation_cancelled", {"reason": "cancel_active"})
                     self._set_status_locked(record, "closed", "Cancelled with parent turn", event_type="agent_closed")
                 else:
                     runtime["close_requested"] = True
@@ -3397,6 +4859,10 @@ class AgentThreadManager:
                     child = runtime.get("child")
                     if child is not None:
                         child.cancel()
+                    broker = runtime.get("confirmation_broker")
+                    child_session_id = str(runtime.get("child_session_id") or agent_id)
+                    if broker is not None and callable(getattr(broker, "cancel_external", None)):
+                        external_cancels.append((broker, child_session_id, child))
                     acp_turn = runtime.get("acp_turn")
                     if acp_turn is not None:
                         try:
@@ -3411,6 +4877,15 @@ class AgentThreadManager:
                     )
                     runtimes.append(runtime)
                 closed.append(agent_id)
+        for external_cancel in external_cancels:
+            self._cancel_external_confirmation(external_cancel, action="cancel_active")
+        for parent_id, agent_id, drain_turn_ids, drain_clear_untagged in drain_targets:
+            self._emit_drain_reply_scopes(
+                parent_id,
+                agent_id,
+                turn_ids=drain_turn_ids,
+                clear_untagged=drain_clear_untagged,
+            )
         for runtime in runtimes:
             self._interrupt_runtime(runtime)
         return {"ok": True, "closed": closed}

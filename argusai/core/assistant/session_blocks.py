@@ -739,13 +739,16 @@ class SessionBlocksMixin:
         pending_id, version = self._ensure_pending_identity()
         tool_call = item.get("tool_call") if isinstance(item.get("tool_call"), dict) else {}
         call_id = str(tool_call.get("id") or item.get("id") or "")
-        return {
+        out = {
             "id": call_id,
             "name": str(item.get("name") or ""),
             "arguments": item.get("arguments") if isinstance(item.get("arguments"), dict) else {},
             "pending_id": pending_id,
             "version": version,
         }
+        if item.get("always_confirm"):
+            out["always_confirm"] = True
+        return out
 
     def pending_confirmation_projection(self) -> dict[str, Any]:
         """Return renderer-ready cards for the durable active pending state."""
@@ -780,6 +783,7 @@ class SessionBlocksMixin:
                 ),
                 runtime=str(item.get("runtime") or ""),
                 covered_tool_names=item.get("covered_tool_names"),
+                always_confirm=bool(item.get("always_confirm")),
             ))
         return {
             "pending_tool": tools[0] if tools else None,
@@ -795,6 +799,7 @@ class SessionBlocksMixin:
         decision: str = "",
         runtime: str = "",
         covered_tool_names: list[str] | None = None,
+        always_confirm: bool = False,
     ) -> dict[str, Any]:
         pending_id, pending_version = self._ensure_pending_identity()
         if not confirm_id:
@@ -853,7 +858,7 @@ class SessionBlocksMixin:
             "mcp_server_add", "mcp_server_delete", "mcp_stdio_call_tool",
             "user_profile_apply_update", "runtime_install",
         }
-        if runtime or hardcoded_no_auto:
+        if runtime or hardcoded_no_auto or always_confirm:
             allow_auto = False
         elif name == "mcp_server_call_tool" and permission_key:
             allow_auto = True

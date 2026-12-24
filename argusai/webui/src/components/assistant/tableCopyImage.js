@@ -7,6 +7,8 @@ const SCALE = 2
 const LINE = 1.35
 const CELL_PAD_X = 10
 const CELL_PAD_Y = 7
+const MAX_COL_W = 420
+const MIN_COL_W = 48
 const MAX_CANVAS = 8192
 
 export function wrapTableText(ctx, text, maxWidth) {
@@ -52,14 +54,30 @@ function cssFont(el, fallback) {
   return `${weight} ${size} ${family}`
 }
 
+function firstCssColor(els, prop, fallback) {
+  for (const el of els) {
+    if (!el) continue
+    const value = cssColor(el, prop, '')
+    if (value) return value
+  }
+  return fallback
+}
+
 function readTheme(table) {
-  const surface = table.closest('.md-table-frame, .md-lightbox-table, .md-lightbox-shell')
+  const frame = table.closest('.md-table-frame')
+  const lightboxTable = table.closest('.md-lightbox-table')
+  const lightboxShell = table.closest('.md-lightbox-shell')
   const th = table.querySelector('th')
   const td = table.querySelector('td')
   const even = table.querySelector('tbody tr:nth-child(even) td')
   const root = document.documentElement
-  const panel = cssColor(root, 'backgroundColor', '#1b1f27')
-  const frameBg = cssColor(surface, 'backgroundColor', cssColor(table, 'backgroundColor', panel))
+  const popoverBg = getComputedStyle(lightboxShell || root).getPropertyValue('--popover-bg').trim()
+  const panel = cssColor(root, 'backgroundColor', popoverBg || '#1b1f27')
+  const frameBg = firstCssColor(
+    [frame, lightboxTable, lightboxShell, table],
+    'backgroundColor',
+    popoverBg || panel,
+  )
   return {
     frameBg,
     headerBg: cssColor(th, 'backgroundColor', frameBg),
@@ -74,13 +92,15 @@ function readTheme(table) {
 }
 
 function cellText(cell) {
-  return String(cell?.innerText || '').replace(/\u00a0/g, ' ').trimEnd()
+  return String(cell?.innerText ?? cell?.textContent ?? '').replace(/\u00a0/g, ' ').trimEnd()
 }
 
 function lastColumnReserve(table, col, colCount) {
   if (col !== colCount - 1) return 0
   const actions = table.closest('.md-table-frame')?.querySelector('.md-table-actions')
-  return actions ? actions.offsetWidth + 8 : 0
+  if (!actions) return 0
+  const pos = getComputedStyle(actions).position
+  return pos === 'absolute' || pos === 'fixed' ? actions.offsetWidth + 8 : 0
 }
 
 export async function tableToPngBlob(table) {
@@ -103,11 +123,13 @@ export async function tableToPngBlob(table) {
       ...rows.map((row) => {
         const cell = row.cells[col]
         ctx.font = cell?.tagName === 'TH' ? theme.headerFont : theme.font
-        return Math.ceil(ctx.measureText(cellText(cell)).width) + CELL_PAD_X * 2
+        const parts = cellText(cell).split('\n')
+        const lineW = Math.max(...parts.map((line) => Math.ceil(ctx.measureText(line).width)), 0)
+        return lineW + CELL_PAD_X * 2
       }),
-      48,
+      MIN_COL_W,
     )
-    return Math.max(live, widest)
+    return Math.min(MAX_COL_W, Math.max(live, widest))
   })
 
   const prepared = rows.map((row) => {

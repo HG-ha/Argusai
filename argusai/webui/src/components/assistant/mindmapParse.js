@@ -7,6 +7,8 @@ const LINE_H = 16
 const H_GAP = 52
 const V_GAP = 16
 const WORLD_PAD = 18
+const MAX_MINDMAP_NODES = 400
+const MAX_MINDMAP_DEPTH = 24
 
 const FONT_STACK = '12px "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
 
@@ -37,22 +39,60 @@ export function isMindmapSource(lang, body) {
   return false
 }
 
+function isBalancedDelimWrapper(str, openSeq, closeSeq) {
+  const openCh = openSeq[0]
+  const closeCh = closeSeq[0]
+  const n = openSeq.length
+  if (!str.startsWith(openSeq) || !str.endsWith(closeSeq) || str.length < n * 2 + 1) {
+    return false
+  }
+  let depth = 0
+  for (let i = 0; i < str.length; i += 1) {
+    if (str[i] === openCh) depth += 1
+    else if (str[i] === closeCh) depth -= 1
+    if (depth === 0 && i < str.length - 1) return false
+    if (n > 1 && i >= n - 1 && i < str.length - n && depth < n) return false
+    if (depth < 0) return false
+  }
+  return depth === 0
+}
+
 function stripMermaidShape(text) {
   const raw = String(text || '').trim()
-  const patterns = [
-    /^(?:[A-Za-z0-9_.-]+)?\(\((.+)\)\)$/,
-    /^(?:[A-Za-z0-9_.-]+)?\{\{(.+)\}\}$/,
-    /^(?:[A-Za-z0-9_.-]+)?\[\[(.+)\]\]$/,
-    /^(?:[A-Za-z0-9_.-]+)?\((.+)\)$/,
-    /^(?:[A-Za-z0-9_.-]+)?\[(.+)\]$/,
-    /^(?:[A-Za-z0-9_.-]+)?\{(.+)\}$/,
-    /^"(.+)"$/,
-    /^'(.+)'$/,
+  // Double-delimiter Mermaid node shapes may include an id prefix (e.g. root((Title))).
+  const doubleShapes = [
+    ['((', '))'],
+    ['{{', '}}'],
+    ['[[', ']]'],
   ]
-  for (const re of patterns) {
-    const m = raw.match(re)
-    if (m) return String(m[1] || '').trim()
+  const idMatch = raw.match(/^([A-Za-z0-9_.-]*)([\s\S]+)$/)
+  const rest = idMatch ? idMatch[2] : raw
+  for (const [openSeq, closeSeq] of doubleShapes) {
+    const startIdx = raw.indexOf(openSeq)
+    if (startIdx >= 0 && /^[A-Za-z0-9_.-]*$/.test(raw.slice(0, startIdx))) {
+      const wrapped = raw.slice(startIdx)
+      if (isBalancedDelimWrapper(wrapped, openSeq, closeSeq)) {
+        return wrapped.slice(openSeq.length, -closeSeq.length).trim()
+      }
+      if (startIdx === 0 && wrapped.startsWith(openSeq) && wrapped.endsWith(closeSeq)) {
+        return raw
+      }
+    }
   }
+  // Single-delimiter wrappers only when bare (no id prefix) so API(v1) and
+  // b(foo) and (bar) stay intact.
+  const singleShapes = [
+    ['(', ')'],
+    ['[', ']'],
+    ['{', '}'],
+  ]
+  for (const [openSeq, closeSeq] of singleShapes) {
+    if (isBalancedDelimWrapper(rest, openSeq, closeSeq) && rest === raw) {
+      return raw.slice(1, -1).trim()
+    }
+  }
+  if (/^"([^"]+)"$/.test(raw)) return raw.slice(1, -1).trim()
+  if (/^'([^']+)'$/.test(raw)) return raw.slice(1, -1).trim()
   return raw
 }
 
@@ -62,7 +102,12 @@ function cleanLabel(s) {
   text = text.replace(/:::[\w-]+/g, '')
   text = text.replace(/<br\s*\/?>/gi, '\n')
   text = stripMermaidShape(text)
+  text = text.replace(/\[([^\]]+)\]\((?:<[^>\n]+>|[^)\s]+)\)/g, '$1')
   text = text.replace(/\*\*(.+?)\*\*/g, '$1')
+  text = text.replace(/__(.+?)__/g, '$1')
+  text = text.replace(/~~(.+?)~~/g, '$1')
+  text = text.replace(/(?<![A-Za-z0-9*])\*(?!\s)([^*\n]+?)(?<!\s)\*(?![A-Za-z0-9*])/g, '$1')
+  text = text.replace(/(?<![A-Za-z0-9_])_(?!\s)([^_\n]+?)(?<!\s)_(?![A-Za-z0-9_])/g, '$1')
   text = text.replace(/`([^`]+)`/g, '$1')
   return text.trim()
 }
@@ -71,23 +116,28 @@ function indentDepth(ws) {
   return Math.floor(String(ws || '').replace(/\t/g, '  ').length / 2)
 }
 
-function collectItems(source) {
+function collectItems(source, lang = '') {
+  const l = String(lang || '').trim().toLowerCase()
+  const isExplicitMindmap = l === 'mindmap' || l === 'markmap'
   const lines = String(source || '').replace(/\r\n/g, '\n').split('\n')
   const hasHeading = lines.some((line) => /^#{1,6}\s+\S/.test(line))
   const items = []
   let lastHeadingDepth = 0
 
   for (const raw of lines) {
+    if (items.length >= MAX_MINDMAP_NODES) break
     if (!raw.trim()) continue
     const trimmed = raw.trim()
     if (trimmed.startsWith('%%')) continue
-    if (/^(classDef|class)\b/.test(trimmed)) continue
-    if (/^mindmap\b/i.test(trimmed) && items.length === 0) continue
+    if (/^classDef\s+\S/.test(trimmed)) continue
+    if (/^class\s+[\w-]+,[\w,-]+\s+[\w-]+$/.test(trimmed)) continue
+    if (!isExplicitMindmap && /^mindmap\s*$/i.test(trimmed) && items.length === 0) continue
 
     const heading = raw.match(/^(#{1,6})\s+(.+)$/)
     if (heading) {
       lastHeadingDepth = heading[1].length - 1
-      items.push({ depth: lastHeadingDepth, text: cleanLabel(heading[2]) })
+      const text = cleanLabel(heading[2])
+      if (text) items.push({ depth: Math.min(MAX_MINDMAP_DEPTH, lastHeadingDepth), text })
       continue
     }
 
@@ -95,39 +145,41 @@ function collectItems(source) {
     if (list) {
       const extra = indentDepth(list[1])
       const depth = hasHeading ? lastHeadingDepth + 1 + extra : extra
-      items.push({ depth, text: cleanLabel(list[2]) })
+      const text = cleanLabel(list[2])
+      if (text) items.push({ depth: Math.min(MAX_MINDMAP_DEPTH, depth), text })
       continue
     }
 
     const plain = raw.match(/^(\s*)(\S.*)$/)
     if (!plain) continue
-    items.push({ depth: indentDepth(plain[1]), text: cleanLabel(plain[2]) })
+    const text = cleanLabel(plain[2])
+    if (text) items.push({ depth: Math.min(MAX_MINDMAP_DEPTH, indentDepth(plain[1])), text })
   }
 
-  return items.filter((item) => item.text)
+  return items
 }
 
 function buildTree(items) {
   if (!items.length) return null
   const root = { text: items[0].text, children: [] }
-  const stack = [{ depth: items[0].depth, node: root }]
-  for (let i = 1; i < items.length; i += 1) {
+  const stack = [{ depth: Math.min(MAX_MINDMAP_DEPTH, Math.max(0, items[0].depth)), node: root }]
+  let nodeCount = 1
+  for (let i = 1; i < items.length && nodeCount < MAX_MINDMAP_NODES; i += 1) {
     const item = items[i]
+    const clampedDepth = Math.min(MAX_MINDMAP_DEPTH, Math.max(0, item.depth))
+    while (stack.length && clampedDepth <= stack[stack.length - 1].depth) stack.pop()
+    while (stack.length > MAX_MINDMAP_DEPTH) stack.pop()
+    const parent = stack.length ? stack[stack.length - 1].node : root
     const node = { text: item.text, children: [] }
-    while (stack.length && item.depth <= stack[stack.length - 1].depth) stack.pop()
-    if (!stack.length) {
-      root.children.push(node)
-      stack.push({ depth: item.depth, node })
-    } else {
-      stack[stack.length - 1].node.children.push(node)
-      stack.push({ depth: item.depth, node })
-    }
+    parent.children.push(node)
+    stack.push({ depth: clampedDepth, node })
+    nodeCount += 1
   }
   return root
 }
 
-export function parseMindmap(source) {
-  return buildTree(collectItems(source))
+export function parseMindmap(source, lang = '') {
+  return buildTree(collectItems(source, lang))
 }
 
 function wrapLines(text, maxWidth, measure) {
@@ -153,18 +205,19 @@ function wrapLines(text, maxWidth, measure) {
       }
     }
     for (const token of tokens) {
+      if (!token) continue
       const trial = current + token
-      if (current && measure(trial) > maxWidth) {
-        if (measure(token) > maxWidth) {
-          if (current.trim()) lines.push(current.replace(/\s+$/, ''))
-          current = ''
-          flushLong(token)
-        } else {
-          lines.push(current.replace(/\s+$/, ''))
-          current = token.replace(/^\s+/, '')
-        }
-      } else {
+      if (measure(trial) <= maxWidth) {
         current = trial
+        continue
+      }
+      if (measure(token) > maxWidth) {
+        if (current.trim()) lines.push(current.replace(/\s+$/, ''))
+        current = ''
+        flushLong(token)
+      } else {
+        if (current.trim()) lines.push(current.replace(/\s+$/, ''))
+        current = token.replace(/^\s+/, '')
       }
     }
     if (current) lines.push(current.replace(/\s+$/, ''))
@@ -172,72 +225,90 @@ function wrapLines(text, maxWidth, measure) {
   return lines.length ? lines : ['']
 }
 
-function measureNode(node, measure) {
-  const lines = wrapLines(node.text, NODE_MAX_W - NODE_PAD_X, measure)
-  const textW = Math.max(...lines.map((line) => measure(line)), 28)
-  return {
-    text: node.text,
-    lines,
-    w: Math.min(NODE_MAX_W, Math.max(44, textW + NODE_PAD_X)),
-    h: Math.max(30, lines.length * LINE_H + NODE_PAD_Y),
-    children: (node.children || []).map((child) => measureNode(child, measure)),
-  }
-}
-
-function subtreeWeight(node) {
-  return 1 + (node.children || []).reduce((sum, child) => sum + subtreeWeight(child), 0)
-}
-
-function layoutChildren(parent, dir) {
-  const kids = parent.children || []
-  if (!kids.length) return { boxes: [], links: [], height: parent.h, extent: 0 }
-
-  const laid = kids.map((kid) => {
-    const sub = layoutChildren(kid, dir)
-    return { kid, sub, h: Math.max(kid.h, sub.height) }
-  })
-  const totalH = laid.reduce((sum, item) => sum + item.h, 0) + V_GAP * Math.max(0, laid.length - 1)
-
-  let y = -totalH / 2
-  const boxes = []
-  const links = []
-  let maxExtent = 0
-
-  for (const item of laid) {
-    const cy = y + item.h / 2
-    const childX = dir * (parent.w / 2 + H_GAP + item.kid.w / 2)
-    boxes.push({
-      x: childX - item.kid.w / 2,
-      y: cy - item.kid.h / 2,
-      w: item.kid.w,
-      h: item.kid.h,
-      lines: item.kid.lines,
-      text: item.kid.text,
-      depth: (parent.depth || 0) + 1,
-      root: false,
-    })
-    for (const box of item.sub.boxes) {
-      boxes.push({ ...box, x: box.x + childX, y: box.y + cy })
+function measureNode(root, measure) {
+  const wrap = (node) => {
+    const lines = wrapLines(node.text, NODE_MAX_W - NODE_PAD_X, measure)
+    const textW = Math.max(...lines.map((line) => measure(line)), 28)
+    return {
+      text: node.text,
+      lines,
+      w: Math.min(NODE_MAX_W, Math.max(44, textW + NODE_PAD_X)),
+      h: Math.max(30, lines.length * LINE_H + NODE_PAD_Y),
+      children: [],
+      weight: 1,
+      subtreeH: 0,
     }
-    for (const link of item.sub.links) {
-      links.push({
-        x1: link.x1 + childX,
-        y1: link.y1 + cy,
-        x2: link.x2 + childX,
-        y2: link.y2 + cy,
+  }
+  const sizedRoot = wrap(root)
+  // Pre-order build with explicit stack, then bottom-up weight and height pass.
+  const order = [sizedRoot]
+  const stack = [{ src: root, dst: sizedRoot }]
+  while (stack.length) {
+    const { src, dst } = stack.pop()
+    const kids = src.children || []
+    for (let i = 0; i < kids.length; i += 1) {
+      const sizedKid = wrap(kids[i])
+      dst.children.push(sizedKid)
+      order.push(sizedKid)
+      stack.push({ src: kids[i], dst: sizedKid })
+    }
+  }
+  for (let i = order.length - 1; i >= 0; i -= 1) {
+    const node = order[i]
+    const kids = node.children
+    if (!kids.length) {
+      node.weight = 1
+      node.subtreeH = node.h
+      continue
+    }
+    let wSum = 1
+    let hSum = V_GAP * Math.max(0, kids.length - 1)
+    for (const kid of kids) {
+      wSum += kid.weight
+      hSum += kid.subtreeH
+    }
+    node.weight = wSum
+    node.subtreeH = Math.max(node.h, hSum)
+  }
+  return sizedRoot
+}
+
+function layoutChildren(parent, dir, boxes, links, rootDepth = 0) {
+  const stack = [{ node: parent, kids: parent.children || [], cx: 0, cy: 0, depth: rootDepth }]
+  while (stack.length) {
+    const { node, kids, cx: parentCx, cy: parentCy, depth } = stack.pop()
+    if (!kids.length) continue
+    const childDepth = depth + 1
+    let totalH = V_GAP * Math.max(0, kids.length - 1)
+    for (const kid of kids) totalH += kid.subtreeH
+
+    let y = parentCy - totalH / 2
+    for (let i = 0; i < kids.length; i += 1) {
+      const kid = kids[i]
+      const cy = y + kid.subtreeH / 2
+      const childX = parentCx + dir * (node.w / 2 + H_GAP + kid.w / 2)
+      boxes.push({
+        x: childX - kid.w / 2,
+        y: cy - kid.h / 2,
+        w: kid.w,
+        h: kid.h,
+        lines: kid.lines,
+        text: kid.text,
+        depth: childDepth,
+        root: false,
       })
+      links.push({
+        x1: parentCx + dir * (node.w / 2),
+        y1: parentCy,
+        x2: childX - dir * (kid.w / 2),
+        y2: cy,
+      })
+      if (kid.children && kid.children.length) {
+        stack.push({ node: kid, kids: kid.children, cx: childX, cy, depth: childDepth })
+      }
+      y += kid.subtreeH + V_GAP
     }
-    links.push({
-      x1: dir * (parent.w / 2),
-      y1: 0,
-      x2: childX - dir * (item.kid.w / 2),
-      y2: cy,
-    })
-    maxExtent = Math.max(maxExtent, Math.abs(childX) + item.kid.w / 2 + (item.sub.extent || 0))
-    y += item.h + V_GAP
   }
-
-  return { boxes, links, height: Math.max(parent.h, totalH), extent: maxExtent }
 }
 
 function splitSides(children) {
@@ -246,7 +317,7 @@ function splitSides(children) {
   let leftW = 0
   let rightW = 0
   for (const child of children) {
-    const weight = subtreeWeight(child)
+    const weight = child.weight || 1
     if (rightW <= leftW) {
       right.push(child)
       rightW += weight
@@ -265,8 +336,6 @@ export function layoutMindmap(tree, measure = canvasMeasure) {
   const sized = measureNode(tree, measure)
   sized.depth = 0
   const { left, right } = splitSides(sized.children || [])
-  const rightLaid = layoutChildren({ ...sized, children: right, depth: 0 }, 1)
-  const leftLaid = layoutChildren({ ...sized, children: left, depth: 0 }, -1)
   const boxes = [
     {
       x: -sized.w / 2,
@@ -278,10 +347,10 @@ export function layoutMindmap(tree, measure = canvasMeasure) {
       depth: 0,
       root: true,
     },
-    ...rightLaid.boxes,
-    ...leftLaid.boxes,
   ]
-  const links = [...rightLaid.links, ...leftLaid.links]
+  const links = []
+  layoutChildren({ ...sized, children: right }, 1, boxes, links, 0)
+  layoutChildren({ ...sized, children: left }, -1, boxes, links, 0)
 
   let minX = Infinity
   let minY = Infinity

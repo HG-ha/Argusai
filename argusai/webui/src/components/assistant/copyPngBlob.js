@@ -5,8 +5,12 @@ export function downloadBlob(blob, filename) {
   const link = document.createElement('a')
   link.href = url
   link.download = filename || 'image.png'
+  link.rel = 'noopener'
+  link.style.display = 'none'
+  document.body.appendChild(link)
   link.click()
-  URL.revokeObjectURL(url)
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 export function canvasToPngBlob(canvas) {

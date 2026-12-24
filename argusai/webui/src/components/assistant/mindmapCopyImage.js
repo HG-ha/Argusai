@@ -120,6 +120,16 @@ export async function mindmapToPngBlob(tree, rootEl) {
     ctx.strokeStyle = box.root ? theme.rootStroke : theme.nodeStroke
     ctx.lineWidth = 1
     ctx.stroke()
+    ctx.save()
+    roundRect(
+      ctx,
+      box.x + 2,
+      box.y + 1,
+      Math.max(0, box.w - 4),
+      Math.max(0, box.h - 2),
+      Math.max(0, RADIUS - 1),
+    )
+    ctx.clip()
     ctx.fillStyle = box.root ? theme.rootFg : theme.nodeFg
     ctx.font = box.root ? theme.rootFont : theme.font
     ctx.textAlign = 'center'
@@ -128,6 +138,7 @@ export async function mindmapToPngBlob(tree, rootEl) {
     box.lines.forEach((line, i) => {
       ctx.fillText(line, box.x + box.w / 2, startY + i * LINE_H)
     })
+    ctx.restore()
   }
   ctx.restore()
   ctx.restore()

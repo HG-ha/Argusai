@@ -883,17 +883,14 @@ def test_member_output_persists_and_routes_to_explicit_and_ordinary_peers(tmp_pa
         "Found login flow. @analyst please verify.",
     )
 
-    # Explicit @mention wakes analyst with typed Team Room context.
+    # Explicit @mention wakes ONLY the mentioned peer (analyst), stopping
+    # blind N-1 broadcast storms; unmentioned peers still see the message
+    # passively when they pull unread room context on their next turn.
     assert len(mgr.agents[1]["inputs"]) == 1
     assert "@recon" in mgr.agents[1]["inputs"][0]
     assert "Found login flow" in mgr.agents[1]["inputs"][0]
-    # Ordinary recipients receive the same group message and let the model
-    # choose whether they have useful evidence or should stay silent.
-    assert len(mgr.agents[2]["inputs"]) == 1
-    assert "Found login flow" in mgr.agents[2]["inputs"][0]
+    assert "inputs" not in mgr.agents[2]
     assert mgr.agents[1]["input_options"][0]["coalesce_key"] == ""
-    assert mgr.agents[2]["input_options"][0]["coalesce_key"] == "team-room"
-    assert mgr.agents[2]["input_options"][0]["interrupt"] is False
     assert "inputs" not in mgr.agents[0]
     assert "Found login flow" in api.team_member_room_context(f"team-{tid}", "agent-2")
     assert api.team_member_room_context(f"team-{tid}", "agent-2") == ""

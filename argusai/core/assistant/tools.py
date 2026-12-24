@@ -559,6 +559,16 @@ def bind_tool_session_id(kwargs: dict[str, Any], registry_session_id: str | None
         kwargs["_session_id"] = bound
 
 
+# Internal runtime-injected kwargs that model JSON must never spoof.
+_RESERVED_INTERNAL_TOOL_KWARGS = frozenset({
+    "_parent_session_id",
+    "_agent_id",
+    "_role_name",
+    "_session",
+    "_session_id",
+})
+
+
 class ToolRegistry:
     def __init__(self, api: Any | None = None, session_id: str | None = None) -> None:
         self._tools: dict[str, Tool] = {}
@@ -617,6 +627,8 @@ class ToolRegistry:
                 "retryable": True,
             }
         arguments = _normalize_tool_arguments(name, arguments, tool)
+        for reserved_key in _RESERVED_INTERNAL_TOOL_KWARGS:
+            arguments.pop(reserved_key, None)
         missing = [key for key in tool.required if key not in arguments or arguments[key] is None]
         if missing:
             return {
@@ -816,8 +828,39 @@ def build_tool_registry(api: Any, session_id: str | None = None, allow_web_searc
                 required = ["messages"]
             elif tool_name == "channel_send_file":
                 required = ["path"]
+            elif tool_name in {"team_get", "team_chat_get", "team_delete", "team_update", "team_resume_routing"}:
+                required = ["team_id"]
+            elif tool_name == "team_create":
+                required = ["name"]
+            elif tool_name == "team_message_send":
+                required = ["team_id", "message"]
+            elif tool_name == "team_add_member":
+                required = ["team_id", "role", "objective"]
+            elif tool_name in {"team_member_get", "team_member_update", "team_member_control"}:
+                required = ["team_id", "agent_id"]
+            elif tool_name == "team_member_send_input":
+                required = ["team_id", "agent_id", "message"]
+            elif tool_name == "team_task_create":
+                required = ["title"]
+            elif tool_name in {"team_task_claim", "team_task_update", "team_task_delete"}:
+                required = ["task_id"]
+            elif tool_name == "team_handoff":
+                required = ["to_role", "summary"]
 
         extra: dict[str, Any] = {}
+        if tool_name in {
+            "team_task_create",
+            "team_task_claim",
+            "team_task_update",
+            "team_handoff",
+            "team_task_delete",
+            "team_resume_routing",
+        }:
+            # Keep coordination tools outside _WRITE_TOOLS/_CONFIRM_TOOLS so readonly
+            # standing-team members can coordinate, while disabling exact-dedupe and
+            # forcing serial execution to avoid task/ledger races.
+            extra["dedupe"] = False
+            extra["concurrency"] = "serial"
         if tool_name in {
             "sqlmap_run_scan", "nuclei_run_scan", "ffuf_run_scan",
             "syft_run_inventory", "syft_generate_sbom", "trivy_run_scan", "osv_run_scan",

@@ -108,9 +108,18 @@ class FilesMixin:
         except OSError as exc:
             return {"ok": False, "error": str(exc), "path": str(resolved)}
 
+        _fallback_image_mimes = {
+            "png": "image/png",
+            "jpg": "image/jpeg",
+            "jpeg": "image/jpeg",
+            "gif": "image/gif",
+            "webp": "image/webp",
+            "bmp": "image/bmp",
+            "svg": "image/svg+xml",
+        }
         ext = resolved.suffix.lower().lstrip(".")
         guessed, _ = mimetypes.guess_type(str(resolved))
-        mime = guessed or "application/octet-stream"
+        mime = guessed or _fallback_image_mimes.get(ext) or "application/octet-stream"
         kind = self._media_kind(ext, mime)
         if kind == "unknown":
             return {
@@ -501,6 +510,11 @@ class FilesMixin:
             return None, False, False
         text = raw_path.strip().strip('"').strip("'")
         if not text:
+            return None, False, False
+        # Reject UNC / extended-length network paths before any filesystem probe
+        # so untrusted strings cannot trigger SMB/NTLM auth attempts on Windows.
+        normalized = text.replace("\\", "/")
+        if normalized.startswith("//") or text.startswith("\\\\"):
             return None, False, False
         try:
             direct = Path(text).expanduser()

@@ -341,7 +341,8 @@ def main() -> None:
             try:
                 sid = str((payload or {}).get("session_id") or "")
                 if sid.startswith("team-"):
-                    api.notify_team_changed_for_session(sid)
+                    ev_kind = str((payload or {}).get("event_kind") or "member_status")
+                    api.notify_team_changed_for_session(sid, event_kind=ev_kind)
             except Exception:
                 pass
 
@@ -349,6 +350,9 @@ def main() -> None:
         _agent_threads.set_team_room_hooks(
             context_provider=api.team_member_room_context,
             output_publisher=api.publish_team_member_output,
+            pass_recorder=api.record_team_room_pass,
+            handoff_recorder=api.record_team_room_handoffs,
+            scope_drainer=api.drain_team_member_reply_scopes,
         )
         from argusai.core.browser import browser_pool as _browser_pool
 

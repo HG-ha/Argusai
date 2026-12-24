@@ -21,6 +21,7 @@ _CONTEXT_MAX_MESSAGE_CHARS = 100_000
 _CONTEXT_MAX_TOTAL_CHARS = 2_000_000
 _CONTEXT_IMPORT_MAX_BYTES = 5 * 1024 * 1024
 _SESSION_PERSIST_LOCK = threading.RLock()
+_ASSISTANT_SESSIONS_LOCK_INIT = threading.Lock()
 _SESSIONS_INDEX_FILENAME = ".sessions_index.v1"
 _COMPACT_JSON_HISTORY_THRESHOLD = 200
 
@@ -440,6 +441,16 @@ class AssistantSessionsMixin:
         except Exception:
             pass
 
+    def _ensure_sessions_lock(self) -> threading.RLock:
+        lock = getattr(self, "_assistant_sessions_lock", None)
+        if lock is None:
+            with _ASSISTANT_SESSIONS_LOCK_INIT:
+                lock = getattr(self, "_assistant_sessions_lock", None)
+                if lock is None:
+                    lock = threading.RLock()
+                    setattr(self, "_assistant_sessions_lock", lock)
+        return lock
+
     def _ensure_session(self, session_id: str) -> AssistantSession:
         """Return the in-memory session for ``session_id``, creating it if missing.
 
@@ -447,35 +458,36 @@ class AssistantSessionsMixin:
         chat has been started yet, so we lazily build a session (with a
         provider if AI is configured) and stash it.
         """
-        session = self._assistant_sessions.get(session_id)
-        if session:
-            return session
-        allow_web_search = self._default_assistant_web_search()
-        registry = build_tool_registry(self, session_id, allow_web_search=allow_web_search)
-        provider = None
-        try:
-            app_settings = self.settings_mgr.get()
-            if app_settings.ai_enabled and app_settings.ai_endpoints:
-                from argusai.core.ai import create_provider
-                provider = create_provider(endpoints=app_settings.ai_endpoints)
-        except Exception:
-            pass
-        session_path = self._session_path(session_id)
-        if session_path.exists():
+        with self._ensure_sessions_lock():
+            session = self._assistant_sessions.get(session_id)
+            if session:
+                return session
+            allow_web_search = self._default_assistant_web_search()
+            registry = build_tool_registry(self, session_id, allow_web_search=allow_web_search)
+            provider = None
             try:
-                data = json.loads(session_path.read_text(encoding="utf-8"))
-                session = AssistantSession.from_dict(data, registry, provider, kb=self.kb)
+                app_settings = self.settings_mgr.get()
+                if app_settings.ai_enabled and app_settings.ai_endpoints:
+                    from argusai.core.ai import create_provider
+                    provider = create_provider(endpoints=app_settings.ai_endpoints)
             except Exception:
-                # A malformed legacy snapshot must not prevent the engagement
-                # / auto-allow controls from being used, but never overwrite a
-                # readable session with an empty one just because it exists.
+                pass
+            session_path = self._session_path(session_id)
+            if session_path.exists():
+                try:
+                    data = json.loads(session_path.read_text(encoding="utf-8"))
+                    session = AssistantSession.from_dict(data, registry, provider, kb=self.kb)
+                except Exception:
+                    # A malformed legacy snapshot must not prevent the engagement
+                    # / auto-allow controls from being used, but never overwrite a
+                    # readable session with an empty one just because it exists.
+                    session = AssistantSession(registry=registry, ai_provider=provider, kb=self.kb)
+                    session.allow_web_search = allow_web_search
+            else:
                 session = AssistantSession(registry=registry, ai_provider=provider, kb=self.kb)
                 session.allow_web_search = allow_web_search
-        else:
-            session = AssistantSession(registry=registry, ai_provider=provider, kb=self.kb)
-            session.allow_web_search = allow_web_search
-        self._apply_session_auto_approve_policy(session)
-        self._assistant_sessions[session_id] = session
+            self._apply_session_auto_approve_policy(session)
+            self._assistant_sessions[session_id] = session
         try:
             from argusai.core.tools.sandbox_code import _ensure_workspace_codebase_scope
 
