@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "version": "0.1.29",
+  "published_at": "2026-12-24T06:43:51Z",
+  "release_url": "https://github.com/HG-ha/Argusai/releases/tag/v0.1.29",
+  "notes": "# ArgusAI v0.1.29\n\n- 升级 Agent 小队多智能体协作协议：新增共享任务板（含 `depends_on` 阻塞、DAG 删除桥接与淘汰清理）、结构化产出/证据台账（跨角色去重与单条大小上限）及 8 个小队协作与控制工具（`team_task_list`/`create`/`claim`/`update`/`delete`、`team_handoff`、`team_ledger_read`、`team_resume_routing`）；支持精准 `@mention` 唤醒（代码围栏/行内代码安全）、`team_room_pass` 静默让权、单调递增 `routing_epoch` 跳数熔断器与一键恢复路由、`since_seq` 增量分页、`get_chat_merged` 精确文本优先匹配及轻量级 `list_teams`/`get_team_token_usage`。\n- 加固主 Agent → 小队与 ACP 确认全链路安全：封堵跨小队越权、`run_subagent`/保留参数（`_parent_session_id`/`_agent_id`/`_role_name`/`_session`/`_session_id`）伪造与 `readonly -> scoped` 静默提权；严格校验 `approval_mode`、`confirm_high_risk` 仅在用户审批后运行时注入、`always_confirm` 锁内固化至 `ExternalConfirmationTicket` 并移除 `allow_session`；`allow_web_search=False` 在 `_dispatch_tool` 直接拦截联网工具；所有小队工具接入渠道会话白名单，CLI/无头 `Api` 同样绑定全部 5 个房间钩子。\n- 修复小队并发、中断与作用域边界问题：`awaiting_confirmation` 预审批文本保持房间可见但不提前唤醒/不吞作用域，拒绝确认不再广播“操作已取消。”；`clear_reply_scopes` 支持按 `turn_ids`/`clear_untagged` 精准清理并拦空防止误清全队；`send_team_message` 仅在投递成功后推进游标与重置跳数并支持异常回滚 `approval_mode`；修复 `send_input` 停止态拦截、ACP `pause()` 阻断在途 `confirm(allow)`、`halt()`/`close()`/`cancel_active()` 调用 `cancel_external` 防挂死、超时不误删他轮回调以及 `delete_team` 锁内先删文件防僵尸会话。\n- 重构小队聊天与 Markdown 渲染体验：修复用户发送消息后需等待回复才显示的问题（`pendingOutgoing` 乐观气泡与切换上下文防串写）；`MarkdownText.vue` 重写原始文本单次转义与 sentinel 管线（修复 `/v1/*` 误斜体、代码块内 `\\|`、`||` 表格吞行、空 stash 碰撞、UNC/双重编码/`.svg` 零点击读取与 `.webp`/`.bmp` MIME 回退），`mindmapParse.js` 增加深度/节点上限与迭代布局消除栈溢出；`useLiveChannel` 新增 `maxWaitMs` 与载荷合并防流式推送饿死；「任务与产出」弹窗修复 `<select>` 箭头平铺与布局挤压，成员「详情」改为宽屏三栏并排（窄屏回退遮罩抽屉），优化「切换模型」当前项与高亮态区分，并修复 `test_team_composer.py` 测试夹具。",
+  "assets": {
+    "win-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.29/ArgusAI-0.1.29-win-x64-setup.exe",
+      "sha256": "0fb245f63e96d8433ffbc7bb822707fda8add27069457465803505f96ca4ce58",
+      "size": 91772505
+    },
+    "win-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.29/ArgusAI-0.1.29-win-arm64-setup.exe",
+      "sha256": "57f6ac1b6ec49abad13f3dbb877f96a1de1cbf8e5058b889c63998bbd3a298b1",
+      "size": 80069431
+    },
+    "linux-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.29/ArgusAI-0.1.29-linux-x64.tar.gz",
+      "sha256": "86d74575eafa2d0d0cffe4cc643d8dac7c071751ff6a11fc19a6f3621288d1b4",
+      "size": 135926776
+    },
+    "linux-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.29/ArgusAI-0.1.29-linux-arm64.tar.gz",
+      "sha256": "971db8509d0a86dc61e867b722ba84d375fbd9ea2d0aa5522acf0ffe88bd3c2d",
+      "size": 126982614
+    },
+    "macos-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.29/ArgusAI-0.1.29-macos-arm64.dmg",
+      "sha256": "6db799792f5a833e7e8338744665cfe9038c9f31440e2f153d839f550e9c0a7b",
+      "size": 126424788
+    }
+  },
+  "shell_assets": {
+    "win-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.29/ArgusAI-0.1.29-shell-win-x64.zip",
+      "sha256": "2e7475d27dbe5e6bdbcac5932b721a718341a6431103c00cf0e18c8595ec881c",
+      "size": 101015878
+    },
+    "win-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.29/ArgusAI-0.1.29-shell-win-arm64.zip",
+      "sha256": "93c2c7cb5094245a644ebc029388d8b9f64f0f8c9d470f3de75baf36516703bb",
+      "size": 88632415
+    },
+    "linux-x64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.29/ArgusAI-0.1.29-shell-linux-x64.tar.gz",
+      "sha256": "fdd0b12087152e740bbd5e2b005449c70244a11d0caf70cbc6ca9657de9ed812",
+      "size": 152999679
+    },
+    "linux-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.29/ArgusAI-0.1.29-shell-linux-arm64.tar.gz",
+      "sha256": "4f53159f8023cab5a1fbd7d3d952cf012cd4e746c9daf36214d3c0b8a8447c5f",
+      "size": 141032121
+    },
+    "macos-arm64": {
+      "url": "https://github.com/HG-ha/Argusai/releases/download/v0.1.29/ArgusAI-0.1.29-shell-macos-arm64.tar.gz",
+      "sha256": "ce0678a4036699cd619799ead2dc230d374576a36edaec86b462064d8260184b",
+      "size": 98313212
+    }
+  }
+}
